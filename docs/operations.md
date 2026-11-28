@@ -47,13 +47,14 @@ authenticated MCP access. An unauthenticated request to `/mcp` should return
 401. The `recipe-app healthcheck` command probes the configured local listener
 without opening or modifying the database. Migrations run on startup.
 
-Create the first token after startup from the host (never via MCP):
+Create tokens after startup from the host (never via MCP). Each client or
+purpose can have its own token and label:
 
 ```sh
-docker compose exec -T recipes /app/recipe-app token create --label perplexity
+docker compose exec -T recipes /app/recipe-app token create --label my-client
 docker compose exec -T recipes /app/recipe-app token list
-docker compose exec -T recipes /app/recipe-app token rotate --label perplexity
-docker compose exec -T recipes /app/recipe-app token revoke --label perplexity
+docker compose exec -T recipes /app/recipe-app token rotate --label my-client
+docker compose exec -T recipes /app/recipe-app token revoke --label my-client
 ```
 
 `list` includes stable token IDs. If migrated credentials share a label,

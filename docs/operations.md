@@ -49,7 +49,7 @@ Run the commands below as root from `/etc/recipes`, after
 `unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME`.
 Shell variables override `.env`; do not export these values. Coordinate manual
 Compose operations with the same lock described in
-[release recovery](release-automation.md#verification-and-recovery).
+[release recovery](release-automation-recovery.md#verification-and-recovery).
 The image selection must be exactly one unquoted `RECIPES_IMAGE=...` line.
 Do not run Compose while a deployment is pending recovery.
 

@@ -1,246 +1,129 @@
-# Release and backup automation
+# Release and backup automation: initial setup
 
-**Do not enable until bootstrap and isolated tests are complete.** This runs
-root-owned automation with Docker access; the SSH account itself must not have
-Docker access or any other sudo grants. No runner, timer, Git checkout, or
-OpenCode installation is needed on the VPS. These instructions assume Debian,
-OpenSSH, sudo, Python 3, Git, Docker and Compose v2 supporting `up --wait`.
-The service is named and container-named `recipes`; the image repository is
-fixed to `ghcr.io/rikvoorhaar/recipes`.
+Do not enable Actions until setup and checks are complete. This uses GitHub-hosted
+Actions and root-owned host scripts, not a self-hosted runner or VPS timer. It
+requires Debian, OpenSSH, sudo, Python 3, Git, Docker and Compose v2 with
+`up --wait`. Use a trusted administrator login for setup.
 
-## Bootstrap
+## Checklist
 
-1. On a trusted workstation, review `deploy/bin/recipes-ssh`,
-   `deploy/bin/recipes-ops` and `deploy/docker-compose.yml`. Copy those three
-   files to the host by your normal administrator channel. Do not copy a
-   repository checkout or credentials from another infrastructure project.
-   As root install the reviewed copies (replace the source paths below):
+1. **Install scripts from the existing trusted VPS checkout.** After this PR is
+   merged, update that checkout to the reviewed merge commit. From its root, run:
 
    ```sh
-   install -d -o root -g root -m 755 /usr/local/libexec /etc/recipes
-   install -d -o root -g root -m 700 /var/lib/recipes
-   install -d -o root -g root -m 711 /var/lib/recipes/export
-   install -o root -g root -m 755 /path/to/recipes-ssh /usr/local/libexec/recipes-ssh
-   install -o root -g root -m 755 /path/to/recipes-ops /usr/local/libexec/recipes-ops
-   install -o root -g root -m 644 /path/to/docker-compose.yml /etc/recipes/docker-compose.yml
+   sudo install -d -o root -g root -m 755 /usr/local/libexec /etc/recipes
+   sudo install -d -o root -g root -m 700 /var/lib/recipes
+   sudo install -d -o root -g root -m 711 /var/lib/recipes/export
+   sudo install -o root -g root -m 755 deploy/bin/recipes-ssh /usr/local/libexec/recipes-ssh
+   sudo install -o root -g root -m 755 deploy/bin/recipes-ops /usr/local/libexec/recipes-ops
    ```
 
-   All parent directories and scripts must remain root-owned and not writable
-   by the SSH account or container. Host-specific proxy/mount changes belong in
-   this root-owned Compose file. Preserve container name `recipes`, service
-   name `recipes`, fixed `${RECIPES_IMAGE}` image, `/data` and
-   `/var/lib/recipes/export:/export` mounts and the healthcheck. Never mount
-   the export mount over application data. Preserve the base file's
-   `${RECIPES_DATABASE_PATH:-...}` and `${RECIPES_CONTENT_DIR:-...}` settings;
-   they are the single persistent source for restored paths. Configure the Traefik network and
-   DNS as described in [operations](operations.md).
+   Scripts and their parent directories must remain root-owned and not writable
+   by the automation account or container.
 
-2. Create three **independent** Ed25519 keypairs securely: deploy and backup
-   Actions-to-host keys, and host-to-GitHub backup key. Install the latter as a
-   **write-enabled deploy key on private `RikVoorhaar/recipes-data` only**;
-   GitHub deploy keys with write access can also read that repository. This is
-   not a write-only Git permission. Initialize its `main` branch first. Install
-   its private key as root-only `/etc/recipes/backup_key` (mode 600). The key
-   must be usable noninteractively (no passphrase) and must not be reused for
-   SSH access to the host. The GHCR package must be public, or the host must
-   separately have root-owned read-only GHCR credentials. Pin GitHub's host key in
-   root-owned `/etc/recipes/github_known_hosts`: obtain a host key independently,
-   compare its fingerprint with GitHub's published SSH fingerprints over a
-   trusted channel, and install the verified `github.com` known-hosts line
-   mode 644. Do not accept unverified `ssh-keyscan` output.
+2. **Adapt the existing Compose file; do not overwrite it.** Automation uses
+   `/etc/recipes/docker-compose.yml` and `/etc/recipes/.env` exclusively. Keep
+   your existing proxy, network, settings and persistent data mount; compare
+   [the reference Compose file](../deploy/docker-compose.yml) and make only
+   these necessary changes:
 
-3. Create a dedicated `recipes-automation` account with no group memberships
-   granting Docker access, and a root-owned home and `authorized_keys`:
+   - Service and container name: `recipes`; image:
+     `${RECIPES_IMAGE:?Set RECIPES_IMAGE to an immutable published image digest}`.
+   - Keep the existing `/data` mount and add
+     `/var/lib/recipes/export:/export` (never mount it over application data).
+   - Set `APP__DATABASE_PATH` to `${RECIPES_DATABASE_PATH:-/data/recipes.sqlite3}`
+     and `APP__CONTENT_DIR` to `${RECIPES_CONTENT_DIR:-/data/content}`; preserve
+     any existing nondefault paths in `/etc/recipes/.env`.
+   - Add the reference healthcheck if missing. Keep Compose and `.env` root-owned;
+     `.env` must be mode 600.
+
+   Set exactly one unquoted `RECIPES_IMAGE` line in `.env` to a verified full
+   `ghcr.io/rikvoorhaar/recipes@sha256:...` digest. The published v0.1.0 image
+   at commit `b62ff67` is the bootstrap release, not the #31 automation: wait
+   for its GHCR build to finish and verify its digest. GHCR must be public or
+   root must have separate read-only GHCR credentials. Follow
+   [operations](operations.md) for data ownership, proxy and initial startup;
+   for migration use its [persistent path cutover](operations.md#readable-book-export-and-import).
+   Readable exports exclude tokens, drafts and historical revisions: protect
+   those separately. Start the selected image and verify the book and health;
+   automation refuses a first install or a failed pre-deploy export.
+
+   With shell overrides cleared, record the working image as root:
 
    ```sh
-   useradd --no-create-home --home-dir /var/empty/recipes-automation --shell /bin/sh recipes-automation
-   install -d -o root -g root -m 755 /var/empty/recipes-automation
-   install -d -o root -g root -m 755 /var/empty/recipes-automation/.ssh
+   sudo -i
+   unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --quiet
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
+   chmod 600 /var/lib/recipes/last-successful-image
+   exit
    ```
 
-   Put exactly these two lines, substituting the respective **public** keys, in
-   `/var/empty/recipes-automation/.ssh/authorized_keys`, owned root:root mode 644. Each line is one line, including its key type and key:
+3. **Set up three independent Ed25519 keypairs.** Two are Actions-to-host
+   deploy and backup keys; the third is the host-to-GitHub backup key. Initialize
+   private `RikVoorhaar/recipes-data` on `main`, and add the third public key as
+   a write-enabled deploy key on that repository only (it can also read it).
+   Install its unencrypted private key as root-owned mode-600
+   `/etc/recipes/backup_key`. Independently verify GitHub's SSH host fingerprint
+   against its published fingerprints and put the verified `github.com`
+   known-hosts line in root-owned mode-644 `/etc/recipes/github_known_hosts`.
+   Never trust unverified `ssh-keyscan` output or reuse the host backup key for
+   VPS login.
+
+4. **Restrict host access.** Create an account without Docker group access:
+
+   ```sh
+   sudo useradd --no-create-home --home-dir /var/empty/recipes-automation --shell /bin/sh recipes-automation
+   sudo install -d -o root -g root -m 755 /var/empty/recipes-automation /var/empty/recipes-automation/.ssh
+   ```
+
+   Create root-owned mode-644
+   `/var/empty/recipes-automation/.ssh/authorized_keys` with exactly these two
+   lines, replacing each placeholder with its corresponding public key:
 
    ```text
    restrict,command="/usr/local/libexec/recipes-ssh deploy" ssh-ed25519 DEPLOY_PUBLIC_KEY
    restrict,command="/usr/local/libexec/recipes-ssh backup" ssh-ed25519 BACKUP_PUBLIC_KEY
    ```
 
-   Ensure sshd permits this account's public-key login and enforces
-   `authorized_keys` and `restrict`. Do not enable other login methods for this
-   account; verify effective sshd policy (`sshd -T -C ...`). Using `visudo`,
-   install root-owned mode-440 `/etc/sudoers.d/recipes-automation`:
+   Using `visudo`, create root-owned mode-440
+   `/etc/sudoers.d/recipes-automation` containing:
 
    ```text
    recipes-automation ALL=(root) NOPASSWD: /usr/local/libexec/recipes-ops backup, /usr/local/libexec/recipes-ops deploy *
    ```
 
-   The wildcard is safe only in combination with the root-owned forced-command
-   front door and its strict digest validation; the root operation validates it
-   again. Do not allow this account an interactive shell, alternate SSH keys,
-   unrestricted sudo, writable scripts, or Docker group membership. Test that
-   arbitrary commands, forwarding, backup-key deploy, and malformed digests
-   are rejected before enabling Actions.
+   The sudo wildcard relies on the root-owned forced command and its strict
+   digest validation. Ensure sshd permits public-key login and enforces
+   `authorized_keys` and `restrict` (`sshd -T -C ...`); disable other login
+   methods, alternate keys, interactive access and other sudo grants.
 
-4. Create `/etc/recipes/.env` mode 600 containing `RECIPES_IMAGE` with a
-   verified existing GHCR digest and optional app settings as in
-   [operations](operations.md). Set up `/etc/recipes/recipes-data` for UID/GID 10001. For migration, restore the verified readable book and provision new
-   tokens as documented there; this export does **not** preserve tokens, drafts,
-   or historical revisions. Retain independent protected backups of that private
-   state. For a fresh empty directory only, use
-   `install -d -m 700 -o 10001 -g 10001 /etc/recipes/recipes-data`.
-   Initial install is deliberately manual. As root, after reviewing `.env` and
-   the Compose file. Clear shell overrides so these commands and automation
-   select the same image and data paths:
+5. **Configure GitHub.** Independently verify the VPS SSH host fingerprint and
+   set these **production environment secrets**:
 
-   ```sh
-   unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME
-   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --quiet
-   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
-   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
-   chmod 600 /var/lib/recipes/last-successful-image
-   ```
+   - `RECIPES_DEPLOY_SSH_KEY`: deploy private key
+   - `RECIPES_BACKUP_SSH_KEY`: backup private key
+   - `RECIPES_SSH_KNOWN_HOSTS`: verified VPS known-hosts line
+   - `RECIPES_BACKUP_MONITOR_URL`: HTTPS success-ping URL
 
-   For migration, carry out the exact persistent path cutover and secret-safe
-   effective-config validation in [Readable book export and import](operations.md#readable-book-export-and-import),
-   then verify the migrated book with the base file alone. An import-only
-   override does not persist into automation. Check health and the book. Automated deployment
-   refuses to proceed if no service is running or its pre-deploy export fails;
-   it will never silently treat this as a first install.
+   Set repository variables `RECIPES_SSH_HOST` (DNS name or IPv4) and
+   `RECIPES_SSH_USER` (`recipes-automation`). Leave
+   `RECIPES_AUTOMATION_ENABLED` unset until verification. Environment approvals
+   must not indefinitely delay scheduled backups.
 
-5. Independently verify the VPS SSH host key fingerprint with the administrator
-   through a trusted channel; put its exact known-hosts line in GitHub
-   environment secret `RECIPES_SSH_KNOWN_HOSTS`. Configure the `production`
-   environment secrets `RECIPES_DEPLOY_SSH_KEY`, `RECIPES_BACKUP_SSH_KEY`, and
-   `RECIPES_BACKUP_MONITOR_URL` (HTTPS success-ping URL). Set repository
-   variables `RECIPES_SSH_HOST` (DNS name or IPv4) and `RECIPES_SSH_USER`
-   (`recipes-automation`). Keep the two private SSH keys separate and never
-   print them. Set repository variable `RECIPES_AUTOMATION_ENABLED` to `true`
-   only after completing verification. Use environment protections as desired,
-   taking care that approvals do not indefinitely delay scheduled backups.
+## Verify and enable
 
-## Verification and recovery
+1. Run `make ci` locally. Test the forced keys reject arbitrary commands,
+   forwarding, cross-key commands and malformed digests. For isolated tests and
+   failure scenarios see [verification and recovery](release-automation-recovery.md).
+2. Set repository variable `RECIPES_AUTOMATION_ENABLED` to `true`, then manually
+   run **Backup book**. Confirm private `recipes-data` has `main:book/current`
+   and the monitor received a success ping; do not expose book contents.
+3. Confirm the next stable release includes the merged automation: its release
+   workflow builds and deploys the tested image digest. v0.1.0 will not deploy
+   automatically. Backups run at 02:23 UTC on GitHub; configure missed-run
+   alerts with enough grace for GitHub delays and monitor disabled schedules.
 
-Use a separate test host and a separate test data repository or deliberately
-plan the first production release. The host script fixes the production backup
-repository name, so isolated end-to-end testing requires an independently
-reviewed test copy with only that constant changed; never point a test at the
-real book. Run `python3 -m unittest discover -s tests -p 'ops_release_test.py'
--v` and `make ci` locally. The local test uses a temporary Git repository and
-mock Docker, not a VPS or GitHub. Test forced-key restrictions with invalid
-commands and each other key's command, a failed export/push, a no-change
-backup, a changed export, lock contention, a failed healthcheck, and a release
-from the isolated setup before trusting production. Trigger the backup
-workflow manually after provisioning; confirm the private repository's
-`main:book/current` and external monitor, without publishing its contents.
-
-Nightly scheduling is GitHub-hosted at 02:23 UTC. Configure the external
-missed-run monitor with a grace period allowing GitHub delays (for example 48
-hours), and alerts to an operator. GitHub may disable schedules after 60 days
-of public-repository inactivity; inspect the Actions workflow, re-enable the
-schedule if disabled, run a manual backup, and investigate any alert. The
-success ping occurs only after a successful SSH backup, including the verified
-no-change case; ping failures also fail the workflow.
-
-The shared host flock serializes nightly backup and deploy. Each spawned client
-inherits the locked descriptor and runs in a separate session, so losing or
-killing the SSH-side parent does not release the lock while that client remains
-alive. A pending deployment also blocks scheduled backups until explicitly
-recovered; the missed-run monitor will therefore alert. A failed pre-deploy
-backup or pull leaves the service and persistent selection untouched. Before
-replacement, automation writes `deploy-pending.json` and atomically blanks
-`RECIPES_IMAGE` in `/etc/recipes/.env`. It invokes Compose with the candidate
-only in its own environment, and writes the new persistent selection only after
-`up --wait` succeeds. If replacement, health, persistence, or the process
-fails, the container may be new or unhealthy and the pending marker remains.
-Usually the selection is blank, so ordinary Compose commands fail instead of
-silently recreating the previous version; a crash after writing the healthy
-selection but before removing the marker can leave the new selection present.
-In either case subsequent automated deploys refuse to run until recovery. Never
-override `RECIPES_IMAGE` in your shell to bypass the blank selection.
-If there is no pending marker, a failed backup or pull did not begin
-replacement: inspect the private diagnostics, fix the cause, and rerun the
-failed release job in GitHub Actions. Do not change the selected image merely
-to clear such a failure.
-
-To recover, use a separate administrator login, **not** the restricted SSH
-keys. Disable the GitHub automation variable and take the same lock (the
-following opens a root shell holding it until `exit`):
-
-```sh
-sudo flock /var/lib/recipes/operations.lock /bin/bash
-cd /etc/recipes
-unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME
-cat /var/lib/recipes/deploy-pending.json
-docker inspect --format '{{.Config.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' recipes
-tail -n 100 /var/lib/recipes/operations.log
-```
-
-The pending file contains the previous and candidate digests, not credentials.
-Acquiring the lock only establishes that the original lock-holding client has
-exited; Docker's daemon can continue an already accepted request after a
-client exits, and a detached Compose/plugin descendant may also outlive its
-parent. Before issuing any recovery command or clearing the marker, inspect
-running Compose clients (`ps -eo pid,ppid,pgid,args | grep '[d]ocker.*compose'`)
-and the recipes container's state, and investigate any remaining daemon work
-using the host's Docker service logs and events. Wait until the operator has
-established that the previous operation has finished and the service state is
-stable. There is no general daemon-side completion guarantee from the flock or
-from a single `docker inspect`; if uncertain, retain the marker and do not
-resume automation or start another operation.
-
-Privately inspect container logs (`docker logs --tail 100 recipes`) and the
-root-only `operations.log` as needed; do not paste them into Actions, issues or
-chat. The latter contains timestamped fixed stage/category/status labels only,
-not raw Git/Docker output. For example, `git-clone host-key` means verify
-`/etc/recipes/github_known_hosts`, `git-clone authentication` means check the
-scoped key, `git-push git-conflict` means inspect the remote branch, and
-`docker-compose health` means inspect the container. `command-failed` means
-check host service/network/container logs; `state-write io-error` means check
-disk space and root-owned file permissions. Missing logs can indicate a
-permissions or full-disk problem.
-
-A failed `docker exec ... export` also writes up to 8 KiB of its stderr to
-`/var/lib/recipes/export-failure.log`, root-owned mode 600. The script redacts
-common credential-bearing lines, URLs and identifiers, but **redaction is not
-complete**: this file can contain private paths, recipe data or secrets. Inspect
-it only through the root administrator channel (`sudo cat
-/var/lib/recipes/export-failure.log`), never in Actions, issues or chat. Each
-failure replaces the previous file; a successful export deletes it, and an
-operation removes it if it is at least 24 hours old. This is not a timer: if no
-operation runs, it can remain longer. Delete it promptly after investigation
-and ensure the host's root-only log retention policy removes it within 24 hours
-even when automation is idle. The regular `operations.log` contains only the
-fixed labels described above; neither file is sent back through SSH.
-
-Decide explicitly whether the candidate or a previously successful image is
-compatible with the **current** database; schema migrations are **not** rolled
-back atomically with the image. If uncertain, stop and restore into a separate
-fresh database using [operations](operations.md#readable-book-export-and-import);
-preserve tokens/drafts separately. Do not automatically fall back. As root,
-edit only the `RECIPES_IMAGE=` line of `/etc/recipes/.env` to the selected
-verified full digest from the pending file or the root-only
-`last-successful-image` / `previous-successful-image` files. Preserve all data
-path and secret lines, and ensure root ownership and mode 600. Then, still
-holding the lock:
-
-```sh
-docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --quiet
-docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
-docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
-chmod 600 /var/lib/recipes/last-successful-image
-```
-
-If any command fails, keep the marker and investigate. Validate the effective
-data paths and mounts using the secret-safe command in
-[operations](operations.md#readable-book-export-and-import), then check health,
-book and tokens. Only after successful verification remove
-`/var/lib/recipes/deploy-pending.json`, exit the lock shell, and re-enable
-automation. Never delete data or force-push to recover a failed deployment.
-
-Backups clone fresh `main`, export a checked managed tree and push only changes
-under `book/current`. A concurrent external Git writer can cause a failed push;
-investigate and retry, never force-push. Metadata-only timestamp or app-version
-changes do not create commits. Keep the repository private: book exports are
-sensitive. Workflows and host scripts suppress book and command output, but
-operators must also avoid sharing private logs and data.
+For deployment failures, sensitive logs, pending markers and safe recovery,
+use the [recovery reference](release-automation-recovery.md).

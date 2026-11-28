@@ -44,7 +44,7 @@ async fn snapshot_is_repeatable_and_excludes_private_state() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO api_tokens VALUES('secret-token-hash','private-label')")
+    sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES('secret-token-hash','private-label','private-owner','now')")
         .execute(&pool)
         .await
         .unwrap();
@@ -52,7 +52,7 @@ async fn snapshot_is_repeatable_and_excludes_private_state() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_drafts(id,owner_token_hash,revision,document,created_at,updated_at) VALUES('draft_secret','secret-token-hash',1,'private-draft-content','now','now')")
+    sqlx::query("INSERT INTO recipe_drafts(id,owner_token_id,revision,document,created_at,updated_at) VALUES('draft_secret','private-owner',1,'private-draft-content','now','now')")
         .execute(&pool).await.unwrap();
     std::fs::write(dir.path().join("img_public"), b"public-image").unwrap();
     std::fs::write(dir.path().join("dimg_secret"), b"private-image").unwrap();

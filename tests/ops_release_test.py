@@ -1,9 +1,12 @@
 import hashlib
 import importlib.machinery
+import contextlib
+import io
 import json
 import multiprocessing
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +19,12 @@ ssh = importlib.machinery.SourceFileLoader("release_ssh", str(BASE / "deploy/bin
 
 
 class ReleaseOperations(unittest.TestCase):
+    def setup_selection(self, root):
+        dotenv = root / ".env"
+        old = ops.IMAGE + "@sha256:" + "b" * 64
+        dotenv.write_text(f"# keep\nRECIPES_IMAGE={old}\nAPP__OPENROUTER_API_KEY=private-secret\n")
+        return dotenv, old
+
     def test_forced_command_modes_and_injection(self):
         digest = "sha256:" + "a" * 64
         for mode, command, allowed in [
@@ -35,10 +44,17 @@ class ReleaseOperations(unittest.TestCase):
                     self.assertEqual(call.called, allowed)
 
     def test_failed_backup_never_replaces_service(self):
-        with patch.object(ops, "backup", side_effect=ValueError("offline")), patch.object(ops, "run") as run:
-            with self.assertRaises(ValueError):
-                ops.deploy("sha256:" + "a" * 64)
-            run.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, old = self.setup_selection(root)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(
+                ops, "backup", side_effect=ValueError("offline")
+            ), patch.object(ops, "run") as run:
+                with self.assertRaises(ValueError):
+                    ops.deploy("sha256:" + "a" * 64)
+                run.assert_not_called()
+            self.assertIn(old, dotenv.read_text())
+            self.assertFalse((root / "deploy-pending.json").exists())
         with patch.object(ops, "backup") as backup:
             with self.assertRaises(ValueError):
                 ops.deploy("sha256:not-a-digest")
@@ -47,10 +63,9 @@ class ReleaseOperations(unittest.TestCase):
     def test_deploy_uses_fixed_image_after_backup_and_records_previous(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            last = root / "last-successful-image"
-            last.write_text("old image\n")
+            dotenv, old = self.setup_selection(root)
             calls = []
-            with patch.object(ops, "ROOT", root), patch.object(
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(
                 ops, "backup", side_effect=lambda: calls.append("backup")
             ), patch.object(ops, "run", side_effect=lambda *a, **kw: calls.append((a, kw))):
                 ops.main(["deploy", "sha256:" + "a" * 64])
@@ -58,19 +73,120 @@ class ReleaseOperations(unittest.TestCase):
             self.assertEqual(calls[1][0], ("/usr/bin/docker", "pull", ops.IMAGE + "@sha256:" + "a" * 64))
             self.assertEqual(calls[2][0][-1], "recipes")
             self.assertEqual(calls[2][1]["env"]["RECIPES_IMAGE"], ops.IMAGE + "@sha256:" + "a" * 64)
-            self.assertEqual((root / "previous-successful-image").read_text(), "old image\n")
+            self.assertEqual((root / "previous-successful-image").read_text(), old + "\n")
+            self.assertIn("RECIPES_IMAGE=" + ops.IMAGE + "@sha256:" + "a" * 64, dotenv.read_text())
+            self.assertIn("APP__OPENROUTER_API_KEY=private-secret", dotenv.read_text())
+            self.assertFalse((root / "deploy-pending.json").exists())
 
     def test_failed_health_does_not_claim_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "last-successful-image").write_text("old image\n")
-            with patch.object(ops, "ROOT", root), patch.object(ops, "backup"), patch.object(
+            dotenv, old = self.setup_selection(root)
+            (root / "last-successful-image").write_text(old + "\n")
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(
                 ops, "run", side_effect=[None, subprocess.CalledProcessError(1, "compose")]
             ):
                 with self.assertRaises(subprocess.CalledProcessError):
                     ops.deploy("sha256:" + "a" * 64)
-            self.assertEqual((root / "last-successful-image").read_text(), "old image\n")
+                with self.assertRaises(ValueError):
+                    ops.deploy("sha256:" + "c" * 64)
+            self.assertEqual((root / "last-successful-image").read_text(), old + "\n")
             self.assertFalse((root / "previous-successful-image").exists())
+            self.assertIn("RECIPES_IMAGE=\n", dotenv.read_text())
+            self.assertEqual(json.loads((root / "deploy-pending.json").read_text())["previous"], old)
+
+    def test_pull_failure_leaves_selection_and_service_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, old = self.setup_selection(root)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(
+                ops, "run", side_effect=subprocess.CalledProcessError(1, "pull")
+            ) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ops.deploy("sha256:" + "a" * 64)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn(old, dotenv.read_text())
+            self.assertFalse((root / "deploy-pending.json").exists())
+
+    def test_compose_selection_after_success_and_failure(self):
+        if not shutil.which("docker"):
+            self.skipTest("Docker Compose CLI unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, old = self.setup_selection(root)
+            compose = root / "docker-compose.yml"
+            compose.write_text("services:\n  recipes:\n    image: ${RECIPES_IMAGE:?missing image}\n")
+            def selected():
+                env = {key: value for key, value in os.environ.items() if key not in ("RECIPES_IMAGE", "COMPOSE_FILE", "COMPOSE_ENV_FILES")}
+                return subprocess.run(["docker", "compose", "-f", str(compose), "config", "--images"], env=env, text=True, capture_output=True)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(ops, "run"):
+                ops.deploy("sha256:" + "a" * 64)
+            self.assertEqual(selected().stdout.strip(), ops.IMAGE + "@sha256:" + "a" * 64)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(
+                ops, "run", side_effect=[None, subprocess.CalledProcessError(1, "compose")]
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ops.deploy("sha256:" + "c" * 64)
+            self.assertNotEqual(selected().returncode, 0)
+
+    def test_restored_paths_survive_deploy_in_the_actual_compose_config(self):
+        if not shutil.which("docker"):
+            self.skipTest("Docker Compose CLI unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, _ = self.setup_selection(root)
+            with dotenv.open("a") as stream:
+                stream.write("RECIPES_DATABASE_PATH=/data/restore.sqlite3\nRECIPES_CONTENT_DIR=/data/restore-content\n")
+            compose = root / "docker-compose.yml"
+            shutil.copyfile(BASE / "deploy/docker-compose.yml", compose)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "COMPOSE", compose), patch.object(ops, "backup"), patch.object(ops, "run") as run:
+                ops.deploy("sha256:" + "a" * 64)
+            self.assertIn("--env-file", run.call_args.args)
+            env = {key: value for key, value in os.environ.items() if key not in ("RECIPES_IMAGE", "RECIPES_DATABASE_PATH", "RECIPES_CONTENT_DIR", "COMPOSE_FILE", "COMPOSE_ENV_FILES")}
+            result = subprocess.run(["docker", "compose", "--env-file", str(dotenv), "-f", str(compose), "config", "--format", "json"], env=env, text=True, capture_output=True, check=True)
+            config = json.loads(result.stdout)["services"]["recipes"]
+            self.assertEqual(config["environment"]["APP__DATABASE_PATH"], "/data/restore.sqlite3")
+            self.assertEqual(config["environment"]["APP__CONTENT_DIR"], "/data/restore-content")
+            self.assertEqual(config["image"], ops.IMAGE + "@sha256:" + "a" * 64)
+
+    def test_private_subprocess_diagnostics_do_not_disclose_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "private-secret book-content"
+            failure = subprocess.CalledProcessError(128, "git", stderr="Host key verification failed " + secret)
+            output = io.StringIO()
+            with patch.object(ops, "ROOT", root), patch.object(ops.subprocess, "run", side_effect=failure), contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ops.run("/usr/bin/git", "clone")
+            self.assertNotIn(secret, output.getvalue())
+            log = (root / "operations.log").read_text()
+            self.assertIn("stage=git-clone category=host-key status=128", log)
+            self.assertNotIn(secret, log)
+            self.assertEqual((root / "operations.log").stat().st_mode & 0o777, 0o600)
+
+    def test_persistence_failure_stays_fail_closed_until_operator_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, old = self.setup_selection(root)
+            write = ops.atomic_write
+            def fail_selection(path, data):
+                if path == dotenv and "sha256:" + "a" * 64 in data:
+                    raise OSError("simulated disk failure")
+                write(path, data)
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(ops, "run"), patch.object(ops, "atomic_write", side_effect=fail_selection):
+                with self.assertRaises(OSError):
+                    ops.deploy("sha256:" + "a" * 64)
+                self.assertIn("RECIPES_IMAGE=\n", dotenv.read_text())
+                self.assertTrue((root / "deploy-pending.json").exists())
+                with self.assertRaises(ValueError):
+                    ops.deploy("sha256:" + "c" * 64)
+            # The operator has assessed migration compatibility, selected a digest,
+            # checked health, then explicitly cleared the recovery marker.
+            dotenv.write_text(dotenv.read_text().replace("RECIPES_IMAGE=\n", f"RECIPES_IMAGE={old}\n"))
+            (root / "deploy-pending.json").unlink()
+            with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(ops, "run"):
+                ops.deploy("sha256:" + "c" * 64)
+            self.assertIn("sha256:" + "c" * 64, dotenv.read_text())
 
     def test_rejects_manifest_traversal_and_bad_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:

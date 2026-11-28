@@ -6,8 +6,8 @@ services:
     env_file: .env
     environment:
       APP__BIND_ADDR: 0.0.0.0:3000
-      APP__DATABASE_PATH: /data/recipes.sqlite3
-      APP__CONTENT_DIR: /data/content
+      APP__DATABASE_PATH: ${RECIPES_DATABASE_PATH:-/data/recipes.sqlite3}
+      APP__CONTENT_DIR: ${RECIPES_CONTENT_DIR:-/data/content}
       APP__PUBLIC_BASE_URL: https://recipes.rikvoorhaar.com
     volumes:
       - ./recipes-data:/data

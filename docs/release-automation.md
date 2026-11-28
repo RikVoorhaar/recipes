@@ -30,7 +30,9 @@ fixed to `ghcr.io/rikvoorhaar/recipes`.
    this root-owned Compose file. Preserve container name `recipes`, service
    name `recipes`, fixed `${RECIPES_IMAGE}` image, `/data` and
    `/var/lib/recipes/export:/export` mounts and the healthcheck. Never mount
-   the export mount over application data. Configure the Traefik network and
+   the export mount over application data. Preserve the base file's
+   `${RECIPES_DATABASE_PATH:-...}` and `${RECIPES_CONTENT_DIR:-...}` settings;
+   they are the single persistent source for restored paths. Configure the Traefik network and
    DNS as described in [operations](operations.md).
 
 2. Create three **independent** Ed25519 keypairs securely: deploy and backup
@@ -88,16 +90,21 @@ fixed to `ghcr.io/rikvoorhaar/recipes`.
    state. For a fresh empty directory only, use
    `install -d -m 700 -o 10001 -g 10001 /etc/recipes/recipes-data`.
    Initial install is deliberately manual. As root, after reviewing `.env` and
-   the Compose file:
+   the Compose file. Clear shell overrides so these commands and automation
+   select the same image and data paths:
 
    ```sh
-   docker compose -f /etc/recipes/docker-compose.yml config --quiet
-   docker compose -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
-   docker compose -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
+   unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --quiet
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
+   docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
    chmod 600 /var/lib/recipes/last-successful-image
    ```
 
-   Check its health and migrated book. Automated deployment
+   For migration, carry out the exact persistent path cutover and secret-safe
+   effective-config validation in [Readable book export and import](operations.md#readable-book-export-and-import),
+   then verify the migrated book with the base file alone. An import-only
+   override does not persist into automation. Check health and the book. Automated deployment
    refuses to proceed if no service is running or its pre-deploy export fails;
    it will never silently treat this as a first install.
 
@@ -135,16 +142,72 @@ schedule if disabled, run a manual backup, and investigate any alert. The
 success ping occurs only after a successful SSH backup, including the verified
 no-change case; ping failures also fail the workflow.
 
-The shared host flock serializes nightly backup and deploy. A deploy backs up
-before pulling/replacing; a failed pre-deploy backup leaves the running service
-untouched. Once replacement begins, failure or timeout may leave a new or
-unhealthy container. Inspect Compose health and logs privately. The files
-`/var/lib/recipes/last-successful-image` and `previous-successful-image` record
-successful image digests; retain GHCR images and verify the appropriate digest
-before manually setting `RECIPES_IMAGE` and recreating only the service. Schema
-migrations are **not** rolled back atomically with an image rollback. Assess
-compatibility first; restore into a separate fresh database using the
-documented procedure if needed, and protect tokens/drafts separately.
+The shared host flock serializes nightly backup and deploy. A failed pre-deploy
+backup or pull leaves the service and persistent selection untouched. Before
+replacement, automation writes `deploy-pending.json` and atomically blanks
+`RECIPES_IMAGE` in `/etc/recipes/.env`. It invokes Compose with the candidate
+only in its own environment, and writes the new persistent selection only after
+`up --wait` succeeds. If replacement, health, persistence, or the process
+fails, the container may be new or unhealthy and the pending marker remains.
+Usually the selection is blank, so ordinary Compose commands fail instead of
+silently recreating the previous version; a crash after writing the healthy
+selection but before removing the marker can leave the new selection present.
+In either case subsequent automated deploys refuse to run until recovery. Never
+override `RECIPES_IMAGE` in your shell to bypass the blank selection.
+If there is no pending marker, a failed backup or pull did not begin
+replacement: inspect the private diagnostics, fix the cause, and rerun the
+failed release job in GitHub Actions. Do not change the selected image merely
+to clear such a failure.
+
+To recover, use a separate administrator login, **not** the restricted SSH
+keys. Disable the GitHub automation variable and take the same lock (the
+following opens a root shell holding it until `exit`):
+
+```sh
+sudo flock /var/lib/recipes/operations.lock /bin/bash
+cd /etc/recipes
+unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME
+cat /var/lib/recipes/deploy-pending.json
+docker inspect --format '{{.Config.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' recipes
+tail -n 100 /var/lib/recipes/operations.log
+```
+
+The pending file contains the previous and candidate digests, not credentials.
+Privately inspect container logs (`docker logs --tail 100 recipes`) and the
+root-only `operations.log` as needed; do not paste them into Actions, issues or
+chat. The latter contains timestamped fixed stage/category/status labels only,
+not raw Git/Docker output. For example, `git-clone host-key` means verify
+`/etc/recipes/github_known_hosts`, `git-clone authentication` means check the
+scoped key, `git-push git-conflict` means inspect the remote branch, and
+`docker-compose health` means inspect the container. `command-failed` means
+check host service/network/container logs; `state-write io-error` means check
+disk space and root-owned file permissions. Missing logs can indicate a
+permissions or full-disk problem. Raw output is intentionally not retained.
+
+Decide explicitly whether the candidate or a previously successful image is
+compatible with the **current** database; schema migrations are **not** rolled
+back atomically with the image. If uncertain, stop and restore into a separate
+fresh database using [operations](operations.md#readable-book-export-and-import);
+preserve tokens/drafts separately. Do not automatically fall back. As root,
+edit only the `RECIPES_IMAGE=` line of `/etc/recipes/.env` to the selected
+verified full digest from the pending file or the root-only
+`last-successful-image` / `previous-successful-image` files. Preserve all data
+path and secret lines, and ensure root ownership and mode 600. Then, still
+holding the lock:
+
+```sh
+docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --quiet
+docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml up -d --no-deps --wait --wait-timeout 180 recipes
+docker compose --env-file /etc/recipes/.env -f /etc/recipes/docker-compose.yml config --images > /var/lib/recipes/last-successful-image
+chmod 600 /var/lib/recipes/last-successful-image
+```
+
+If any command fails, keep the marker and investigate. Validate the effective
+data paths and mounts using the secret-safe command in
+[operations](operations.md#readable-book-export-and-import), then check health,
+book and tokens. Only after successful verification remove
+`/var/lib/recipes/deploy-pending.json`, exit the lock shell, and re-enable
+automation. Never delete data or force-push to recover a failed deployment.
 
 Backups clone fresh `main`, export a checked managed tree and push only changes
 under `book/current`. A concurrent external Git writer can cause a failed push;

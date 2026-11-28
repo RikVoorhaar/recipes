@@ -25,6 +25,9 @@ Create `.env` in that directory, restrict it to the deployment operator
 ```dotenv
 # Select a verified published immutable digest; there is no latest tag.
 RECIPES_IMAGE=ghcr.io/rikvoorhaar/recipes@sha256:replace-with-64-hex-digest
+# Optional restored paths under the /data mount; omit for a fresh installation.
+# RECIPES_DATABASE_PATH=/data/restore.sqlite3
+# RECIPES_CONTENT_DIR=/data/restore-content
 # Optional; enables cover generation.
 APP__OPENROUTER_API_KEY=replace-with-provider-key
 # Optional; exact trusted browser origins, comma-separated, no trailing slash.
@@ -39,6 +42,16 @@ without Origin remain usable. Do not put secrets in command arguments.
 The Compose file configures the public base URL explicitly; it is used for MCP
 links, never inferred from request headers. See `config.example.toml` for other
 settings. Environment variables override the optional config file.
+
+For the automated host, use the one root-owned
+`/etc/recipes/docker-compose.yml` and `/etc/recipes/.env` for every operation.
+Run the commands below as root from `/etc/recipes`, after
+`unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME`.
+Shell variables override `.env`; do not export these values. Coordinate manual
+Compose operations with the same lock described in
+[release recovery](release-automation.md#verification-and-recovery).
+The image selection must be exactly one unquoted `RECIPES_IMAGE=...` line.
+Do not run Compose while a deployment is pending recovery.
 
 After reviewing the file and provisioning secrets and storage, use
 `docker compose config --quiet`, then `docker compose up -d`. Check
@@ -126,37 +139,52 @@ and select a **new, nonexistent** database filename and an absent or empty
 content directory. Verify these paths and their parents first; do not remove or
 overwrite an existing database to make the command pass.
 
-For the reference Compose deployment, shell variables and `.env` do **not**
-override the paths explicitly set under `environment:`. In the service
-directory, create `restore.compose.yml` alongside `docker-compose.yml`:
+For the automated deployment, the one persistent base Compose file gets both
+database and content paths from `/etc/recipes/.env`. To restore, first disable
+release automation and hold `/var/lib/recipes/operations.lock` as described in
+the recovery runbook. Stop the service, then set these two lines in the
+root-owned mode-600 `/etc/recipes/.env` (leave `RECIPES_IMAGE` unchanged):
+
+```dotenv
+RECIPES_DATABASE_PATH=/data/restore.sqlite3
+RECIPES_CONTENT_DIR=/data/restore-content
+```
+
+These paths persist for imports, restarts, and automated deploys. In
+`/etc/recipes`, create this **temporary import-only** `restore.compose.yml`:
 
 ```yaml
 services:
   recipes:
-    environment:
-      APP__DATABASE_PATH: /data/restore.sqlite3
-      APP__CONTENT_DIR: /data/restore-content
     volumes:
-      - ./book-export:/export:ro
+      - ./book-export:/restore:ro
 ```
 
 Place the verified readable tree at `./book-export/book`, readable by UID 10001. Ensure `./recipes-data` is writable by UID 10001, and that
 `./recipes-data/restore.sqlite3` and its SQLite sidecars do not exist and
-`./recipes-data/restore-content` is absent or empty. Stop the existing service
-and use **both** files for the import and every subsequent startup:
+`./recipes-data/restore-content` is absent or empty. With the service stopped,
+use both files only for the import; use the base file alone for every startup:
 
 ```sh
 docker compose -f docker-compose.yml stop recipes
-docker compose -f docker-compose.yml -f restore.compose.yml config
-docker compose -f docker-compose.yml -f restore.compose.yml run --rm --no-deps recipes import --src /export/book
-docker compose -f docker-compose.yml -f restore.compose.yml up -d recipes
+docker compose -f docker-compose.yml --env-file .env config --quiet
+docker compose -f docker-compose.yml --env-file .env -f restore.compose.yml run --rm --no-deps recipes import --src /restore/book
+docker compose -f docker-compose.yml --env-file .env up -d --no-deps --wait recipes
 ```
 
-Inspect `config` first to verify both paths and the export mount. The override
-mount is read-only for restore; use a separately configured writable mount
-when exporting. Keep using the override for restarts, or explicitly migrate
-the verified settings into the service configuration. Do not start with the
-base file alone: it points to the old database and content directory.
+Before importing and again before enabling automation, validate the effective
+base configuration without printing its secrets:
+
+```sh
+docker compose -f docker-compose.yml --env-file .env config --format json |
+  python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]["recipes"]; e=s["environment"]; print("database:",e["APP__DATABASE_PATH"],"content:",e["APP__CONTENT_DIR"]); [print("mount:",v.get("source"),"->",v["target"]) for v in s["volumes"]]'
+```
+
+Confirm the expected restored paths and `/data` and `/export` mounts, then
+verify the restored book and health. The temporary `/restore` mount is read-only
+and is not part of the ongoing service. Never start with the temporary override
+as the only place where database paths are configured; automation does not use
+it. Keep the prior data and backup intact for recovery.
 
 The two target paths cannot be published atomically together. The content
 directory is populated first and the database is installed last. A process or

@@ -1,0 +1,320 @@
+#!/usr/bin/python3 -I
+"""Root-only recipes operations. Never accept paths, images or shell commands from SSH."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+ROOT = Path("/var/lib/recipes")
+COMPOSE = Path("/etc/recipes/docker-compose.yml")
+DOTENV = Path("/etc/recipes/.env")
+IMAGE = "ghcr.io/rikvoorhaar/recipes"
+REMOTE = "git@github.com:RikVoorhaar/recipes-data.git"
+ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/root",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_SSH_COMMAND": (
+        "ssh -F /dev/null -i /etc/recipes/backup_key -o IdentitiesOnly=yes -o BatchMode=yes "
+        "-o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null "
+        "-o UserKnownHostsFile=/etc/recipes/github_known_hosts"
+    ),
+}
+MANAGED = re.compile(
+    r"(?:ingredients\.yaml|recipes/(?:deleted/)?[A-Za-z0-9_.-]+--rcp_[A-Za-z0-9_.-]+\.cook|"
+    r"images/[A-Za-z0-9_.-]+--rcp_[A-Za-z0-9_.-]+\.jpg)\Z"
+)
+LOCK_FD = None
+EXPORT_DIAGNOSTIC = "export-failure.log"
+EXPORT_DIAGNOSTIC_MAX_AGE = 24 * 60 * 60
+
+
+def diagnostic(stage, category, status=None):
+    """Only fixed labels and numeric status go to the private host log."""
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        line = f"{datetime.now(timezone.utc).isoformat()} stage={stage} category={category}"
+        if status is not None:
+            line += f" status={status}"
+        fd = os.open(ROOT / "operations.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as log:
+            log.write(line + "\n")
+    except OSError:
+        pass
+
+
+def command_stage(args):
+    if args[0] == "/usr/bin/git":
+        for action in ("clone", "ls-remote", "rev-parse", "add", "commit", "push"):
+            if action in args:
+                return "git-" + action
+    if args[0] == "/usr/bin/docker":
+        for action in ("inspect", "exec", "pull", "compose"):
+            if action in args:
+                return "docker-" + action
+    return "subprocess"
+
+
+def failure_category(stderr):
+    text = (stderr or "").lower()
+    for category, phrases in (
+        ("host-key", ("host key verification failed", "remote host identification has changed")),
+        ("authentication", ("permission denied (publickey)", "authentication failed", "could not read username")),
+        ("git-conflict", ("non-fast-forward", "fetch first", "failed to push some refs")),
+        ("network", ("connection refused", "connection timed out", "could not resolve", "network is unreachable")),
+        ("no-space", ("no space left on device",)),
+        ("permission", ("permission denied", "operation not permitted")),
+        ("docker-daemon", ("cannot connect to the docker daemon",)),
+        ("health", ("unhealthy", "healthcheck", "health check", "did not become healthy")),
+    ):
+        if any(phrase in text for phrase in phrases):
+            return category
+    return "command-failed"
+
+
+def export_diagnostic(stderr):
+    """Retain a bounded private diagnostic; it can still contain book data."""
+    lines = []
+    for line in (stderr or "").splitlines():
+        if re.search(r"(?i)authorization|api[_ -]?key|password|secret|token|bearer", line):
+            lines.append("[sensitive line redacted]")
+            continue
+        line = re.sub(r"(?i)\b(?:https?|ssh)://\S+", "[url redacted]", line)
+        line = re.sub(r"\brcp_[A-Za-z0-9_-]+\b", "[identifier redacted]", line)
+        line = re.sub(r"\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]+", "[credential redacted]", line)
+        lines.append("".join(c if c.isprintable() else "?" for c in line))
+    text = "\n".join(lines).encode("utf-8")[:8192].decode("utf-8", errors="ignore")
+    atomic_write(ROOT / EXPORT_DIAGNOSTIC, text + "\n")
+
+
+def expire_export_diagnostic():
+    path = ROOT / EXPORT_DIAGNOSTIC
+    try:
+        if time.time() - path.lstat().st_mtime >= EXPORT_DIAGNOSTIC_MAX_AGE:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def run(*args, env=None, capture=False):
+    is_export = args[:3] == ("/usr/bin/docker", "exec", "recipes") and args[3:6] == (
+        "/app/recipe-app", "export", "--dest"
+    )
+    # An unlinked temporary file avoids a broken stderr pipe killing the Docker
+    # client when the SSH-side parent dies. Its bytes are never sent over SSH.
+    with tempfile.TemporaryFile(mode="w+t", dir=ROOT) as errors:
+        try:
+            result = subprocess.run(
+                args, check=True, env=env or ENV, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                stderr=errors, text=True,
+                pass_fds=(LOCK_FD,) if LOCK_FD is not None else (),
+                start_new_session=True,
+            )
+            if is_export:
+                (ROOT / EXPORT_DIAGNOSTIC).unlink(missing_ok=True)
+            return result.stdout
+        except subprocess.CalledProcessError as error:
+            errors.seek(0)
+            stderr = errors.read(65536) or error.stderr
+            diagnostic(command_stage(args), failure_category(stderr), error.returncode)
+            if is_export:
+                try:
+                    export_diagnostic(stderr)
+                except OSError:
+                    diagnostic("export-diagnostic", "io-error")
+            raise
+        except OSError:
+            diagnostic(command_stage(args), "execution-error")
+            raise
+
+
+def atomic_write(path, data):
+    """Replace a root-owned state file without exposing partial contents."""
+    try:
+        fd, name = tempfile.mkstemp(prefix=".recipes-", dir=path.parent)
+    except OSError:
+        diagnostic("state-write", "io-error")
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        diagnostic("state-write", "io-error")
+        raise
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def select_image(env_text, image):
+    lines = env_text.splitlines(keepends=True)
+    matches = [i for i, line in enumerate(lines) if re.match(r"^\s*(?:export\s+)?RECIPES_IMAGE\s*=", line)]
+    if len(matches) != 1 or not lines[matches[0]].startswith("RECIPES_IMAGE="):
+        raise ValueError("invalid image selection")
+    old = lines[matches[0]].rstrip("\r\n").removeprefix("RECIPES_IMAGE=")
+    if not re.fullmatch(re.escape(IMAGE) + r"@sha256:[0-9a-f]{64}", old):
+        raise ValueError("invalid selected image")
+    lines[matches[0]] = f"RECIPES_IMAGE={image}\n"
+    return old, "".join(lines)
+
+
+def manifest(directory):
+    if directory.is_symlink() or (directory / "manifest.json").is_symlink():
+        raise ValueError("symlink in manifest")
+    value = json.loads((directory / "manifest.json").read_text())
+    if set(value) != {"format_version", "app_version", "exported_at", "recipes", "ingredients", "files"}:
+        raise ValueError("invalid manifest")
+    if value["format_version"] != 1 or not isinstance(value["files"], dict):
+        raise ValueError("unsupported manifest")
+    for name, expected in value["files"].items():
+        if not isinstance(name, str) or not MANAGED.fullmatch(name):
+            raise ValueError("invalid managed path")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("invalid managed checksum")
+        path = directory
+        for part in name.split("/"):
+            path = path / part
+            if path.is_symlink():
+                raise ValueError("symlink in export")
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError("managed checksum mismatch")
+    return value
+
+
+def meaningful(value):
+    return {key: item for key, item in value.items() if key not in ("app_version", "exported_at")}
+
+
+def backup():
+    running = run("/usr/bin/docker", "inspect", "--format", "{{.State.Running}}", "recipes", capture=True).strip()
+    if running != "true":
+        raise ValueError("recipes is not running; first install requires operator provisioning")
+    export = ROOT / "export"
+    export.mkdir(mode=0o711, exist_ok=True)
+    os.chmod(export, 0o711)
+    # The mount root is fixed and must already be mounted in the running service.
+    with tempfile.TemporaryDirectory(prefix="book-", dir=export) as temp:
+        stage = Path(temp)
+        os.chown(stage, 10001, 10001)
+        dest = stage / "book"
+        run("/usr/bin/docker", "exec", "recipes", "/app/recipe-app", "export", "--dest", f"/export/{stage.name}/book")
+        new = manifest(dest)
+        with tempfile.TemporaryDirectory(prefix="git-", dir=ROOT) as checkout:
+            repo = Path(checkout)
+            run("/usr/bin/git", "clone", "--quiet", "--single-branch", "--branch", "main", REMOTE, str(repo))
+            current = repo / "book" / "current"
+            if current.is_symlink() or (repo / "book").is_symlink() or (current / "manifest.json").is_symlink():
+                raise ValueError("invalid backup destination")
+            old = manifest(current) if (current / "manifest.json").exists() else None
+            if old and meaningful(old) == meaningful(new):
+                local = run("/usr/bin/git", "-C", str(repo), "rev-parse", "HEAD", capture=True).strip()
+                remote = run("/usr/bin/git", "-C", str(repo), "ls-remote", "origin", "refs/heads/main", capture=True).split()
+                if len(remote) != 2 or remote[0] != local:
+                    raise ValueError("backup branch changed during export")
+                print("Backup already up to date")
+                return
+            current.mkdir(parents=True, exist_ok=True)
+            if old:
+                for name in old["files"]:
+                    (current / name).unlink()
+            for name in new["files"]:
+                target = current / name
+                if any(part.is_symlink() for part in (target, target.parent, target.parent.parent)):
+                    raise ValueError("symlink in export destination")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise ValueError("unmanaged export destination exists")
+                shutil.copyfile(dest / name, target)
+            shutil.copyfile(dest / "manifest.json", current / "manifest.json")
+            manifest(current)
+            run("/usr/bin/git", "-C", str(repo), "add", "--force", "-A", "--", "book/current")
+            run("/usr/bin/git", "-C", str(repo), "-c", "user.name=recipes backup", "-c",
+                "user.email=recipes-backup@localhost", "commit", "--quiet", "-m", "Update book backup")
+            run("/usr/bin/git", "-C", str(repo), "push", "--quiet", "origin", "HEAD:refs/heads/main")
+    print("Backup committed and pushed")
+
+
+def deploy(digest):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("invalid digest")
+    pending = ROOT / "deploy-pending.json"
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("unfinished deployment requires operator recovery")
+    original = DOTENV.read_text()
+    image = IMAGE + "@" + digest
+    old, disabled = select_image(original, "")
+    _, selected = select_image(original, image)
+    backup()
+    env = {**ENV, "RECIPES_IMAGE": image}
+    compose = ("/usr/bin/docker", "compose", "--env-file", str(DOTENV), "-f", str(COMPOSE))
+    run("/usr/bin/docker", "pull", image)
+    atomic_write(pending, json.dumps({"previous": old, "candidate": image}) + "\n")
+    # Invalidate the persistent selection before any possible service replacement.
+    # On interruption or failed health, normal Compose commands fail closed.
+    atomic_write(DOTENV, disabled)
+    run(*compose, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "180", "recipes", env=env)
+    atomic_write(ROOT / "previous-successful-image", old + "\n")
+    atomic_write(ROOT / "last-successful-image", image + "\n")
+    atomic_write(DOTENV, selected)
+    pending.unlink()
+    print("Deployment healthy")
+
+
+def main(args):
+    global LOCK_FD
+    if args != ["backup"] and not (len(args) == 2 and args[0] == "deploy" and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])):
+        raise ValueError("invalid operation")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ROOT / "operations.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        LOCK_FD = lock.fileno()
+        try:
+            expire_export_diagnostic()
+            if args[0] == "backup":
+                pending = ROOT / "deploy-pending.json"
+                if pending.exists() or pending.is_symlink():
+                    raise ValueError("unfinished deployment requires operator recovery")
+                backup()
+            else:
+                deploy(args[1])
+        finally:
+            LOCK_FD = None
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as error:
+        known = {
+            "unfinished deployment requires operator recovery": "recovery-required",
+            "invalid image selection": "invalid-image-selection",
+            "invalid selected image": "invalid-selected-image",
+            "recipes is not running; first install requires operator provisioning": "service-not-running",
+            "backup branch changed during export": "backup-branch-changed",
+            "invalid manifest": "invalid-manifest",
+            "managed checksum mismatch": "checksum-mismatch",
+        }
+        diagnostic("operation", known.get(str(error), "failed") if isinstance(error, ValueError) else "failed")
+        print("Recipes operation failed; inspect the host privately.", file=sys.stderr)
+        sys.exit(1)

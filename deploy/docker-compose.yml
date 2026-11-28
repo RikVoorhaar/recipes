@@ -1,16 +1,17 @@
 services:
   recipes:
-    image: ghcr.io/rikvoorhaar/recipes:${RECIPES_IMAGE_TAG:?Set RECIPES_IMAGE_TAG to a published version, e.g. v1.2.3}
+    image: ${RECIPES_IMAGE:?Set RECIPES_IMAGE to an immutable published image digest}
     container_name: recipes
     restart: unless-stopped
     env_file: .env
     environment:
       APP__BIND_ADDR: 0.0.0.0:3000
-      APP__DATABASE_PATH: /data/recipes.sqlite3
-      APP__CONTENT_DIR: /data/content
+      APP__DATABASE_PATH: ${RECIPES_DATABASE_PATH:-/data/recipes.sqlite3}
+      APP__CONTENT_DIR: ${RECIPES_CONTENT_DIR:-/data/content}
       APP__PUBLIC_BASE_URL: https://recipes.rikvoorhaar.com
     volumes:
       - ./recipes-data:/data
+      - /var/lib/recipes/export:/export
     healthcheck:
       test: ["CMD", "/app/recipe-app", "healthcheck"]
       interval: 30s

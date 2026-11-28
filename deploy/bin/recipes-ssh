@@ -1,0 +1,25 @@
+#!/usr/bin/python3 -I
+"""Forced-command front door. The mode comes from authorized_keys, not the client."""
+import os
+import re
+import subprocess
+import sys
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("deploy", "backup"):
+        return 1
+    mode = sys.argv[1]
+    command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if mode == "backup" and command == "backup":
+        args = ["backup"]
+    elif mode == "deploy" and re.fullmatch(r"deploy sha256:[0-9a-f]{64}", command):
+        args = command.split(" ")
+    else:
+        print("Rejected command", file=sys.stderr)
+        return 1
+    return subprocess.call(["/usr/bin/sudo", "-n", "/usr/local/libexec/recipes-ops", *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

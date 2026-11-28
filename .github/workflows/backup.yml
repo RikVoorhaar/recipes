@@ -1,0 +1,34 @@
+name: Backup book
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  backup:
+    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    env:
+      SSH_KEY: ${{ secrets.RECIPES_BACKUP_SSH_KEY }}
+      KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
+      HOST: ${{ vars.RECIPES_SSH_HOST }}
+      USER: ${{ vars.RECIPES_SSH_USER }}
+      MONITOR_URL: ${{ secrets.RECIPES_BACKUP_MONITOR_URL }}
+    steps:
+      - name: Back up and report success
+        shell: bash
+        run: |
+          set -eu
+          [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$MONITOR_URL" =~ ^https://[^[:space:]\"\\]+$ ]]
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_backup
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_backup ~/.ssh/known_hosts
+          ssh -F /dev/null -i ~/.ssh/id_backup -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" backup
+          printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - > /dev/null

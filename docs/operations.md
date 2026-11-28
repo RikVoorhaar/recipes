@@ -23,8 +23,8 @@ Create `.env` in that directory, restrict it to the deployment operator
 (`chmod 600 .env`), and keep it out of version control:
 
 ```dotenv
-# Select an existing published version; there is no latest tag.
-RECIPES_IMAGE_TAG=v1.2.3
+# Select a verified published immutable digest; there is no latest tag.
+RECIPES_IMAGE=ghcr.io/rikvoorhaar/recipes@sha256:replace-with-64-hex-digest
 # Optional; enables cover generation.
 APP__OPENROUTER_API_KEY=replace-with-provider-key
 # Optional; exact trusted browser origins, comma-separated, no trailing slash.
@@ -43,8 +43,7 @@ settings. Environment variables override the optional config file.
 After reviewing the file and provisioning secrets and storage, use
 `docker compose config --quiet`, then `docker compose up -d`. Check
 `docker compose ps` and `docker compose logs recipes`, public pages, and
-authenticated MCP access. An unauthenticated request to `/mcp` should return
-401. The `recipe-app healthcheck` command probes the configured local listener
+authenticated MCP access. An unauthenticated request to `/mcp` should return 401. The `recipe-app healthcheck` command probes the configured local listener
 without opening or modifying the database. Migrations run on startup.
 
 Create tokens after startup from the host (never via MCP). Each client or
@@ -80,14 +79,10 @@ does not cancel a tool already dispatched: it may finish, including writes,
 after the credential changes. If a batch loses authorization between messages,
 the server returns 401 and does not dispatch the remaining messages; earlier
 messages may already have taken effect.
-Publishing a GitHub release tagged `vMAJOR.MINOR.PATCH` runs checks and then
-builds and publishes that version tag to GHCR. PR and main CI do not build or
-publish an image; the release workflow checks the event's tagged commit and
-builds that same commit, even if the Git tag later moves. It does not publish
-`latest` or deploy.
-Select a real published version with `RECIPES_IMAGE_TAG` before running Compose
-and retain the previous version for rollback. Changing the release or version
-does not automatically update a running deployment; deployment is manual.
+Publishing a stable GitHub release tagged `vMAJOR.MINOR.PATCH` runs checks and
+builds that same commit to GHCR. When explicitly enabled after provisioning, it
+deploys the resulting digest over restricted SSH. See [release automation](release-automation.md)
+for bootstrap, backup, and recovery. PR and main CI do not build or deploy images.
 For local image verification use `make container-build` (optionally override
 `IMAGE`); this only builds locally.
 Before schema-affecting upgrades, make and verify a consistent backup.
@@ -99,7 +94,8 @@ and mounted data: `docker compose stop recipes`, then
 
 ## Backup, restore, and development copies
 
-There is no scheduled backup or borg integration in this deployment.
+The scheduled readable-book backup is described in
+[release automation](release-automation.md); there is no borg integration.
 
 ### Readable book export and import
 
@@ -144,8 +140,7 @@ services:
       - ./book-export:/export:ro
 ```
 
-Place the verified readable tree at `./book-export/book`, readable by UID
-10001. Ensure `./recipes-data` is writable by UID 10001, and that
+Place the verified readable tree at `./book-export/book`, readable by UID 10001. Ensure `./recipes-data` is writable by UID 10001, and that
 `./recipes-data/restore.sqlite3` and its SQLite sidecars do not exist and
 `./recipes-data/restore-content` is absent or empty. Stop the existing service
 and use **both** files for the import and every subsequent startup:
@@ -217,7 +212,7 @@ backup or a running service. Verify restored data and permissions before using
 it with a stopped service; never merge into live data. Restart with
 `docker compose up -d` and check health. `ops.py dev-copy` similarly requires
 a nonexistent destination and clears copied API tokens. Readable export/import
-(#8) and private Git backup/scheduling (#17) are separate work.
+(#8) and private Git backup/scheduling (#17) serve different purposes.
 
 ## Verification
 

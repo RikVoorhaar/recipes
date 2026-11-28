@@ -113,6 +113,10 @@ images, or ingredient history. Keep the existing `scripts/ops.py` procedure
 below as a fallback until a fresh-instance restore has been verified and the
 VPS cutover completed.
 
+A published cover can retain its `dimg_` reference after its private guard is
+removed on publication. Such a current public image is exported to preserve its
+URL; private guarded candidates and unselected draft images are not exported.
+
 For import, the database path must not exist; the content directory must be
 absent or empty, and both parent directories must exist. The import checks
 hashes, validates references and rebuilds into temporary storage before

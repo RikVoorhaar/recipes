@@ -417,7 +417,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
         match (&recipe.image, &recipe.image_ref) {
             (None, None) => {}
             (Some(image), Some(reference)) => {
-                if !reference.starts_with("img_")
+                if !(reference.starts_with("img_") || reference.starts_with("dimg_"))
                     || !reference
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

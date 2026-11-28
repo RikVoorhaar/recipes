@@ -58,7 +58,7 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
     let source_db = root.join("source.sqlite");
     let source_content = root.join("source-content");
     std::fs::create_dir(&source_content).unwrap();
-    std::fs::write(source_content.join("img_soup"), b"image-bytes").unwrap();
+    std::fs::write(source_content.join("dimg_soup"), b"image-bytes").unwrap();
     let pool = database::connect(&source_db).await.unwrap();
     database::migrate(&pool).await.unwrap();
     sqlx::query("INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_salt','salt','salt'),('ing_pepper','pepper','pepper')")
@@ -69,7 +69,7 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','@salt{1%g}',1,'img_soup')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','@salt{1%g}',1,'dimg_soup')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO ingredient_resolution_provenance VALUES('rev',0,'salt','ing_pepper')")
         .execute(&pool)
@@ -181,7 +181,7 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        std::fs::read(target_content.join("img_soup")).unwrap(),
+        std::fs::read(target_content.join("dimg_soup")).unwrap(),
         b"image-bytes"
     );
     let target_pool = database::connect(&target_db).await.unwrap();

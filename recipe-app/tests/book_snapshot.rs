@@ -121,6 +121,38 @@ async fn malicious_recipe_ids_are_not_used_as_paths() {
     );
 }
 
+#[tokio::test]
+async fn published_draft_cover_is_exported_only_after_private_guard_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database::connect(&dir.path().join("book.sqlite"))
+        .await
+        .unwrap();
+    database::migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_1234567890','rev')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','water','dimg_cover')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES('dimg_cover')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("dimg_cover"), b"cover").unwrap();
+    let storage = FileImageStorage::new(dir.path());
+    assert!(book_snapshot::capture(&pool, &storage).await.is_err());
+    sqlx::query("DELETE FROM private_image_refs WHERE image_ref='dimg_cover'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let snapshot = book_snapshot::capture(&pool, &storage).await.unwrap();
+    assert_eq!(snapshot.files["images/soup--rcp_12345678.jpg"], b"cover");
+    assert!(
+        String::from_utf8_lossy(&snapshot.files["recipes/soup--rcp_12345678.cook"])
+            .contains("image_ref: dimg_cover")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_keeps_one_read_view_during_a_live_write() {
     let dir = tempfile::tempdir().unwrap();

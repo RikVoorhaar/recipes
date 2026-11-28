@@ -180,7 +180,9 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
         }
         let stem = format!("{}--{}", slug(&recipe.title), &recipe.id[..12]);
         let image = if let Some(reference) = &recipe.image_ref {
-            if !reference.starts_with("img_")
+            // Published draft covers retain their dimg_ key. The private
+            // guard below, not the prefix alone, determines visibility.
+            if !(reference.starts_with("img_") || reference.starts_with("dimg_"))
                 || !reference
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')

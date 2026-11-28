@@ -2,10 +2,8 @@
 
 ## OpenCode quickstart
 
-The MCP endpoint uses Streamable HTTP; the stdio adapter has been removed.
-It supports the initialize-based protocol revisions through `2025-11-25`, not
-the current `2026-07-28` per-request-metadata protocol. Clients that support
-both eras must use their legacy mode or fallback.
+Connect using the remote MCP endpoint. Modern and older clients are supported;
+see [MCP compatibility and technical details](docs/mcp.md).
 
 Merge this into `~/.config/opencode/opencode.json`:
 
@@ -31,21 +29,8 @@ An operator creates a bearer secret using the host-local CLI described in
 [file substitution](https://opencode.ai/docs/config#variables). Keep it
 outside the repo; never put the secret in config, commands, prompts, or chat.
 
-For browser-based MCP clients, configure trusted origins explicitly using
-`mcp_allowed_origins = ["https://inspector.example"]` in `config.toml`, or
-`APP__MCP_ALLOWED_ORIGINS=https://inspector.example,http://localhost:6274`
-in the server environment (including an environment file or Compose
-`environment:`). Use exact origins without paths or trailing slashes. The
-default is empty: requests without Origin are accepted, but all browser origins
-are rejected until configured. Never derive this allowlist from Host.
-The example configuration explicitly trusts the recipe site's origin; replace
-that value when deploying elsewhere.
-
-Set `public_base_url` in `config.toml` or `APP__PUBLIC_BASE_URL` to the
-externally reachable HTTP(S) base URL to include public recipe and PDF links in
-MCP results. A deployment path prefix is supported. Without it, links are
-omitted; request Host headers are never used. URLs with credentials, query
-strings, or fragments are rejected at startup.
+Operators configuring browser clients or public links should see the
+[MCP configuration guide](docs/mcp.md#server-configuration).
 
 Config reloads automatically; if needed run `/reload`. In that session, use `/mcps` and confirm `recipes` connects, then call `recipes_get_guidelines` through MCP. If MCP or the call is unavailable, stop and ask—do not create a file or bypass MCP.
 

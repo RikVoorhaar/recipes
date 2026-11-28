@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 ROOT = Path("/var/lib/recipes")
@@ -33,6 +34,9 @@ MANAGED = re.compile(
     r"(?:ingredients\.yaml|recipes/(?:deleted/)?[A-Za-z0-9_.-]+--rcp_[A-Za-z0-9_.-]+\.cook|"
     r"images/[A-Za-z0-9_.-]+--rcp_[A-Za-z0-9_.-]+\.jpg)\Z"
 )
+LOCK_FD = None
+EXPORT_DIAGNOSTIC = "export-failure.log"
+EXPORT_DIAGNOSTIC_MAX_AGE = 24 * 60 * 60
 
 
 def diagnostic(stage, category, status=None):
@@ -79,20 +83,61 @@ def failure_category(stderr):
     return "command-failed"
 
 
-def run(*args, env=None, capture=False):
-    # Never relay or persist raw output, which can contain credentials or book data.
+def export_diagnostic(stderr):
+    """Retain a bounded private diagnostic; it can still contain book data."""
+    lines = []
+    for line in (stderr or "").splitlines():
+        if re.search(r"(?i)authorization|api[_ -]?key|password|secret|token|bearer", line):
+            lines.append("[sensitive line redacted]")
+            continue
+        line = re.sub(r"(?i)\b(?:https?|ssh)://\S+", "[url redacted]", line)
+        line = re.sub(r"\brcp_[A-Za-z0-9_-]+\b", "[identifier redacted]", line)
+        line = re.sub(r"\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]+", "[credential redacted]", line)
+        lines.append("".join(c if c.isprintable() else "?" for c in line))
+    text = "\n".join(lines).encode("utf-8")[:8192].decode("utf-8", errors="ignore")
+    atomic_write(ROOT / EXPORT_DIAGNOSTIC, text + "\n")
+
+
+def expire_export_diagnostic():
+    path = ROOT / EXPORT_DIAGNOSTIC
     try:
-        return subprocess.run(
-            args, check=True, env=env or ENV, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-            stderr=subprocess.PIPE, text=True,
-        ).stdout
-    except subprocess.CalledProcessError as error:
-        diagnostic(command_stage(args), failure_category(error.stderr), error.returncode)
-        raise
-    except OSError:
-        diagnostic(command_stage(args), "execution-error")
-        raise
+        if time.time() - path.lstat().st_mtime >= EXPORT_DIAGNOSTIC_MAX_AGE:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def run(*args, env=None, capture=False):
+    is_export = args[:3] == ("/usr/bin/docker", "exec", "recipes") and args[3:6] == (
+        "/app/recipe-app", "export", "--dest"
+    )
+    # An unlinked temporary file avoids a broken stderr pipe killing the Docker
+    # client when the SSH-side parent dies. Its bytes are never sent over SSH.
+    with tempfile.TemporaryFile(mode="w+t", dir=ROOT) as errors:
+        try:
+            result = subprocess.run(
+                args, check=True, env=env or ENV, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                stderr=errors, text=True,
+                pass_fds=(LOCK_FD,) if LOCK_FD is not None else (),
+                start_new_session=True,
+            )
+            if is_export:
+                (ROOT / EXPORT_DIAGNOSTIC).unlink(missing_ok=True)
+            return result.stdout
+        except subprocess.CalledProcessError as error:
+            errors.seek(0)
+            stderr = errors.read(65536) or error.stderr
+            diagnostic(command_stage(args), failure_category(stderr), error.returncode)
+            if is_export:
+                try:
+                    export_diagnostic(stderr)
+                except OSError:
+                    diagnostic("export-diagnostic", "io-error")
+            raise
+        except OSError:
+            diagnostic(command_stage(args), "execution-error")
+            raise
 
 
 def atomic_write(path, data):
@@ -237,15 +282,24 @@ def deploy(digest):
 
 
 def main(args):
+    global LOCK_FD
     if args != ["backup"] and not (len(args) == 2 and args[0] == "deploy" and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])):
         raise ValueError("invalid operation")
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (ROOT / "operations.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args[0] == "backup":
-            backup()
-        else:
-            deploy(args[1])
+        LOCK_FD = lock.fileno()
+        try:
+            expire_export_diagnostic()
+            if args[0] == "backup":
+                pending = ROOT / "deploy-pending.json"
+                if pending.exists() or pending.is_symlink():
+                    raise ValueError("unfinished deployment requires operator recovery")
+                backup()
+            else:
+                deploy(args[1])
+        finally:
+            LOCK_FD = None
 
 
 if __name__ == "__main__":

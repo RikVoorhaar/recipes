@@ -1,13 +1,17 @@
 import hashlib
 import importlib.machinery
 import contextlib
+import fcntl
 import io
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import signal
+import select
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -164,6 +168,57 @@ class ReleaseOperations(unittest.TestCase):
             self.assertNotIn(secret, log)
             self.assertEqual((root / "operations.log").stat().st_mode & 0o777, 0o600)
 
+    def test_failed_export_keeps_private_bounded_actionable_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = io.StringIO()
+            secret = "rcp_privatecredential"
+            def fail_export(*args, **kwargs):
+                kwargs["stderr"].write(
+                    "unknown image read failure: /data/content/missing.jpg\n"
+                    f"Authorization: Bearer {secret}\n" + "x" * 9000
+                )
+                raise subprocess.CalledProcessError(1, "docker")
+            args = ("/usr/bin/docker", "exec", "recipes", "/app/recipe-app", "export", "--dest", "/export/book")
+            with patch.object(ops, "ROOT", root), patch.object(ops.subprocess, "run", side_effect=fail_export), contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ops.run(*args)
+            private = root / ops.EXPORT_DIAGNOSTIC
+            detail = private.read_text()
+            self.assertIn("unknown image read failure: /data/content/missing.jpg", detail)
+            self.assertNotIn(secret, detail)
+            self.assertNotIn("Authorization", detail)
+            self.assertLessEqual(len(detail.encode()), 8193)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(output.getvalue(), "")
+            with patch.object(ops, "ROOT", root), patch.object(ops.subprocess, "run", return_value=subprocess.CompletedProcess(args, 0)):
+                ops.run(*args)
+            self.assertFalse(private.exists())
+
+    def test_expired_export_diagnostic_is_removed_on_next_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            private = root / ops.EXPORT_DIAGNOSTIC
+            private.write_text("old diagnostic")
+            os.utime(private, (1, 1))
+            with patch.object(ops, "ROOT", root), patch.object(ops, "backup"):
+                ops.main(["backup"])
+            self.assertFalse(private.exists())
+
+    def test_pending_deployment_blocks_scheduled_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deploy-pending.json").write_text("{}")
+            with patch.object(ops, "ROOT", root), patch.object(ops, "backup") as backup:
+                with self.assertRaises(ValueError):
+                    ops.main(["backup"])
+                backup.assert_not_called()
+                (root / "deploy-pending.json").unlink()
+                (root / "deploy-pending.json").symlink_to(root / "missing")
+                with self.assertRaises(ValueError):
+                    ops.main(["backup"])
+                backup.assert_not_called()
+
     def test_persistence_failure_stays_fail_closed_until_operator_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -227,6 +282,78 @@ class ReleaseOperations(unittest.TestCase):
                 release.set()
                 first.join(5)
             self.assertEqual(first.exitcode, 0)
+
+    def test_killed_deploy_parent_does_not_release_live_compose_lock(self):
+        ctx = multiprocessing.get_context("fork")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dotenv, _ = self.setup_selection(root)
+            fifo = root / "ready"
+            ack = root / "ack"
+            os.mkfifo(fifo)
+            os.mkfifo(ack)
+            child_pid = None
+            lock_waiter = None
+            def deployment():
+                real_run = ops.run
+                def fake_run(*args, **kwargs):
+                    if args[1:2] == ("pull",):
+                        return None
+                    if args[1:2] == ("compose",):
+                        code = (
+                            "import os,signal,sys\n"
+                            "def report(*_):\n"
+                            " os.write(2,b'private progress\\n')\n"
+                            " open(sys.argv[2], 'w').write('ok')\n"
+                            "signal.signal(signal.SIGUSR1,report)\n"
+                            "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                            "while True: signal.pause()\n"
+                        )
+                        return real_run(sys.executable, "-c", code, str(fifo), str(ack))
+                    raise AssertionError(args)
+                with patch.object(ops, "ROOT", root), patch.object(ops, "DOTENV", dotenv), patch.object(ops, "backup"), patch.object(ops, "run", side_effect=fake_run):
+                    ops.main(["deploy", "sha256:" + "a" * 64])
+            parent = ctx.Process(target=deployment)
+            ready_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            ack_fd = os.open(ack, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                parent.start()
+                self.assertTrue(select.select([ready_fd], [], [], 5)[0], "replacement did not start")
+                child_pid = int(os.read(ready_fd, 128))
+                parent.kill()
+                parent.join(5)
+                self.assertEqual(parent.exitcode, -signal.SIGKILL)
+                os.kill(child_pid, signal.SIGUSR1)
+                self.assertTrue(select.select([ack_fd], [], [], 5)[0], "replacement lost stderr after interruption")
+                self.assertEqual(os.read(ack_fd, 2), b"ok")
+                with (root / "operations.lock").open("w") as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = ctx.Event()
+                def wait_for_lock():
+                    with (root / "operations.lock").open("w") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        acquired.set()
+                lock_waiter = ctx.Process(target=wait_for_lock)
+                lock_waiter.start()
+                self.assertFalse(acquired.wait(0.2))
+                os.kill(child_pid, signal.SIGTERM)
+                child_pid = None
+                self.assertTrue(acquired.wait(5))
+                lock_waiter.join(5)
+                self.assertEqual(lock_waiter.exitcode, 0)
+                self.assertTrue((root / "deploy-pending.json").exists())
+            finally:
+                os.close(ready_fd)
+                os.close(ack_fd)
+                if child_pid:
+                    os.kill(child_pid, signal.SIGKILL)
+                if parent.is_alive():
+                    parent.kill()
+                parent.join(5)
+                if lock_waiter and lock_waiter.is_alive():
+                    lock_waiter.kill()
+                    lock_waiter.join(5)
 
     def test_local_backup_commits_only_meaningful_changes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -142,7 +142,11 @@ schedule if disabled, run a manual backup, and investigate any alert. The
 success ping occurs only after a successful SSH backup, including the verified
 no-change case; ping failures also fail the workflow.
 
-The shared host flock serializes nightly backup and deploy. A failed pre-deploy
+The shared host flock serializes nightly backup and deploy. Each spawned client
+inherits the locked descriptor and runs in a separate session, so losing or
+killing the SSH-side parent does not release the lock while that client remains
+alive. A pending deployment also blocks scheduled backups until explicitly
+recovered; the missed-run monitor will therefore alert. A failed pre-deploy
 backup or pull leaves the service and persistent selection untouched. Before
 replacement, automation writes `deploy-pending.json` and atomically blanks
 `RECIPES_IMAGE` in `/etc/recipes/.env`. It invokes Compose with the candidate
@@ -173,6 +177,18 @@ tail -n 100 /var/lib/recipes/operations.log
 ```
 
 The pending file contains the previous and candidate digests, not credentials.
+Acquiring the lock only establishes that the original lock-holding client has
+exited; Docker's daemon can continue an already accepted request after a
+client exits, and a detached Compose/plugin descendant may also outlive its
+parent. Before issuing any recovery command or clearing the marker, inspect
+running Compose clients (`ps -eo pid,ppid,pgid,args | grep '[d]ocker.*compose'`)
+and the recipes container's state, and investigate any remaining daemon work
+using the host's Docker service logs and events. Wait until the operator has
+established that the previous operation has finished and the service state is
+stable. There is no general daemon-side completion guarantee from the flock or
+from a single `docker inspect`; if uncertain, retain the marker and do not
+resume automation or start another operation.
+
 Privately inspect container logs (`docker logs --tail 100 recipes`) and the
 root-only `operations.log` as needed; do not paste them into Actions, issues or
 chat. The latter contains timestamped fixed stage/category/status labels only,
@@ -182,7 +198,20 @@ scoped key, `git-push git-conflict` means inspect the remote branch, and
 `docker-compose health` means inspect the container. `command-failed` means
 check host service/network/container logs; `state-write io-error` means check
 disk space and root-owned file permissions. Missing logs can indicate a
-permissions or full-disk problem. Raw output is intentionally not retained.
+permissions or full-disk problem.
+
+A failed `docker exec ... export` also writes up to 8 KiB of its stderr to
+`/var/lib/recipes/export-failure.log`, root-owned mode 600. The script redacts
+common credential-bearing lines, URLs and identifiers, but **redaction is not
+complete**: this file can contain private paths, recipe data or secrets. Inspect
+it only through the root administrator channel (`sudo cat
+/var/lib/recipes/export-failure.log`), never in Actions, issues or chat. Each
+failure replaces the previous file; a successful export deletes it, and an
+operation removes it if it is at least 24 hours old. This is not a timer: if no
+operation runs, it can remain longer. Delete it promptly after investigation
+and ensure the host's root-only log retention policy removes it within 24 hours
+even when automation is idle. The regular `operations.log` contains only the
+fixed labels described above; neither file is sent back through SSH.
 
 Decide explicitly whether the candidate or a previously successful image is
 compatible with the **current** database; schema migrations are **not** rolled

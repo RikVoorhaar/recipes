@@ -171,6 +171,7 @@ async fn draft_candidate_is_private_revision_bound_and_publishable() {
     assert!(generated.get("preview_url").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let reference = generated["image_ref"].as_str().unwrap();
+    let private_reference = reference.to_owned();
     let other_caller = mcp::call(
         &client,
         &base,
@@ -249,12 +250,54 @@ async fn draft_candidate_is_private_revision_bound_and_publishable() {
     )
     .await;
     assert_eq!(published["recipe"]["image"]["ref"], reference);
-    assert_eq!(
-        app.get(published["recipe"]["image"]["url"].as_str().unwrap())
-            .await
-            .status(),
-        reqwest::StatusCode::OK
+    let public_image = app
+        .get(published["recipe"]["image"]["url"].as_str().unwrap())
+        .await;
+    assert_eq!(public_image.status(), reqwest::StatusCode::OK);
+    let original_bytes = public_image.bytes().await.unwrap();
+    assert!(reference.starts_with("dimg_"));
+    assert!(app.image_ref_is_private(&private_reference).await);
+    assert!(!app.image_ref_is_private(reference).await);
+    let book = recipe_app::book_snapshot::capture(
+        app.pool(),
+        &recipe_app::storage::FileImageStorage::new(app.content_dir()),
+    )
+    .await
+    .unwrap();
+    assert!(!book.files.values().any(|bytes| bytes
+        .windows(private_reference.len())
+        .any(|w| w == private_reference.as_bytes())));
+    let temp = tempfile::tempdir().unwrap();
+    let tree = temp.path().join("book");
+    recipe_app::book_archive::write_tree(&tree, book).unwrap();
+    let database = temp.path().join("restored.sqlite");
+    let content = temp.path().join("content");
+    recipe_app::book_archive::import_tree(&tree, &database, &content)
+        .await
+        .unwrap();
+    let pool = recipe_app::database::connect(&database).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = recipe_app::app_with_storage(
+        pool.clone(),
+        Arc::new(recipe_app::storage::FileImageStorage::new(content)),
     );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let restored = client
+        .get(format!("http://{address}/images/{reference}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), reqwest::StatusCode::OK);
+    assert_eq!(restored.bytes().await.unwrap(), original_bytes);
+    let rejected = client
+        .get(format!("http://{address}/images/{private_reference}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::NOT_FOUND);
+    server.abort();
+    pool.close().await;
 }
 
 #[tokio::test]

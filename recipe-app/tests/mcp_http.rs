@@ -455,7 +455,26 @@ async fn host_cli_changes_are_visible_to_running_mcp_and_rotation_keeps_drafts()
             .bearer_auth(secret)
             .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
     };
+    let modern_request = |secret: &str| {
+        client.post(&url).bearer_auth(secret)
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "get_draft")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"get_draft","arguments":{"id":saved["id"]},
+                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}
+            }}))
+    };
     assert_eq!(request(&first).send().await.unwrap().status(), 401);
+    assert_eq!(modern_request(&first).send().await.unwrap().status(), 401);
+    let modern_draft: Value = modern_request(&second)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tool_json(&modern_draft["result"])["id"], saved["id"]);
     let draft = tool_json(
         &tool(
             &client,
@@ -470,6 +489,7 @@ async fn host_cli_changes_are_visible_to_running_mcp_and_rotation_keeps_drafts()
     assert_eq!(draft["id"], saved["id"]);
     run(&["token", "revoke", "--label", "cli-owner"]);
     assert_eq!(request(&second).send().await.unwrap().status(), 401);
+    assert_eq!(modern_request(&second).send().await.unwrap().status(), 401);
     let pool = database::connect(&dir.path().join("db.sqlite"))
         .await
         .unwrap();

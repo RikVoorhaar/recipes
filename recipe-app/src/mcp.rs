@@ -563,7 +563,7 @@ pub(crate) async fn handle(
             "serverInfo":{"name":"recipe-mcp","version":"0.1.0"}
         }),
         Some("server/discover") => json!({
-            "supportedVersions": ALL_PROTOCOLS,
+            "supportedVersions": supported_protocols(),
             "capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},
             "instructions":INSTRUCTIONS
         }),
@@ -594,27 +594,47 @@ pub(crate) async fn handle(
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-pub(crate) const SUPPORTED_PROTOCOLS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-pub(crate) const MODERN_PROTOCOL: &str = "2026-07-28";
-pub(crate) const ALL_PROTOCOLS: &[&str] = &[
-    MODERN_PROTOCOL,
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtocolEra {
+    Modern,
+    Legacy,
+}
+
+// Modern requests carry metadata on every POST; legacy versions use initialize.
+// Order within each era is newest first for legacy fallback and discovery.
+const PROTOCOLS: &[(&str, ProtocolEra)] = &[
+    ("2026-07-28", ProtocolEra::Modern),
+    ("2025-11-25", ProtocolEra::Legacy),
+    ("2025-06-18", ProtocolEra::Legacy),
+    ("2025-03-26", ProtocolEra::Legacy),
+    ("2024-11-05", ProtocolEra::Legacy),
 ];
 
+pub(crate) fn protocol_era(version: &str) -> Option<ProtocolEra> {
+    PROTOCOLS
+        .iter()
+        .find(|(v, _)| *v == version)
+        .map(|(_, era)| *era)
+}
+
+pub(crate) fn supported_protocols() -> Vec<&'static str> {
+    PROTOCOLS.iter().map(|(version, _)| *version).collect()
+}
+
 fn negotiate_protocol(requested: Option<&Value>) -> &'static str {
+    let legacy = || {
+        PROTOCOLS
+            .iter()
+            .filter(|(_, era)| *era == ProtocolEra::Legacy)
+    };
     requested
         .and_then(Value::as_str)
         .and_then(|version| {
-            SUPPORTED_PROTOCOLS
-                .iter()
-                .copied()
-                .find(|supported| *supported == version)
+            legacy()
+                .find(|(supported, _)| *supported == version)
+                .map(|(version, _)| *version)
         })
-        .unwrap_or(SUPPORTED_PROTOCOLS[0])
+        .unwrap_or_else(|| legacy().next().expect("at least one legacy protocol").0)
 }
 
 #[cfg(test)]
@@ -695,7 +715,10 @@ mod tests {
         let service = service(dir.path(), None).await;
         let owner = caller(&service, "Bearer owner-secret").await;
 
-        for version in SUPPORTED_PROTOCOLS {
+        for (version, _) in PROTOCOLS
+            .iter()
+            .filter(|(_, era)| *era == ProtocolEra::Legacy)
+        {
             let initialized = rpc(
                 &service,
                 &owner,
@@ -714,7 +737,7 @@ mod tests {
                 json!({"protocolVersion":"future"})
             )
             .await["result"]["protocolVersion"],
-            SUPPORTED_PROTOCOLS[0]
+            "2025-11-25"
         );
         assert!(handle(
             &service,

@@ -141,10 +141,10 @@ fn modern_validation(headers: &HeaderMap, message: &Value) -> Result<(), Box<Res
             "Missing or invalid protocol metadata",
         )));
     }
-    if version != mcp::MODERN_PROTOCOL {
+    if mcp::protocol_era(version) != Some(mcp::ProtocolEra::Modern) {
         return Err(Box::new((StatusCode::BAD_REQUEST, Json(json!({
             "jsonrpc":"2.0","id":message.get("id").cloned().unwrap_or(Value::Null),
-            "error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":mcp::ALL_PROTOCOLS,"requested":version}}
+            "error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":mcp::supported_protocols(),"requested":version}}
         }))).into_response()));
     }
     Ok(())
@@ -237,11 +237,9 @@ pub(crate) async fn post(
                 .into_response()
         }
     };
-    let modern = headers
-        .get_all("mcp-protocol-version")
-        .iter()
-        .any(|value| value.as_bytes() == mcp::MODERN_PROTOCOL.as_bytes())
-        || modern_message(&message)
+    let modern = headers.get_all("mcp-protocol-version").iter().any(|value| {
+        value.to_str().ok().and_then(mcp::protocol_era) == Some(mcp::ProtocolEra::Modern)
+    }) || modern_message(&message)
         || headers.contains_key("mcp-method");
     let version = match version_header {
         // No session state is kept, so the backwards-compatibility default applies.
@@ -256,7 +254,7 @@ pub(crate) async fn post(
         }
         Err(()) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    if !modern && !mcp::SUPPORTED_PROTOCOLS.contains(&version) {
+    if !modern && mcp::protocol_era(version) != Some(mcp::ProtocolEra::Legacy) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     if let Value::Array(messages) = message {

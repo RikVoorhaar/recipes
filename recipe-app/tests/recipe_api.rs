@@ -620,6 +620,103 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
 }
 
 #[tokio::test]
+async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Optional garnish",
+            "servings": 2,
+            "body": "Add @salt{2%g} and @butter or oil{1%tbsp}.\n\nGarnish with @?salt{1%g} and @?parsley{5%g}.\n\nAdd @?pepper{} to taste."
+        }),
+    )
+    .await;
+    let recipe = &created["recipe"];
+    let id = recipe["id"].as_str().unwrap();
+    let scaled = scaled_ingredients(&app, recipe, 4).await;
+    let ingredients = scaled["ingredients"].as_array().unwrap();
+    assert_eq!(ingredients[0]["name"], "salt");
+    assert_eq!(ingredients[0]["quantity"], "4 g");
+    assert!(ingredients[0].get("optional").is_none());
+    assert_eq!(ingredients[1]["name"], "butter or oil");
+    assert_eq!(ingredients[1]["quantity"], "2 tbsp");
+    assert_eq!(ingredients[2]["name"], "salt");
+    assert_eq!(ingredients[2]["quantity"], "2 g");
+    assert_eq!(ingredients[2]["optional"], true);
+    assert_eq!(ingredients[3]["quantity"], "10 g");
+    assert_eq!(ingredients[3]["optional"], true);
+    assert_eq!(ingredients[4]["optional"], true);
+
+    let html = app
+        .get(&format!("/recipes/{id}?servings=4"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">4 g</span>"));
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">2 g</span> <span class=\"gather-note\">optional</span>"));
+    assert!(html.contains("gather-name\">butter or oil</span>"));
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">10 g</span> <span class=\"gather-note\">optional</span>"));
+
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf?servings=4"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("4 g salt"), "{text}");
+    assert!(text.contains("2 g salt (optional)"), "{text}");
+    assert!(text.contains("10 g parsley (optional)"), "{text}");
+    assert!(text.contains("pepper (optional)"), "{text}");
+    assert!(text.contains("butter or oil"), "{text}");
+}
+
+#[tokio::test]
+async fn optional_declarations_and_references_do_not_hide_required_uses() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Mixed uses",
+            "servings": 2,
+            "body": "@?parsley{5%g}\n@salt{1%g}\n\nFinish with @&parsley{2%g}.\n\nAdd @parsley{} and @?salt{}."
+        }),
+    )
+    .await;
+    let recipe = &created["recipe"];
+    let id = recipe["id"].as_str().unwrap();
+    let scaled = scaled_ingredients(&app, recipe, 4).await;
+    let ingredients = scaled["ingredients"].as_array().unwrap();
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "parsley" && i["optional"] == true && i["quantity"] == "10 g"));
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "parsley" && i.get("optional").is_none() && i["quantity"].is_null()));
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "salt" && i["optional"] == true && i["quantity"].is_null()));
+
+    let html = app
+        .get(&format!("/recipes/{id}?servings=4"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">14 g</span> <span class=\"gather-note\">optional</span>"), "{html}");
+    assert!(
+        html.contains("gather-name\">parsley</span> <span class=\"gather-amount\"></span>"),
+        "{html}"
+    );
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\"></span> <span class=\"gather-note\">optional</span>"), "{html}");
+}
+
+#[tokio::test]
 async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware() {
     let app = support::TestApp::start().await;
     let created = publish(

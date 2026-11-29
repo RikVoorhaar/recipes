@@ -40,6 +40,9 @@
         #if ingredient.note != "" [
           #text(fill: rgb("#62635c"), " (" + ingredient.note + ")")
         ]
+        #if ingredient.optional [
+          #text(fill: rgb("#62635c"), " (optional)")
+        ]
     ]
   ],
   [

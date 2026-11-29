@@ -899,6 +899,8 @@ struct ScaledIngredient {
     name: String,
     quantity: Option<String>,
     note: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    optional: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -982,7 +984,12 @@ fn scaled_view_with<T>(
     let declared_names = declaration_notes
         .keys()
         .filter_map(|index| recipe.ingredients.get(*index))
-        .map(|ingredient| normalize(&ingredient.display_name()))
+        .map(|ingredient| {
+            (
+                normalize(&ingredient.display_name()),
+                ingredient.modifiers().is_optional(),
+            )
+        })
         .collect::<HashSet<_>>();
     let ingredients = recipe
         .ingredients
@@ -992,7 +999,10 @@ fn scaled_view_with<T>(
             if ingredient.quantity.is_none()
                 && ingredient.note.as_deref().is_none_or(str::is_empty)
                 && !declaration_notes.contains_key(&index)
-                && declared_names.contains(&normalize(&ingredient.display_name()))
+                && declared_names.contains(&(
+                    normalize(&ingredient.display_name()),
+                    ingredient.modifiers().is_optional(),
+                ))
             {
                 return None;
             }
@@ -1015,6 +1025,7 @@ fn scaled_view_with<T>(
                 name,
                 quantity: ingredient.quantity.as_ref().map(format_quantity),
                 note,
+                optional: ingredient.modifiers().is_optional(),
             })
         })
         .collect();
@@ -1329,17 +1340,6 @@ async fn validate_recipe(
         image_ref: request.image_ref,
     };
     let view = scaled_view(state, &row, target)?;
-    let parsed = view
-        .ingredients
-        .iter()
-        .map(|item| {
-            serde_json::json!({
-                "name": item.name,
-                "quantity": item.quantity,
-                "note": item.note
-            })
-        })
-        .collect::<Vec<_>>();
     let fit_view = view.clone();
     let fit_image = fit_view
         .image
@@ -1355,7 +1355,7 @@ async fn validate_recipe(
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
     };
     Ok(serde_json::json!({
-        "ingredients": parsed,
+        "ingredients": view.ingredients,
         "resolutions": resolutions,
         "warnings": warnings,
         "print_fit": {

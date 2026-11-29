@@ -2,9 +2,9 @@
 use diesel::prelude::*;
 
 use crate::schema::{
-    draft_cover_candidates, ingredient_aliases, ingredient_history, ingredient_occurrences,
-    ingredient_resolution_provenance, ingredients, private_image_refs, recipe_drafts,
-    recipe_revisions, recipes,
+    api_tokens, draft_cover_candidates, ingredient_aliases, ingredient_history,
+    ingredient_occurrences, ingredient_resolution_provenance, ingredients, private_image_refs,
+    recipe_drafts, recipe_revisions, recipes,
 };
 use crate::{database, internal_error, new_id, now, ApiError, RecipeService, RecipeWrite};
 
@@ -71,6 +71,184 @@ struct NewRevision<'a> {
 struct NewRecipe<'a> {
     id: &'a str,
     current_revision_id: &'a str,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = api_tokens)]
+struct NewToken<'a> {
+    token_hash: &'a str,
+    label: &'a str,
+    id: &'a str,
+    created_at: &'a str,
+}
+
+pub(crate) async fn list_tokens(
+    pool: &sqlx::SqlitePool,
+) -> Result<Vec<crate::token::TokenInfo>, ApiError> {
+    database::diesel_call(pool, |conn| {
+        let rows = api_tokens::table
+            .order((api_tokens::label, api_tokens::id))
+            .select((
+                api_tokens::id,
+                api_tokens::label,
+                api_tokens::created_at,
+                api_tokens::last_used_at,
+                api_tokens::revoked,
+            ))
+            .load::<(Option<String>, String, Option<String>, Option<String>, i32)>(conn)?;
+        rows.into_iter()
+            .map(|(id, label, created_at, last_used_at, revoked)| {
+                Ok(crate::token::TokenInfo {
+                    id: id.ok_or_else(|| internal_error("token has no identity"))?,
+                    label,
+                    created_at: created_at
+                        .ok_or_else(|| internal_error("token has no creation time"))?,
+                    last_used_at,
+                    revoked: revoked != 0,
+                })
+            })
+            .collect()
+    })
+    .await
+}
+
+pub(crate) enum TokenChange {
+    Create {
+        label: String,
+        hash: String,
+        id: String,
+        created: String,
+    },
+    RotateId {
+        id: String,
+        hash: String,
+    },
+    RevokeId {
+        id: String,
+    },
+    RotateLabel {
+        label: String,
+        hash: String,
+    },
+    RevokeLabel {
+        label: String,
+    },
+}
+
+pub(crate) async fn change_token(
+    pool: &sqlx::SqlitePool,
+    change: TokenChange,
+) -> Result<(), ApiError> {
+    database::diesel_call(pool, move |conn| {
+        conn.immediate_transaction(|conn| {
+            match change {
+                TokenChange::Create {
+                    label,
+                    hash,
+                    id,
+                    created,
+                } => {
+                    let count = api_tokens::table
+                        .filter(api_tokens::label.eq(&label))
+                        .count()
+                        .get_result::<i64>(conn)?;
+                    if count != 0 {
+                        return Err(ApiError::new("invalid_request", "label already exists"));
+                    }
+                    diesel::insert_into(api_tokens::table)
+                        .values(&NewToken {
+                            token_hash: &hash,
+                            label: &label,
+                            id: &id,
+                            created_at: &created,
+                        })
+                        .execute(conn)?;
+                }
+                TokenChange::RotateId { id, hash } => {
+                    let count = diesel::update(
+                        api_tokens::table
+                            .filter(api_tokens::id.eq(id))
+                            .filter(api_tokens::revoked.eq(0)),
+                    )
+                    .set(api_tokens::token_hash.eq(hash))
+                    .execute(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token ID not found",
+                        ));
+                    }
+                }
+                TokenChange::RevokeId { id } => {
+                    let count = diesel::update(
+                        api_tokens::table
+                            .filter(api_tokens::id.eq(id))
+                            .filter(api_tokens::revoked.eq(0)),
+                    )
+                    .set(api_tokens::revoked.eq(1))
+                    .execute(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token ID not found",
+                        ));
+                    }
+                }
+                TokenChange::RotateLabel { label, hash } => {
+                    let count = api_tokens::table
+                        .filter(api_tokens::label.eq(&label))
+                        .count()
+                        .get_result::<i64>(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token label not found or ambiguous",
+                        ));
+                    }
+                    let count = diesel::update(
+                        api_tokens::table
+                            .filter(api_tokens::label.eq(label))
+                            .filter(api_tokens::revoked.eq(0)),
+                    )
+                    .set(api_tokens::token_hash.eq(hash))
+                    .execute(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token label not found or ambiguous",
+                        ));
+                    }
+                }
+                TokenChange::RevokeLabel { label } => {
+                    let count = api_tokens::table
+                        .filter(api_tokens::label.eq(&label))
+                        .count()
+                        .get_result::<i64>(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token label not found or ambiguous",
+                        ));
+                    }
+                    let count = diesel::update(
+                        api_tokens::table
+                            .filter(api_tokens::label.eq(label))
+                            .filter(api_tokens::revoked.eq(0)),
+                    )
+                    .set(api_tokens::revoked.eq(1))
+                    .execute(conn)?;
+                    if count != 1 {
+                        return Err(ApiError::new(
+                            "invalid_request",
+                            "active token label not found or ambiguous",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -23,6 +23,14 @@ fn valid_label(label: &str) -> bool {
 }
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<TokenInfo>, sqlx::Error> {
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        return crate::persistence::list_tokens(pool)
+            .await
+            .map_err(token_error);
+    }
     sqlx::query_as(
         "SELECT id,label,created_at,last_used_at,revoked FROM api_tokens ORDER BY label,id",
     )
@@ -32,6 +40,21 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<TokenInfo>, sqlx::Error> {
 
 pub async fn rotate_id(pool: &SqlitePool, id: &str) -> Result<String, sqlx::Error> {
     let value = secret();
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        crate::persistence::change_token(
+            pool,
+            crate::persistence::TokenChange::RotateId {
+                id: id.to_owned(),
+                hash: super::token_hash(&value),
+            },
+        )
+        .await
+        .map_err(token_error)?;
+        return Ok(value);
+    }
     let result = sqlx::query("UPDATE api_tokens SET token_hash=? WHERE id=? AND revoked=0")
         .bind(super::token_hash(&value))
         .bind(id)
@@ -44,6 +67,17 @@ pub async fn rotate_id(pool: &SqlitePool, id: &str) -> Result<String, sqlx::Erro
 }
 
 pub async fn revoke_id(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        return crate::persistence::change_token(
+            pool,
+            crate::persistence::TokenChange::RevokeId { id: id.to_owned() },
+        )
+        .await
+        .map_err(token_error);
+    }
     let result = sqlx::query("UPDATE api_tokens SET revoked=1 WHERE id=? AND revoked=0")
         .bind(id)
         .execute(pool)
@@ -59,6 +93,23 @@ pub async fn create(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
         return Err(sqlx::Error::Protocol("invalid label".into()));
     }
     let value = secret();
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        crate::persistence::change_token(
+            pool,
+            crate::persistence::TokenChange::Create {
+                label: label.to_owned(),
+                hash: super::token_hash(&value),
+                id: Uuid::new_v4().to_string(),
+                created: super::now(),
+            },
+        )
+        .await
+        .map_err(token_error)?;
+        return Ok(value);
+    }
     let mut tx = pool.begin().await?;
     // Acquire the SQLite writer lock before testing for duplicates.
     sqlx::query("UPDATE api_tokens SET label=label WHERE label=?")
@@ -85,6 +136,21 @@ pub async fn create(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
 
 pub async fn rotate(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Error> {
     let value = secret();
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        crate::persistence::change_token(
+            pool,
+            crate::persistence::TokenChange::RotateLabel {
+                label: label.to_owned(),
+                hash: super::token_hash(&value),
+            },
+        )
+        .await
+        .map_err(token_error)?;
+        return Ok(value);
+    }
     let result = sqlx::query("UPDATE api_tokens SET token_hash=? WHERE label=? AND revoked=0 AND (SELECT count(*) FROM api_tokens WHERE label=?)=1")
         .bind(super::token_hash(&value)).bind(label).bind(label).execute(pool).await?;
     if result.rows_affected() != 1 {
@@ -96,6 +162,19 @@ pub async fn rotate(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
 }
 
 pub async fn revoke(pool: &SqlitePool, label: &str) -> Result<(), sqlx::Error> {
+    if !crate::database::is_memory(pool)
+        .await
+        .map_err(token_error)?
+    {
+        return crate::persistence::change_token(
+            pool,
+            crate::persistence::TokenChange::RevokeLabel {
+                label: label.to_owned(),
+            },
+        )
+        .await
+        .map_err(token_error);
+    }
     let result = sqlx::query("UPDATE api_tokens SET revoked=1 WHERE label=? AND revoked=0 AND (SELECT count(*) FROM api_tokens WHERE label=?)=1")
         .bind(label).bind(label).execute(pool).await?;
     if result.rows_affected() != 1 {
@@ -104,4 +183,8 @@ pub async fn revoke(pool: &SqlitePool, label: &str) -> Result<(), sqlx::Error> {
         ));
     }
     Ok(())
+}
+
+fn token_error(error: crate::ApiError) -> sqlx::Error {
+    sqlx::Error::Protocol(error.message)
 }

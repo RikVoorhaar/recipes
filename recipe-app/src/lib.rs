@@ -750,13 +750,22 @@ async fn publish_draft(
             "expected_revision must be positive",
         ));
     }
+    let write = diesel_drafts::publish_write(
+        &state.pool,
+        caller.token_id.clone(),
+        id.to_owned(),
+        expected.expected_revision,
+    )
+    .await?;
+    let warnings = state.parse_body(&write.body)?;
     let (recipe_id, revision_id, warnings) = persistence::publish_draft(
-        state.clone(),
+        &state.pool,
         caller.token_id.clone(),
         caller.label.clone(),
         id.to_owned(),
         expected.expected_revision,
         expected.image_ref,
+        warnings,
     )
     .await?;
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)

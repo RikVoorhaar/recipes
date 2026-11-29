@@ -6,7 +6,7 @@ use crate::schema::{
     ingredient_occurrences, ingredient_resolution_provenance, ingredients, private_image_refs,
     recipe_drafts, recipe_revisions, recipes,
 };
-use crate::{database, internal_error, new_id, now, ApiError, RecipeService, RecipeWrite};
+use crate::{database, internal_error, new_id, now, ApiError, RecipeWrite};
 
 #[derive(Insertable)]
 #[diesel(table_name = ingredient_aliases)]
@@ -476,15 +476,15 @@ pub(crate) async fn append_state_revision(
 }
 
 pub(crate) async fn publish_draft(
-    state: RecipeService,
+    pool: &sqlx::SqlitePool,
     owner: String,
     author: String,
     draft_id: String,
     expected: i64,
     selected_image: Option<String>,
+    warnings: Vec<String>,
 ) -> Result<(String, String, Vec<String>), ApiError> {
-    let pool = state.pool.clone();
-    database::diesel_call(&pool, move |conn| {
+    database::diesel_call(pool, move |conn| {
         conn.immediate_transaction(|conn| {
             let draft = recipe_drafts::table
                 .filter(recipe_drafts::id.eq(&draft_id))
@@ -524,7 +524,6 @@ pub(crate) async fn publish_draft(
                 )
             })?;
             crate::validate_write(&write)?;
-            let warnings = state.parse_body(&write.body)?;
             if let Some(reference) = selected_image.as_deref() {
                 let candidate = draft_cover_candidates::table
                     .filter(draft_cover_candidates::image_ref.eq(reference))

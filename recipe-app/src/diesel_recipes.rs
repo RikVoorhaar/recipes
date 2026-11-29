@@ -45,23 +45,29 @@ impl From<RevisionRecord> for RevisionRow {
     }
 }
 
+/// Load the current revision on an existing connection, for callers that
+/// already hold a transaction.
+pub(crate) fn fetch_current_on(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<RevisionRow, ApiError> {
+    recipes::table
+        .inner_join(
+            recipe_revisions::table.on(recipe_revisions::id.eq(recipes::current_revision_id)),
+        )
+        .filter(recipes::id.eq(id))
+        .select(RevisionRecord::as_select())
+        .first::<RevisionRecord>(conn)
+        .optional()?
+        .map(Into::into)
+        .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))
+}
+
 pub(crate) async fn fetch_current(
     pool: &sqlx::SqlitePool,
     id: String,
 ) -> Result<RevisionRow, ApiError> {
-    database::diesel_read(pool, move |conn| {
-        recipes::table
-            .inner_join(
-                recipe_revisions::table.on(recipe_revisions::id.eq(recipes::current_revision_id)),
-            )
-            .filter(recipes::id.eq(id))
-            .select(RevisionRecord::as_select())
-            .first::<RevisionRecord>(conn)
-            .optional()?
-            .map(Into::into)
-            .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))
-    })
-    .await
+    database::diesel_read(pool, move |conn| fetch_current_on(conn, &id)).await
 }
 
 pub(crate) async fn fetch_revision(

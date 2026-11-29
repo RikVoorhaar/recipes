@@ -112,7 +112,7 @@ pub fn read_tree(root: &Path) -> Result<(Manifest, BTreeMap<String, Vec<u8>>)> {
     let manifest_path = root.join("manifest.json");
     safe_path(&manifest_path)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    if manifest.format_version != 1 {
+    if !matches!(manifest.format_version, 1 | 2) {
         return Err(invalid("unsupported export format version"));
     }
     let mut files = BTreeMap::new();
@@ -170,7 +170,7 @@ fn write_tree_with_hook(
         }
     }
     let manifest = Manifest {
-        format_version: 1,
+        format_version: 2,
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at: chrono::Utc::now().to_rfc3339(),
         recipes: snapshot.recipes,
@@ -305,6 +305,8 @@ struct Recipe {
     servings: i64,
     tags: Vec<String>,
     source_url: Option<String>,
+    #[serde(default)]
+    references: Vec<crate::RecipeReference>,
     notes: Option<String>,
     image: Option<String>,
     image_ref: Option<String>,
@@ -470,6 +472,8 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                     ))
                     .execute(conn)?;
                 let tags = serde_json::to_string(&recipe.tags).map_err(crate::internal_error)?;
+                let references =
+                    serde_json::to_string(&recipe.references).map_err(crate::internal_error)?;
                 diesel::insert_into(recipe_revisions::table)
                     .values((
                         recipe_revisions::id.eq(revision),
@@ -481,6 +485,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                         recipe_revisions::servings.eq(recipe.servings),
                         recipe_revisions::tags.eq(tags),
                         recipe_revisions::source_url.eq(&recipe.source_url),
+                        recipe_revisions::reference_json.eq(references),
                         recipe_revisions::notes.eq(&recipe.notes),
                         recipe_revisions::body.eq(body),
                         recipe_revisions::deleted.eq(deleted),

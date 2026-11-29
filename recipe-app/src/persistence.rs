@@ -60,6 +60,7 @@ struct NewRevision<'a> {
     servings: i64,
     tags: &'a str,
     source_url: Option<&'a str>,
+    reference_json: &'a str,
     notes: Option<&'a str>,
     body: &'a str,
     deleted: i32,
@@ -263,6 +264,7 @@ fn insert_revision(
     image_ref: Option<&str>,
 ) -> Result<(), ApiError> {
     let tags = serde_json::to_string(&write.tags).map_err(internal_error)?;
+    let references = serde_json::to_string(&write.references).map_err(internal_error)?;
     diesel::insert_into(recipe_revisions::table)
         .values(&NewRevision {
             id: revision_id,
@@ -274,6 +276,7 @@ fn insert_revision(
             servings: i64::from(write.servings),
             tags: &tags,
             source_url: write.source_url.as_deref(),
+            reference_json: &references,
             notes: write.notes.as_deref(),
             body: &write.body,
             deleted: i32::from(deleted),

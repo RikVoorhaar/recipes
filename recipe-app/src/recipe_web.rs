@@ -53,7 +53,11 @@ fn gather_key(
     }
     if ingredient.quantity.is_none() && ingredient.note.is_none() {
         if let Some(Some(parent)) = declared.get(&normalize(&ingredient.name)) {
-            return Some(*parent);
+            if ingredient.modifiers().is_optional()
+                == ingredients[*parent].modifiers().is_optional()
+            {
+                return Some(*parent);
+            }
         }
     }
     Some(index)

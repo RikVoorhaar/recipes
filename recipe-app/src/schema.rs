@@ -111,6 +111,7 @@ diesel::table! {
         body -> Text,
         deleted -> Integer,
         image_ref -> Nullable<Text>,
+        reference_json -> Text,
     }
 }
 

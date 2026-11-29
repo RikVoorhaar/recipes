@@ -620,6 +620,137 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
 }
 
 #[tokio::test]
+async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Optional garnish",
+            "servings": 2,
+            "body": "Add @salt{2%g} and @butter{1%tbsp}; oil can be substituted.\n\nGarnish with @?salt{1%g} and @?parsley{5%g}.\n\nAdd @?pepper{} to taste."
+        }),
+    )
+    .await;
+    let recipe = &created["recipe"];
+    let id = recipe["id"].as_str().unwrap();
+    let scaled = scaled_ingredients(&app, recipe, 4).await;
+    let ingredients = scaled["ingredients"].as_array().unwrap();
+    assert_eq!(ingredients[0]["name"], "salt");
+    assert_eq!(ingredients[0]["quantity"], "4 g");
+    assert!(ingredients[0].get("optional").is_none());
+    assert_eq!(ingredients[1]["name"], "butter");
+    assert_eq!(ingredients[1]["quantity"], "2 tbsp");
+    assert_eq!(ingredients[2]["name"], "salt");
+    assert_eq!(ingredients[2]["quantity"], "2 g");
+    assert_eq!(ingredients[2]["optional"], true);
+    assert_eq!(ingredients[3]["quantity"], "10 g");
+    assert_eq!(ingredients[3]["optional"], true);
+    assert_eq!(ingredients[4]["optional"], true);
+
+    let html = app
+        .get(&format!("/recipes/{id}?servings=4"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">4 g</span>"));
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">2 g</span> <span class=\"gather-note\">optional</span>"));
+    assert!(html.contains("gather-name\">butter</span>"));
+    assert!(html.contains("oil can be substituted."));
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">10 g</span> <span class=\"gather-note\">optional</span>"));
+
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf?servings=4"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("4 g salt"), "{text}");
+    assert!(text.contains("2 g salt (optional)"), "{text}");
+    assert!(text.contains("10 g parsley (optional)"), "{text}");
+    assert!(text.contains("pepper (optional)"), "{text}");
+    assert!(text.contains("oil can be substituted."), "{text}");
+    assert!(
+        text.contains("Garnish with salt (optional) and parsley (optional)."),
+        "{text}"
+    );
+    assert!(text.contains("Add pepper (optional) to taste."), "{text}");
+
+    let registry = tool(&app, "list_ingredients", json!({})).await;
+    let names = registry
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"butter"), "{names:?}");
+    assert!(!names.contains(&"butter or oil"), "{names:?}");
+    assert!(!names.contains(&"oil"), "{names:?}");
+    let butter = tool(
+        &app,
+        "search_recipes",
+        json!({"query":{"ingredients":"butter"}}),
+    )
+    .await;
+    assert!(
+        butter.as_array().unwrap().iter().any(|r| r["id"] == id),
+        "{butter}"
+    );
+    let oil = tool(
+        &app,
+        "search_recipes",
+        json!({"query":{"ingredients":"oil"}}),
+    )
+    .await;
+    assert!(oil.as_array().unwrap().is_empty(), "{oil}");
+}
+
+#[tokio::test]
+async fn optional_declarations_and_references_do_not_hide_required_uses() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Mixed uses",
+            "servings": 2,
+            "body": "@?parsley{5%g}\n@salt{1%g}\n\nFinish with @&parsley{2%g}.\n\nAdd @parsley{} and @?salt{}."
+        }),
+    )
+    .await;
+    let recipe = &created["recipe"];
+    let id = recipe["id"].as_str().unwrap();
+    let scaled = scaled_ingredients(&app, recipe, 4).await;
+    let ingredients = scaled["ingredients"].as_array().unwrap();
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "parsley" && i["optional"] == true && i["quantity"] == "10 g"));
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "parsley" && i.get("optional").is_none() && i["quantity"].is_null()));
+    assert!(ingredients
+        .iter()
+        .any(|i| i["name"] == "salt" && i["optional"] == true && i["quantity"].is_null()));
+
+    let html = app
+        .get(&format!("/recipes/{id}?servings=4"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">14 g</span> <span class=\"gather-note\">optional</span>"), "{html}");
+    assert!(
+        html.contains("gather-name\">parsley</span> <span class=\"gather-amount\"></span>"),
+        "{html}"
+    );
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\"></span> <span class=\"gather-note\">optional</span>"), "{html}");
+}
+
+#[tokio::test]
 async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware() {
     let app = support::TestApp::start().await;
     let created = publish(
@@ -1254,6 +1385,7 @@ async fn shared_outputs_preserve_timers_tiny_quantities_ranges_notes_tags_and_so
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    assert!(!text.contains("https://example.com/recipe"));
     assert!(text.contains("1 hour") || text.contains("1hour"), "{text}");
     for expected in [
         "0.000001 g",
@@ -1750,4 +1882,113 @@ async fn structured_recipe_validation_and_guidelines_are_available() {
     let text = guideline["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("temperatures"));
     assert!(text.contains("Never invent"));
+}
+
+#[tokio::test]
+async fn references_round_trip_through_drafts_revisions_and_safe_public_pages() {
+    let app = support::TestApp::start().await;
+    let target = create(&app).await["recipe"].clone();
+    let target_id = target["id"].as_str().unwrap();
+    let references = json!([
+        {"name":"Family <book>"},
+        {"name":"Online & source","url":"https://example.org/source"},
+        {"name":"Another recipe","recipe_id":target_id}
+    ]);
+    let document = json!({"title":"Attributed","servings":2,"body":"Cook @rice{1%cup}.",
+        "source_url":"https://example.org/source","references":references});
+    let draft = tool(&app, "save_draft", json!({"document":document})).await;
+    let read = tool(&app, "get_draft", json!({"id":draft["id"]})).await;
+    assert_eq!(read["document"]["references"], references);
+    let validation = tool(&app, "validate_recipe", document).await;
+    assert!(validation["print_fit"].is_object());
+    let first = tool(
+        &app,
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":draft["revision"]}),
+    )
+    .await["recipe"]
+        .clone();
+    assert_eq!(first["references"], references);
+    let id = first["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Family &lt;book&gt;"));
+    assert!(html.contains("Online &amp; source"));
+    assert_eq!(html.matches("https://example.org/source").count(), 1);
+    assert!(html.contains(&format!("href=\"/recipes/{target_id}\"")));
+    let edit = tool(
+        &app,
+        "save_draft",
+        json!({"recipe_id":id,"document":{"references":[{"name":"New credit"}]}}),
+    )
+    .await;
+    let second = tool(
+        &app,
+        "publish_draft",
+        json!({"id":edit["id"],"expected_revision":edit["revision"]}),
+    )
+    .await["recipe"]
+        .clone();
+    assert_eq!(second["references"][0]["name"], "New credit");
+    let old = tool(
+        &app,
+        "get_revision",
+        json!({"id":id,"revision":first["revision"]}),
+    )
+    .await;
+    assert_eq!(old["references"], references);
+    let restored = tool(
+        &app,
+        "restore_revision",
+        json!({"id":id,"base_revision":second["revision"],"revision":first["revision"]}),
+    )
+    .await;
+    assert_eq!(restored["references"], references);
+    tool(
+        &app,
+        "delete_recipe",
+        json!({"id":target_id,"base_revision":target["revision"]}),
+    )
+    .await;
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Another recipe"));
+    assert!(!html.contains(&format!("href=\"/recipes/{target_id}\"")));
+    let invalid = call(&app, "test-secret", "validate_recipe", json!({"title":"Bad","servings":1,"body":"Cook.","references":[{"name":"X","url":"javascript:alert(1)"}]})).await;
+    assert_eq!(error(&invalid)["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn corrupt_reference_metadata_fails_closed_in_reads_and_edits() {
+    let app = support::TestApp::start().await;
+    let recipe = create(&app).await["recipe"].clone();
+    let id = recipe["id"].as_str().unwrap();
+    sqlx::query("UPDATE recipe_revisions SET reference_json='invalid' WHERE id=?")
+        .bind(recipe["revision"].as_str().unwrap())
+        .execute(app.pool())
+        .await
+        .unwrap();
+    for (name, args) in [
+        ("get_recipe", json!({"id":id})),
+        ("list_recipes", json!({})),
+        ("save_draft", json!({"recipe_id":id,"document":{}})),
+    ] {
+        let result = call(&app, "test-secret", name, args).await;
+        assert_eq!(error(&result)["code"], "internal_error", "{name}");
+    }
+    assert_eq!(app.get(&format!("/recipes/{id}")).await.status(), 500);
+    assert!(recipe_app::book_snapshot::capture(
+        app.pool(),
+        &recipe_app::storage::FileImageStorage::new(app.content_dir())
+    )
+    .await
+    .is_err());
 }

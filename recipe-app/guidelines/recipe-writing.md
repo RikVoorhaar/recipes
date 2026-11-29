@@ -6,6 +6,7 @@
 - Mark ingredients with Cooklang syntax when they appear in the method so readers can spot them quickly. The ingredient list is derived from the body; do not repeat a quantity just to mark a later mention.
 - Give each meaningful step a short action heading with a Cooklang section (`== Toast the crumbs ==`). Keep actions that need to happen together in one step. Identify when work can overlap and name any prepared component you refer back to.
 - Put the amount used at each addition: `@butter{20%g}` in the first step and `@&butter{10%g}` in the finishing step gives 30 g to gather. Use `@&butter{}` for a bare reference, not a new portion. Do not guess at missing allocations; keep “to taste,” optional uses, and clearly labeled alternatives explicit.
+- Mark optional ingredients with Cooklang's `?`, for example `@?parsley{10%g}`. Structured alternatives are not supported: write substitution advice as plain text next to the tagged primary ingredient, for example `Use @butter{1%tbsp}; oil can be substituted.` Only butter appears in the ingredient list and ingredient search; oil remains method advice, not an indexed choice. Do not tag a compound name such as `@butter or oil{1%tbsp}`: it creates a single misleading registry entry.
 - Put prerequisites and irreversible decisions before the action (for example, reserve cooking water before draining). Mention consequential timing or equipment early. Give an observable stopping cue alongside relevant time and heat; don't invent precision or rely on color alone.
 - Prefer canonical ingredient names. Search the ingredient list first; use explicit aliases rather than inventing near-duplicates.
 - Include temperatures whenever a useful measurement exists: oven temperature and fan/conventional mode; core temperature for meat, fish, baked goods and custards; surface temperature for pans, woks and griddles when it matters; and temperature plus hold time for liquids or starches where relevant. Say what and where to measure (for example, thickest part or pan surface).
@@ -16,3 +17,12 @@
 - Keep title, description, servings, tags and other metadata in the JSON API fields, not Cooklang metadata. Both YAML front matter and legacy `>> key: value` metadata are rejected.
 - Source URL and adaptation notes are optional.
 - Never invent times, temperatures, or other precision when importing a recipe. Add only temperatures you are confident are correct; proposed temperatures should be clearly identified as suggestions.
+
+### References
+
+Credit sources using the structured `references` array on the draft document, not
+in the Cooklang body. Each item has a required `name` and optionally either an
+HTTP(S) `url` or a `recipe_id` for another published recipe. Names can credit
+books or people without a link. `source_url` remains supported for existing
+recipes; avoid entering the same URL twice. Read the draft back and pass its
+references to `validate_recipe` before publishing.

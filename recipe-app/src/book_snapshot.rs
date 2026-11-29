@@ -2,7 +2,9 @@
 //!
 //! This is deliberately separate from filesystem publication: callers must
 //! validate paths and stage writes before using these bytes as an export.
-use crate::{ingredient_names, normalize, storage::ImageStorage};
+use crate::{
+    decode_references, ingredient_names, normalize, storage::ImageStorage, RecipeReference,
+};
 use serde::Serialize;
 use sqlx::{FromRow, SqlitePool};
 use std::{collections::BTreeMap, error::Error, io};
@@ -21,6 +23,7 @@ struct Recipe {
     servings: i64,
     tags: String,
     source_url: Option<String>,
+    reference_json: String,
     notes: Option<String>,
     body: String,
     image_ref: Option<String>,
@@ -63,6 +66,8 @@ struct FrontMatter<'a> {
     servings: i64,
     tags: Vec<String>,
     source_url: &'a Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<RecipeReference>,
     notes: &'a Option<String>,
     image: Option<String>,
     image_ref: &'a Option<String>,
@@ -119,7 +124,7 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
     let recipes: Vec<Recipe> = sqlx::query_as(
         "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
          v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
-         v.servings, v.tags, v.source_url, v.notes, v.body, v.image_ref \
+         v.servings, v.tags, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
          FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
          AND v.recipe_id=r.id ORDER BY r.id",
     )
@@ -241,6 +246,7 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
             servings: recipe.servings,
             tags: serde_json::from_str(&recipe.tags)?,
             source_url: &recipe.source_url,
+            references: decode_references(&recipe.reference_json)?,
             notes: &recipe.notes,
             image,
             image_ref: &recipe.image_ref,

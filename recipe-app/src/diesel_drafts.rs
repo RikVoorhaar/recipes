@@ -254,7 +254,10 @@ pub(crate) async fn save(
                     api_tokens::table.filter(api_tokens::id.eq(&owner)).filter(api_tokens::revoked.eq(0))
                         .select(api_tokens::token_hash).first::<String>(conn).optional()?.is_some()
                 };
-                if !found { return Err(ApiError::new("not_found", "Recipe not found")); }
+                if !found {
+                    let message = if write.recipe_id.is_some() { "Recipe not found" } else { "Token not found" };
+                    return Err(ApiError::new("not_found", message));
+                }
             }
             let (revision, base_recipe, base_revision, document) = if let Some((revision, base_recipe, base_revision, document)) = existing {
                 let expected = write.expected_revision.ok_or_else(|| ApiError::new(

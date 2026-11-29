@@ -5,6 +5,24 @@ use sqlx::{
 };
 use std::{error::Error, path::Path, time::Duration};
 
+/// Whether a Diesel connection may write. Only the readable-book export opens a
+/// read-only connection; ordinary reads still open read-write connections so
+/// they can share the same open path as writes on the same database.
+#[derive(Clone, Copy)]
+pub(crate) enum Access {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl Access {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "rw",
+            Self::ReadOnly => "ro",
+        }
+    }
+}
+
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect(path: &Path) -> Result<SqlitePool, Box<dyn Error + Send + Sync>> {
@@ -49,10 +67,9 @@ pub(crate) async fn sqlite_path(pool: &SqlitePool) -> Result<String, sqlx::Error
 }
 
 /// Open a Diesel connection with the same safety pragmas as the async pool.
-/// `mode` is `rw` for application writes and `ro` for read-only exports.
 pub(crate) fn open(
     path: &str,
-    mode: &str,
+    access: Access,
 ) -> Result<diesel::SqliteConnection, Box<dyn Error + Send + Sync>> {
     use diesel::{connection::SimpleConnection, Connection};
     // Refuse to create a new empty file if the database was removed or renamed
@@ -64,7 +81,7 @@ pub(crate) fn open(
             "invalid SQLite database path",
         )
     })?;
-    url.set_query(Some(&format!("mode={mode}")));
+    url.set_query(Some(&format!("mode={}", access.mode())));
     let mut conn = diesel::SqliteConnection::establish(url.as_str())?;
     conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     Ok(conn)
@@ -78,34 +95,78 @@ where
     T: Send + 'static,
     F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
 {
-    diesel_work(pool, false, f).await
+    diesel_work(pool, false, Access::ReadWrite, f).await
 }
 
-/// Keep a separate bounded reader budget so writers waiting on a SQLite lock
+/// Use the separate bounded reader budget so writers waiting on a SQLite lock
 /// cannot exhaust the workers needed for authentication and other reads.
+///
+/// The budget only selects a worker pool: reads here still open a read-write
+/// connection because some helpers run next to, or inside, write paths. Only
+/// [`diesel_export`] opens the database read-only.
 pub(crate) async fn diesel_read<T, F>(pool: &SqlitePool, f: F) -> Result<T, crate::ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
 {
-    diesel_work(pool, true, f).await
+    diesel_work(pool, true, Access::ReadWrite, f).await
 }
 
-async fn diesel_work<T, F>(pool: &SqlitePool, read_only: bool, f: F) -> Result<T, crate::ApiError>
+/// Capture an export through the reader budget on a read-only connection. The
+/// caller keeps one read transaction open inside `f` while it copies rows.
+pub(crate) async fn diesel_export<T, F>(
+    pool: &SqlitePool,
+    f: F,
+) -> Result<T, Box<dyn Error + Send + Sync>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, Box<dyn Error + Send + Sync>>
+        + Send
+        + 'static,
+{
+    let permit = permit(true).await?;
+    let path = sqlite_path(pool).await?;
+    if path.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "book export requires a file-backed database",
+        )
+        .into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut conn = open(&path, Access::ReadOnly)?;
+        f(&mut conn)
+    })
+    .await?
+}
+
+/// Acquire one of the ten workers in the reader or writer budget.
+async fn permit(
+    reader_budget: bool,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Box<dyn Error + Send + Sync>> {
+    use std::sync::{Arc, OnceLock};
+    static WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    static READERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let budget = if reader_budget { &READERS } else { &WORKERS };
+    Ok(budget
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(10)))
+        .clone()
+        .acquire_owned()
+        .await?)
+}
+
+async fn diesel_work<T, F>(
+    pool: &SqlitePool,
+    reader_budget: bool,
+    access: Access,
+    f: F,
+) -> Result<T, crate::ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
 {
-    use std::sync::{Arc, OnceLock};
-    static WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    static READERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    let workers = if read_only { &READERS } else { &WORKERS };
-    let permit = workers
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(10)))
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(crate::internal_error)?;
+    let permit = permit(reader_budget).await.map_err(crate::internal_error)?;
     let path = sqlite_path(pool).await.map_err(crate::internal_error)?;
     if path.is_empty() {
         return Err(crate::internal_error(
@@ -114,7 +175,7 @@ where
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut conn = open(&path, "rw").map_err(crate::internal_error)?;
+        let mut conn = open(&path, access).map_err(crate::internal_error)?;
         f(&mut conn)
     })
     .await

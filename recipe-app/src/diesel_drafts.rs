@@ -31,7 +31,7 @@ pub(crate) async fn get(
     owner: String,
     id: String,
 ) -> Result<DraftDocument, ApiError> {
-    database::diesel_call(pool, move |conn| {
+    database::diesel_read(pool, move |conn| {
         let row = recipe_drafts::table
             .filter(recipe_drafts::id.eq(id))
             .filter(recipe_drafts::owner_token_id.eq(owner))
@@ -55,7 +55,7 @@ pub(crate) async fn list(
     pool: &sqlx::SqlitePool,
     owner: String,
 ) -> Result<Vec<DraftDocument>, ApiError> {
-    database::diesel_call(pool, move |conn| {
+    database::diesel_read(pool, move |conn| {
         recipe_drafts::table
             .filter(recipe_drafts::owner_token_id.eq(owner))
             .order((recipe_drafts::updated_at, recipe_drafts::id))

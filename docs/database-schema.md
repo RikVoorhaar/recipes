@@ -54,5 +54,6 @@ readable-book round-trip tests when changing persistence.
 During the data-access transition, Diesel and SQLx use separate connections to
 the same WAL database. A transaction must stay on one connection; never split
 an atomic operation between the two libraries. Diesel's synchronous work runs
-on bounded blocking workers, with foreign keys enabled and the same busy
-timeout. SQLx still owns migration history and some runtime operations.
+on bounded blocking workers, with separate reader and writer budgets, foreign
+keys enabled and the same busy timeout. SQLx still owns migration history and
+some runtime operations.

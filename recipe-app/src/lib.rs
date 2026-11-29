@@ -3,6 +3,7 @@ pub mod book_snapshot;
 pub mod config;
 pub mod cover;
 pub mod database;
+mod diesel_auth;
 mod diesel_drafts;
 mod mcp;
 mod mcp_http;
@@ -268,12 +269,16 @@ struct CallerIdentity {
 
 async fn authorize_secret(state: &RecipeService, value: &str) -> Result<CallerIdentity, ApiError> {
     let candidate = token_hash(value);
-    let rows = sqlx::query_as::<_, TokenRow>(
-        "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let rows = if database::is_memory(&state.pool).await? {
+        sqlx::query_as::<_, TokenRow>(
+            "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_auth::active_tokens(&state.pool).await?
+    };
     let mut matched = None;
     for row in rows {
         if row.token_hash.as_bytes().ct_eq(candidate.as_bytes()).into() {
@@ -310,6 +315,10 @@ fn record_token_activity(state: &RecipeService, id: &str, hash: &str) {
     let timestamp = now();
     tokio::spawn(async move {
         let _permit = permit;
+        if matches!(database::is_memory(&pool).await, Ok(false)) {
+            let _ = diesel_auth::record_activity(&pool, id, hash, timestamp).await;
+            return;
+        }
         let _ = sqlx::query(
             "UPDATE api_tokens SET last_used_at=? WHERE id=? AND token_hash=? AND revoked=0 AND (last_used_at IS NULL OR last_used_at < ?)",
         )
@@ -321,6 +330,14 @@ async fn caller_is_active(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<bool, ApiError> {
+    if !database::is_memory(&state.pool).await? {
+        return diesel_auth::is_active(
+            &state.pool,
+            caller.token_id.clone(),
+            caller.token_hash.clone(),
+        )
+        .await;
+    }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE id=? AND token_hash=? AND revoked=0)",
     )
@@ -787,6 +804,8 @@ async fn append_state_revision(
             write,
             deleted,
             image_ref: source_image_ref,
+            require_live: false,
+            release_private_image: false,
         },
     )
     .await?;
@@ -2139,6 +2158,47 @@ async fn append_image_revision(
     let source = fetch_revision(&state.pool, id, base).await?;
     let revision_id = new_id("rev");
     let created_at = now();
+    if !database::is_memory(&state.pool).await? {
+        let write = RecipeWrite {
+            title: source.title,
+            description: source.description,
+            servings: source.servings as u32,
+            tags: serde_json::from_str(&source.tags).unwrap_or_default(),
+            source_url: source.source_url,
+            references: decode_references(&source.reference_json).map_err(internal_error)?,
+            notes: source.notes,
+            body: source.body,
+        };
+        let changed = persistence::append_state_revision(
+            &state.pool,
+            persistence::StateRevision {
+                recipe_id: id.to_owned(),
+                base: base.to_owned(),
+                revision_id: revision_id.clone(),
+                source_revision_id: base.to_owned(),
+                created_at,
+                author: author.to_owned(),
+                write,
+                deleted: false,
+                image_ref: image_ref.map(str::to_owned),
+                require_live: true,
+                release_private_image: image_ref
+                    .is_some_and(|reference| reference.starts_with("dimg_")),
+            },
+        )
+        .await?;
+        if !changed {
+            return Err(conflict_error(
+                &state.pool,
+                id,
+                "The recipe changed, was deleted, or does not exist",
+            )
+            .await?);
+        }
+        return fetch_revision(&state.pool, id, &revision_id)
+            .await?
+            .document();
+    }
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     let updated = sqlx::query("UPDATE recipes SET current_revision_id=? WHERE id=? AND current_revision_id=? AND deleted=0")
         .bind(&revision_id).bind(id).bind(base).execute(&mut *tx).await.map_err(internal_error)?;

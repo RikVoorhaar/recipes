@@ -50,10 +50,30 @@ where
     T: Send + 'static,
     F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
 {
+    diesel_work(pool, false, f).await
+}
+
+/// Keep a separate bounded reader budget so writers waiting on a SQLite lock
+/// cannot exhaust the workers needed for authentication and other reads.
+pub(crate) async fn diesel_read<T, F>(pool: &SqlitePool, f: F) -> Result<T, crate::ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
+{
+    diesel_work(pool, true, f).await
+}
+
+async fn diesel_work<T, F>(pool: &SqlitePool, read_only: bool, f: F) -> Result<T, crate::ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
+{
     use diesel::{connection::SimpleConnection, Connection};
     use std::sync::{Arc, OnceLock};
     static WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    let permit = WORKERS
+    static READERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let workers = if read_only { &READERS } else { &WORKERS };
+    let permit = workers
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(10)))
         .clone()
         .acquire_owned()
@@ -91,6 +111,7 @@ where
 mod tests {
     use super::*;
     use diesel::connection::SimpleConnection;
+    use std::sync::{Arc, Condvar, Mutex};
 
     #[tokio::test]
     async fn diesel_opens_escaped_filename_and_wont_recreate_a_removed_database() {
@@ -113,5 +134,53 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(diesel_call(&pool, |_| Ok(())).await.is_err());
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn diesel_readers_are_not_starved_by_waiting_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect(&dir.path().join("readers.sqlite")).await.unwrap();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (ready, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let mut workers = Vec::new();
+        for _ in 0..10 {
+            let pool = pool.clone();
+            let gate = gate.clone();
+            let ready = ready.clone();
+            workers.push(tokio::spawn(async move {
+                diesel_call(&pool, move |_| {
+                    ready.send(()).unwrap();
+                    let (lock, condition) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = condition.wait(released).unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        let all_entered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..10 {
+                entered.recv().await.unwrap();
+            }
+        })
+        .await;
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            diesel_read(&pool, |conn| {
+                conn.batch_execute("SELECT 1")
+                    .map_err(crate::internal_error)
+            }),
+        )
+        .await;
+        let (lock, condition) = &*gate;
+        *lock.lock().unwrap() = true;
+        condition.notify_all();
+        for worker in workers {
+            worker.await.unwrap().unwrap();
+        }
+        all_entered.expect("writers never reached their worker limit");
+        read.expect("reader was starved by writers").unwrap();
     }
 }

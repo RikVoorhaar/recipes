@@ -107,7 +107,7 @@ pub(crate) async fn insert_configured_token(
 pub(crate) async fn list_tokens(
     pool: &sqlx::SqlitePool,
 ) -> Result<Vec<crate::token::TokenInfo>, ApiError> {
-    database::diesel_call(pool, |conn| {
+    database::diesel_read(pool, |conn| {
         let rows = api_tokens::table
             .order((api_tokens::label, api_tokens::id))
             .select((
@@ -403,6 +403,8 @@ pub(crate) struct StateRevision {
     pub write: RecipeWrite,
     pub deleted: bool,
     pub image_ref: Option<String>,
+    pub require_live: bool,
+    pub release_private_image: bool,
 }
 
 pub(crate) async fn append_state_revision(
@@ -411,21 +413,41 @@ pub(crate) async fn append_state_revision(
 ) -> Result<bool, ApiError> {
     database::diesel_call(pool, move |conn| {
         conn.immediate_transaction(|conn| {
-            let changed = diesel::update(
-                recipes::table
-                    .filter(recipes::id.eq(&data.recipe_id))
-                    .filter(recipes::current_revision_id.eq(&data.base)),
-            )
-            .set((
-                recipes::current_revision_id.eq(&data.revision_id),
-                recipes::deleted.eq(i32::from(data.deleted)),
-            ))
-            .execute(conn)?;
+            let changed = if data.require_live {
+                diesel::update(
+                    recipes::table
+                        .filter(recipes::id.eq(&data.recipe_id))
+                        .filter(recipes::current_revision_id.eq(&data.base))
+                        .filter(recipes::deleted.eq(0)),
+                )
+                .set(recipes::current_revision_id.eq(&data.revision_id))
+                .execute(conn)?
+            } else {
+                diesel::update(
+                    recipes::table
+                        .filter(recipes::id.eq(&data.recipe_id))
+                        .filter(recipes::current_revision_id.eq(&data.base)),
+                )
+                .set((
+                    recipes::current_revision_id.eq(&data.revision_id),
+                    recipes::deleted.eq(i32::from(data.deleted)),
+                ))
+                .execute(conn)?
+            };
             if changed == 0 {
                 return Ok(false);
             }
             insert_revision(conn, &data.recipe_id, &data.revision_id, &data.created_at,
                 &data.author, &data.write, data.deleted, data.image_ref.as_deref())?;
+            if data.release_private_image {
+                if let Some(reference) = data.image_ref.as_deref() {
+                    diesel::delete(
+                        private_image_refs::table
+                            .filter(private_image_refs::image_ref.eq(reference)),
+                    )
+                    .execute(conn)?;
+                }
+            }
             let count = ingredient_occurrences::table
                 .filter(ingredient_occurrences::revision_id.eq(&data.source_revision_id))
                 .count()

@@ -493,7 +493,7 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(index.contains("<div class=\"card-copy\"><h2 class=\"card-title\">"));
     assert!(!index.contains("card-kicker"));
     assert!(!index.contains("Hearth &amp; Table"));
-    assert!(index.contains("href=\"/assets/site.css\""));
+    assert!(index.contains("href=\"/assets/site.css?v="));
     assert!(!index.contains("<style"));
     assert!(index.contains("href=\"/ingredients\""));
     let css = app.get("/assets/site.css").await;
@@ -503,6 +503,13 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
         .unwrap()
         .starts_with("text/css"));
     let css = css.text().await.unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        assert!(index.contains(&format!(
+            "/assets/site.css?v={:x}",
+            Sha256::digest(css.as_bytes())
+        )));
+    }
     assert!(css.contains(":focus-visible"));
     assert!(css.contains(".recipe-card:focus-within"));
     assert!(css.contains(".recipe-card .tag:focus-visible"));

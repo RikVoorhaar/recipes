@@ -62,6 +62,37 @@ define_tools! {
     GetGuidelines => ("get_guidelines", "Get recipe-writing guidelines. Read before drafting. Workflow: read guidelines, save a draft, read it back and validate, then explicitly publish.", ""),
 }
 
+impl Tool {
+    // Hints describe all supported argument variants, not just the safest path.
+    fn annotations(self) -> Value {
+        use Tool::*;
+        let (read_only, destructive, idempotent, open_world) = match self {
+            SearchRecipes | ListRecipes | GetRecipe | GetDraft | ListDrafts | ListRevisions
+            | GetRevision | ListIngredients | GetIngredient | ListTags | ValidateRecipe
+            | GetGuidelines => (true, false, true, false),
+            // Draft edits overwrite unversioned draft data; publishing consumes the draft
+            // and its unselected cover candidates. Neither has an undo operation.
+            SaveDraft => (false, true, false, false),
+            DiscardDraft | PublishDraft | MergeIngredients => (false, true, true, false),
+            GenerateCover => (false, false, false, true),
+            RenameIngredient => (false, false, false, false),
+            DeleteRecipe
+            | RestoreRecipe
+            | RestoreRevision
+            | AttachImage
+            | DetachImage
+            | AddIngredientAlias
+            | RemoveIngredientAlias => (false, false, true, false),
+        };
+        json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": open_world
+        })
+    }
+}
+
 fn tools() -> Value {
     Value::Array(
         Tool::ALL
@@ -69,10 +100,23 @@ fn tools() -> Value {
             .map(|&tool| {
                 let (name, description, required) = tool.metadata();
                 let required: Vec<&str> = required.split(',').filter(|s| !s.is_empty()).collect();
+                let title = name
+                    .split('_')
+                    .map(|word| {
+                        let mut chars = word.chars();
+                        chars
+                            .next()
+                            .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 json!({
                     "name": name,
+                    "title": title,
                     "description": description,
-                    "inputSchema": tool_schema(tool, &required)
+                    "inputSchema": tool_schema(tool, &required),
+                    "annotations": tool.annotations()
                 })
             })
             .collect(),
@@ -591,7 +635,37 @@ pub(crate) async fn handle(
         }
         _ => return Some(error(-32601, "method not found")),
     };
+    if let Some((method, version)) = handshake_version(&message, &result) {
+        tracing::info!(
+            method,
+            protocol_version = version,
+            "MCP handshake completed"
+        );
+    }
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+// Only log server-selected or validated, supported versions, never client payloads.
+fn handshake_version(message: &Value, result: &Value) -> Option<(&'static str, &'static str)> {
+    match message["method"].as_str()? {
+        "initialize" => {
+            let version = result["protocolVersion"].as_str()?;
+            PROTOCOLS
+                .iter()
+                .find(|(v, era)| *v == version && *era == ProtocolEra::Legacy)
+                .map(|(v, _)| ("initialize", *v))
+        }
+        "server/discover" => {
+            let version = message
+                .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")?
+                .as_str()?;
+            PROTOCOLS
+                .iter()
+                .find(|(v, era)| *v == version && *era == ProtocolEra::Modern)
+                .map(|(v, _)| ("server/discover", *v))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -755,6 +829,56 @@ mod tests {
             let name = entry["name"].as_str().unwrap();
             assert!(names.insert(name), "duplicate tool name: {name}");
             assert_eq!(Tool::parse(name), Some(*tool));
+            assert!(!entry["title"].as_str().unwrap().is_empty());
+            let hints = &entry["annotations"];
+            for field in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(hints[field].is_boolean(), "{name}: missing {field}");
+            }
+            let read_only = matches!(
+                tool,
+                Tool::SearchRecipes
+                    | Tool::ListRecipes
+                    | Tool::GetRecipe
+                    | Tool::GetDraft
+                    | Tool::ListDrafts
+                    | Tool::ListRevisions
+                    | Tool::GetRevision
+                    | Tool::ListIngredients
+                    | Tool::GetIngredient
+                    | Tool::ListTags
+                    | Tool::ValidateRecipe
+                    | Tool::GetGuidelines
+            );
+            assert_eq!(hints["readOnlyHint"], read_only, "{name}");
+            assert_eq!(
+                hints["idempotentHint"],
+                !matches!(
+                    tool,
+                    Tool::SaveDraft | Tool::GenerateCover | Tool::RenameIngredient
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                hints["openWorldHint"],
+                *tool == Tool::GenerateCover,
+                "{name}"
+            );
+            assert_eq!(
+                hints["destructiveHint"],
+                matches!(
+                    tool,
+                    Tool::SaveDraft
+                        | Tool::DiscardDraft
+                        | Tool::PublishDraft
+                        | Tool::MergeIngredients
+                ),
+                "{name}"
+            );
         }
         assert!(!catalog.iter().any(|tool| tool["name"] == "upload_image"));
         let removed = tool(
@@ -787,6 +911,31 @@ mod tests {
         )
         .await;
         assert_eq!(error["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn handshake_logging_uses_selected_supported_versions_only() {
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"initialize","params":{"protocolVersion":"secret"}}),
+                &json!({"protocolVersion":"2025-11-25"})
+            ),
+            Some(("initialize", "2025-11-25"))
+        );
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
+                &json!({})
+            ),
+            Some(("server/discover", "2026-07-28"))
+        );
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"secret"}}}),
+                &json!({})
+            ),
+            None
+        );
     }
 
     #[tokio::test]
@@ -846,6 +995,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_write_retries_do_not_repeat_guarded_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path(), None).await;
+        let owner = caller(&service, "Bearer owner-secret").await;
+        let doc = json!({"title":"Soup","servings":2,"body":"Heat @water and @salt."});
+        let discarded =
+            result_json(&tool(&service, &owner, "save_draft", json!({"document":{}})).await);
+        let args = json!({"id":discarded["id"],"expected_revision":1});
+        assert_ne!(
+            tool(&service, &owner, "discard_draft", args.clone()).await["isError"],
+            true
+        );
+        assert_eq!(
+            tool(&service, &owner, "discard_draft", args).await["isError"],
+            true
+        );
+
+        let draft =
+            result_json(&tool(&service, &owner, "save_draft", json!({"document":doc})).await);
+        let args = json!({"id":draft["id"],"expected_revision":1});
+        let published = result_json(&tool(&service, &owner, "publish_draft", args.clone()).await);
+        assert_eq!(
+            tool(&service, &owner, "publish_draft", args).await["isError"],
+            true
+        );
+        let recipe = &published["recipe"];
+        let id = &recipe["id"];
+        let original = recipe["revision"].clone();
+        let mut base = original.clone();
+        service.images.put("img_test", b"image").unwrap();
+        for name in [
+            "attach_image",
+            "detach_image",
+            "delete_recipe",
+            "restore_recipe",
+            "restore_revision",
+        ] {
+            let args =
+                json!({"id":id,"base_revision":base,"revision":original,"image_ref":"img_test"});
+            let first = result_json(&tool(&service, &owner, name, args.clone()).await);
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM recipe_revisions WHERE recipe_id=?")
+                    .bind(id.as_str().unwrap())
+                    .fetch_one(&service.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                tool(&service, &owner, name, args).await["isError"],
+                true,
+                "{name}"
+            );
+            let after: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM recipe_revisions WHERE recipe_id=?")
+                    .bind(id.as_str().unwrap())
+                    .fetch_one(&service.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, after, "{name}");
+            base = first["revision"].clone();
+        }
+
+        let ingredients = result_json(&tool(&service, &owner, "list_ingredients", json!({})).await);
+        let water = ingredients
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "water")
+            .unwrap()["id"]
+            .clone();
+        let salt = ingredients
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "salt")
+            .unwrap()["id"]
+            .clone();
+        for (name, args) in [
+            ("add_ingredient_alias", json!({"id":water,"alias":"aqua"})),
+            (
+                "remove_ingredient_alias",
+                json!({"id":water,"alias":"aqua"}),
+            ),
+            ("merge_ingredients", json!({"id":water,"survivor":salt})),
+        ] {
+            assert_ne!(
+                tool(&service, &owner, name, args.clone()).await["isError"],
+                true,
+                "{name}"
+            );
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingredient_history")
+                .fetch_one(&service.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                tool(&service, &owner, name, args).await["isError"],
+                true,
+                "{name}"
+            );
+            let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingredient_history")
+                .fetch_one(&service.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, after, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_creation_and_rename_repeats_have_additional_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path(), None).await;
+        let owner = caller(&service, "Bearer owner-secret").await;
+        let args = json!({"document":{"title":"Soup","servings":2,"body":"Heat @water."}});
+        let first = result_json(&tool(&service, &owner, "save_draft", args.clone()).await);
+        let second = result_json(&tool(&service, &owner, "save_draft", args).await);
+        assert_ne!(first["id"], second["id"]);
+        result_json(
+            &tool(
+                &service,
+                &owner,
+                "publish_draft",
+                json!({"id":first["id"],"expected_revision":1}),
+            )
+            .await,
+        );
+        let ingredients = result_json(&tool(&service, &owner, "list_ingredients", json!({})).await);
+        let id = &ingredients[0]["id"];
+        let args = json!({"id":id,"name":"liquid"});
+        assert_ne!(
+            tool(&service, &owner, "rename_ingredient", args.clone()).await["isError"],
+            true
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingredient_history")
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+        assert_ne!(
+            tool(&service, &owner, "rename_ingredient", args).await["isError"],
+            true
+        );
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingredient_history")
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, count + 1);
+    }
+
+    #[tokio::test]
     async fn generated_draft_cover_returns_private_jpeg_content() {
         use axum::{routing::post, Json, Router};
         use image::{ImageBuffer, ImageFormat, Rgb};
@@ -883,8 +1179,10 @@ mod tests {
             true
         );
 
-        let result = tool(&service, &owner, "generate_cover", args).await;
+        let result = tool(&service, &owner, "generate_cover", args.clone()).await;
         let candidate = result_json(&result);
+        let second = result_json(&tool(&service, &owner, "generate_cover", args).await);
+        assert_ne!(candidate["image_ref"], second["image_ref"]);
         let image = &result["content"][1];
         assert_eq!(image["type"], "image");
         assert_eq!(image["mimeType"], "image/jpeg");

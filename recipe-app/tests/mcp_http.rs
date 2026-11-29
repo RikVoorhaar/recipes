@@ -617,6 +617,60 @@ async fn legacy_initialize_does_not_negotiate_modern_protocol() {
 }
 
 #[tokio::test]
+async fn tool_annotations_match_across_protocol_eras() {
+    let (_dir, url) = server().await;
+    let client = reqwest::Client::new();
+    let legacy = rpc(
+        &client,
+        &url,
+        "authorization",
+        "Bearer first",
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    let modern: Value = client
+        .post(&url)
+        .bearer_auth("first")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/list")
+        .json(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let catalog = legacy["result"]["tools"].as_array().unwrap();
+    assert_eq!(catalog.len(), 25);
+    assert_eq!(legacy["result"]["tools"], modern["result"]["tools"]);
+    for tool in catalog {
+        assert!(tool["title"]
+            .as_str()
+            .is_some_and(|title| !title.is_empty()));
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                tool["annotations"][hint].is_boolean(),
+                "{}: {hint}",
+                tool["name"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn modern_discovery_calls_validation_and_isolation() {
     let (_dir, url) = server().await;
     let client = reqwest::Client::new();

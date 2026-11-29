@@ -52,6 +52,7 @@ struct PdfIngredient<'a> {
     name: &'a str,
     quantity: &'a str,
     note: &'a str,
+    optional: bool,
 }
 
 fn data(recipe: &ScaledRecipe) -> Result<String, RenderError> {
@@ -67,6 +68,7 @@ fn data(recipe: &ScaledRecipe) -> Result<String, RenderError> {
                 name: &ingredient.name,
                 quantity: ingredient.quantity.as_deref().unwrap_or(""),
                 note: ingredient.note.as_deref().unwrap_or(""),
+                optional: ingredient.optional,
             })
             .collect(),
         instructions: &recipe.instructions,

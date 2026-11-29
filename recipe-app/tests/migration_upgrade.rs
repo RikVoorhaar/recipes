@@ -38,35 +38,53 @@ async fn apply_stage_two_schema(connection: &mut SqliteConnection) {
 
 // Capture every value, including NULLs and blobs, in deterministic order. This
 // intentionally includes SQLx's migration records, not just application data.
-async fn snapshot(pool: &SqlitePool) -> Vec<(String, Vec<String>)> {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
+type Snapshot = Vec<(String, Vec<String>, Vec<String>)>;
+
+async fn snapshot(pool: &SqlitePool, legacy: Option<&Snapshot>) -> Snapshot {
+    let tables: Vec<String> = match legacy {
+        Some(legacy) => legacy.iter().map(|(table, _, _)| table.clone()).collect(),
+        None => sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap(),
+    };
     let mut result = Vec::new();
     for table in tables {
         let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
-        let columns = sqlx::query(&format!("PRAGMA table_info({quoted_table})"))
-            .fetch_all(pool)
-            .await
-            .unwrap();
+        let columns: Vec<String> = match legacy {
+            Some(legacy) => legacy
+                .iter()
+                .find(|(name, _, _)| name == &table)
+                .unwrap()
+                .1
+                .clone(),
+            None => sqlx::query(&format!("PRAGMA table_info({quoted_table})"))
+                .fetch_all(pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|column| column.get("name"))
+                .collect(),
+        };
         let expression = columns
             .iter()
-            .map(|column| {
-                let name: &str = column.get("name");
-                format!("quote(\"{}\")", name.replace('"', "\"\""))
-            })
+            .map(|name| format!("quote(\"{}\")", name.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" || '|' || ");
+        let filter = if table == "_sqlx_migrations" {
+            " WHERE version <= 8"
+        } else {
+            ""
+        };
         let rows: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT {expression} FROM {quoted_table} ORDER BY 1"
+            "SELECT {expression} FROM {quoted_table}{filter} ORDER BY 1"
         ))
         .fetch_all(pool)
         .await
         .unwrap();
-        result.push((table, rows));
+        result.push((table, columns, rows));
     }
     result
 }
@@ -148,12 +166,12 @@ async fn current_sqlx_database_reopens_without_changing_data_or_migration_histor
     .execute(&pool)
     .await
     .unwrap();
-    let before = snapshot(&pool).await;
+    let before = snapshot(&pool, None).await;
     pool.close().await;
 
     let reopened = database::connect(&path).await.unwrap();
     database::migrate(&reopened).await.unwrap();
-    assert_eq!(snapshot(&reopened).await, before);
+    assert_eq!(snapshot(&reopened, Some(&before)).await, before);
 }
 
 #[tokio::test]

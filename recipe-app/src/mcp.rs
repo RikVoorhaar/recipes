@@ -124,6 +124,7 @@ fn tools() -> Value {
 }
 
 fn tool_schema(tool: Tool, required: &[&str]) -> Value {
+    let references = json!({"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}});
     let recipe_fields = json!({
         "id":{"type":"string"},
         "recipe_id":{"type":"string","description":"Published recipe ID to start an edit draft."},
@@ -137,6 +138,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "body":{"type":"string"},
         "tags":{"type":"array","items":{"type":"string"}},
         "source_url":{"type":["string","null"],"format":"uri"},
+        "references":references,
         "notes":{"type":["string","null"]},
         "path":{"type":"string"},
         "image_ref":{"type":"string"},
@@ -184,6 +186,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
                 "tags":{"type":"array","items":{"type":"string"}},
                 "notes":{"type":["string","null"]},
                 "source_url":{"type":["string","null"],"format":"uri"},
+                "references":references,
                 "image_ref":{"type":["string","null"],"description":"Optional opaque uploaded image ref to validate as the candidate attachment."},
                 "body":{"type":"string"},
                 "target_servings":{"type":"integer","minimum":1,"maximum":1000,"description":"Optional servings count for the non-mutating scaled preview; defaults to servings."}
@@ -781,6 +784,20 @@ mod tests {
     fn result_json(result: &Value) -> Value {
         assert_ne!(result["isError"], true, "{result}");
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn reference_schema_is_consistent_for_authoring_and_validation() {
+        let draft = tool_schema(Tool::SaveDraft, &["document"]);
+        let validation = tool_schema(Tool::ValidateRecipe, &["title", "servings", "body"]);
+        assert_eq!(
+            draft["properties"]["references"],
+            validation["properties"]["references"]
+        );
+        assert_eq!(
+            validation["properties"]["references"]["items"]["required"],
+            json!(["name"])
+        );
     }
 
     #[tokio::test]

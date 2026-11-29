@@ -44,7 +44,6 @@ struct PdfRecipe<'a> {
     ingredients: Vec<PdfIngredient<'a>>,
     instructions: &'a [Vec<InstructionPart>],
     notes: &'a str,
-    source_url: &'a str,
 }
 
 #[derive(Serialize)]
@@ -73,7 +72,6 @@ fn data(recipe: &ScaledRecipe) -> Result<String, RenderError> {
             .collect(),
         instructions: &recipe.instructions,
         notes: recipe.notes.as_deref().unwrap_or(""),
-        source_url: recipe.source_url.as_deref().unwrap_or(""),
     };
     serde_json::to_string(&data).map_err(|error| RenderError::Compile(error.to_string()))
 }

@@ -58,3 +58,6 @@ See the [cover prompt](ai-docs/recipe-cover-image-prompt.md) and [operations gui
 
 Run `make ci` for the same format, Clippy, Rust, and Python checks as CI. Use
 `make container-build` to build the image locally; this does not publish it.
+
+Recipe credits can include multiple named references, links, or other recipes.
+See [recipe references](docs/recipe-references.md) for authoring and archive compatibility.

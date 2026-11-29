@@ -65,7 +65,3 @@
   #text(weight: "bold", "Notes  ")
   #recipe.notes
 ]
-#if recipe.source_url != "" [
-  #v(2mm)
-  #text(size: font-size * 0.72pt, fill: rgb("#62635c"), recipe.source_url)
-]

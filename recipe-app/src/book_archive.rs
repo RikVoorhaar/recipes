@@ -112,7 +112,7 @@ pub fn read_tree(root: &Path) -> Result<(Manifest, BTreeMap<String, Vec<u8>>)> {
     let manifest_path = root.join("manifest.json");
     safe_path(&manifest_path)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    if manifest.format_version != 1 {
+    if !matches!(manifest.format_version, 1 | 2) {
         return Err(invalid("unsupported export format version"));
     }
     let mut files = BTreeMap::new();
@@ -170,7 +170,7 @@ fn write_tree_with_hook(
         }
     }
     let manifest = Manifest {
-        format_version: 1,
+        format_version: 2,
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at: chrono::Utc::now().to_rfc3339(),
         recipes: snapshot.recipes,
@@ -305,6 +305,8 @@ struct Recipe {
     servings: i64,
     tags: Vec<String>,
     source_url: Option<String>,
+    #[serde(default)]
+    references: Vec<crate::RecipeReference>,
     notes: Option<String>,
     image: Option<String>,
     image_ref: Option<String>,
@@ -449,10 +451,10 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
             .bind(deleted as i64)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&revision).bind(&recipe.id).bind(&recipe.updated_at).bind(&recipe.author)
             .bind(&recipe.title).bind(&recipe.description).bind(recipe.servings)
-            .bind(serde_json::to_string(&recipe.tags)?).bind(&recipe.source_url).bind(&recipe.notes)
+            .bind(serde_json::to_string(&recipe.tags)?).bind(&recipe.source_url).bind(serde_json::to_string(&recipe.references)?).bind(&recipe.notes)
             .bind(body).bind(deleted as i64).bind(&recipe.image_ref).execute(&mut *tx).await?;
         let words = ingredient_names(body);
         for link in &recipe.ingredient_links {

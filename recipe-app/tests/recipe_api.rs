@@ -1254,6 +1254,7 @@ async fn shared_outputs_preserve_timers_tiny_quantities_ranges_notes_tags_and_so
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    assert!(!text.contains("https://example.com/recipe"));
     assert!(text.contains("1 hour") || text.contains("1hour"), "{text}");
     for expected in [
         "0.000001 g",
@@ -1750,4 +1751,86 @@ async fn structured_recipe_validation_and_guidelines_are_available() {
     let text = guideline["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("temperatures"));
     assert!(text.contains("Never invent"));
+}
+
+#[tokio::test]
+async fn references_round_trip_through_drafts_revisions_and_safe_public_pages() {
+    let app = support::TestApp::start().await;
+    let target = create(&app).await["recipe"].clone();
+    let target_id = target["id"].as_str().unwrap();
+    let references = json!([
+        {"name":"Family <book>"},
+        {"name":"Online & source","url":"https://example.org/source"},
+        {"name":"Another recipe","recipe_id":target_id}
+    ]);
+    let document = json!({"title":"Attributed","servings":2,"body":"Cook @rice{1%cup}.",
+        "source_url":"https://example.org/source","references":references});
+    let draft = tool(&app, "save_draft", json!({"document":document})).await;
+    let read = tool(&app, "get_draft", json!({"id":draft["id"]})).await;
+    assert_eq!(read["document"]["references"], references);
+    let validation = tool(&app, "validate_recipe", document).await;
+    assert!(validation["print_fit"].is_object());
+    let first = tool(
+        &app,
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":draft["revision"]}),
+    )
+    .await["recipe"]
+        .clone();
+    assert_eq!(first["references"], references);
+    let id = first["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Family &lt;book&gt;"));
+    assert!(html.contains("Online &amp; source"));
+    assert_eq!(html.matches("https://example.org/source").count(), 1);
+    assert!(html.contains(&format!("href=\"/recipes/{target_id}\"")));
+    let edit = tool(
+        &app,
+        "save_draft",
+        json!({"recipe_id":id,"document":{"references":[{"name":"New credit"}]}}),
+    )
+    .await;
+    let second = tool(
+        &app,
+        "publish_draft",
+        json!({"id":edit["id"],"expected_revision":edit["revision"]}),
+    )
+    .await["recipe"]
+        .clone();
+    assert_eq!(second["references"][0]["name"], "New credit");
+    let old = tool(
+        &app,
+        "get_revision",
+        json!({"id":id,"revision":first["revision"]}),
+    )
+    .await;
+    assert_eq!(old["references"], references);
+    let restored = tool(
+        &app,
+        "restore_revision",
+        json!({"id":id,"base_revision":second["revision"],"revision":first["revision"]}),
+    )
+    .await;
+    assert_eq!(restored["references"], references);
+    tool(
+        &app,
+        "delete_recipe",
+        json!({"id":target_id,"base_revision":target["revision"]}),
+    )
+    .await;
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Another recipe"));
+    assert!(!html.contains(&format!("href=\"/recipes/{target_id}\"")));
+    let invalid = call(&app, "test-secret", "validate_recipe", json!({"title":"Bad","servings":1,"body":"Cook.","references":[{"name":"X","url":"javascript:alert(1)"}]})).await;
+    assert_eq!(error(&invalid)["code"], "invalid_request");
 }

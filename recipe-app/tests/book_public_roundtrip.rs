@@ -33,7 +33,7 @@ async fn publish(base: &str, document: Value) -> Value {
 async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     let source = support::TestApp::start().await;
     let base = source.url("");
-    let seed = publish(&base, json!({"title":"Tomato soup","description":"A warming lunch","servings":2,"tags":["soup"],"body":"Cook @tomato{200%g} with @salt{2%g}."})).await;
+    let seed = publish(&base, json!({"title":"Tomato soup","description":"A warming lunch","servings":2,"tags":["soup"],"source_url":"https://example.org/legacy","references":[{"name":"Grandma’s notebook"},{"name":"Web","url":"https://example.org/web"}],"body":"Cook @tomato{200%g} with @salt{2%g}."})).await;
     let ingredients = call(&base, "list_ingredients", json!({})).await;
     let tomato = ingredients
         .as_array()
@@ -98,6 +98,19 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         book_snapshot::capture(source.pool(), &FileImageStorage::new(source.content_dir()))
             .await
             .unwrap();
+    let recipe_file = snapshot
+        .files
+        .iter()
+        .find(|(path, _)| path.starts_with("recipes/") && !path.starts_with("recipes/deleted/"))
+        .unwrap();
+    let exported = std::str::from_utf8(recipe_file.1).unwrap();
+    let (front, body) = exported
+        .strip_prefix("---\n")
+        .unwrap()
+        .split_once("\n---\n")
+        .unwrap();
+    assert!(front.contains("Grandma’s notebook"));
+    assert!(!body.contains("Grandma’s notebook"));
     book_archive::write_tree(&tree, snapshot).unwrap();
     let db = tmp.path().join("restored.sqlite");
     let content = tmp.path().join("content");
@@ -148,6 +161,9 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
             assert_eq!(bytes.as_ref(), jpeg.get_ref());
         }
     }
+    let roundtrip = call(&restored, "get_recipe", json!({"id":id})).await;
+    assert_eq!(roundtrip["references"], recipe["references"]);
+    assert_eq!(roundtrip["source_url"], "https://example.org/legacy");
     let query = json!({"query":{"ingredients":tomato}});
     let source_search = call(&base, "search_recipes", query.clone()).await;
     assert_eq!(source_search.as_array().unwrap().len(), 1);

@@ -16,3 +16,12 @@
 - Keep title, description, servings, tags and other metadata in the JSON API fields, not Cooklang metadata. Both YAML front matter and legacy `>> key: value` metadata are rejected.
 - Source URL and adaptation notes are optional.
 - Never invent times, temperatures, or other precision when importing a recipe. Add only temperatures you are confident are correct; proposed temperatures should be clearly identified as suggestions.
+
+### References
+
+Credit sources using the structured `references` array on the draft document, not
+in the Cooklang body. Each item has a required `name` and optionally either an
+HTTP(S) `url` or a `recipe_id` for another published recipe. Names can credit
+books or people without a link. `source_url` remains supported for existing
+recipes; avoid entering the same URL twice. Read the draft back and pass its
+references to `validate_recipe` before publishing.

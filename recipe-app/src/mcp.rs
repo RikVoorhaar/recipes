@@ -137,6 +137,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "body":{"type":"string"},
         "tags":{"type":"array","items":{"type":"string"}},
         "source_url":{"type":["string","null"],"format":"uri"},
+        "references":{"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}},
         "notes":{"type":["string","null"]},
         "path":{"type":"string"},
         "image_ref":{"type":"string"},
@@ -184,6 +185,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
                 "tags":{"type":"array","items":{"type":"string"}},
                 "notes":{"type":["string","null"]},
                 "source_url":{"type":["string","null"],"format":"uri"},
+                "references":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}},
                 "image_ref":{"type":["string","null"],"description":"Optional opaque uploaded image ref to validate as the candidate attachment."},
                 "body":{"type":"string"},
                 "target_servings":{"type":"integer","minimum":1,"maximum":1000,"description":"Optional servings count for the non-mutating scaled preview; defaults to servings."}

@@ -163,7 +163,7 @@ async fn populated_stage_two_database_migrates_and_backfills_ingredient_data() {
     .execute(&mut connection)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES('revision-old','recipe-old','2025-01-01T12:00:00Z','old-agent','Old recipe','kept',2,'[\"family\"]','@Straße{100%g}',0)")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,body,deleted) VALUES('revision-old','recipe-old','2025-01-01T12:00:00Z','old-agent','Old recipe','kept',2,'[\"family\"]','https://example.org/legacy','@Straße{100%g}',0)")
         .execute(&mut connection)
         .await
         .unwrap();
@@ -191,6 +191,16 @@ async fn populated_stage_two_database_migrates_and_backfills_ingredient_data() {
     .fetch_one(&pool)
     .await
     .unwrap();
+    let credit: (Option<String>, String) = sqlx::query_as(
+        "SELECT source_url,reference_json FROM recipe_revisions WHERE id='revision-old'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        credit,
+        (Some("https://example.org/legacy".into()), "[]".into())
+    );
     assert_eq!(current, 1);
     assert_eq!(linked, ("Straße".into(), "Straße".into()));
     assert_eq!(provenance, 1);

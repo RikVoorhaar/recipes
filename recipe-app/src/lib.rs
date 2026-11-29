@@ -5,6 +5,7 @@ pub mod cover;
 pub mod database;
 mod diesel_auth;
 mod diesel_drafts;
+mod diesel_images;
 mod mcp;
 mod mcp_http;
 mod pdf;
@@ -1842,22 +1843,38 @@ async fn get_draft_cover(
     reference: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let owner = &caller.token_id;
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
-    ).bind(reference).bind(id).fetch_optional(&state.pool).await.map_err(internal_error)?;
+    let in_memory = database::is_memory(&state.pool).await?;
+    let row = if in_memory {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
+        )
+        .bind(reference)
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_images::draft_cover_candidate(&state.pool, reference.to_owned(), id.to_owned())
+            .await?
+    };
     let Some((candidate_owner, candidate_revision)) = row else {
         return Err(ApiError::new(
             "not_found",
             "Draft cover candidate not found",
         ));
     };
-    let current_revision: Option<i64> =
-        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?")
-            .bind(id)
-            .bind(owner)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
+    let current_revision = if in_memory {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_images::draft_revision(&state.pool, owner.clone(), id.to_owned()).await?
+    };
     if candidate_owner != *owner || current_revision != Some(candidate_revision) {
         return Err(ApiError::new(
             "not_found",
@@ -1900,11 +1917,15 @@ async fn generate_recipe_cover(
         .map_err(internal_error)?
         .map_err(|message| ApiError::new("invalid_image", message))?;
     let reference = new_id("dimg");
-    sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
-        .bind(&reference)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    if database::is_memory(&state.pool).await? {
+        sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
+            .bind(&reference)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    } else {
+        diesel_images::guard_private(&state.pool, reference.clone()).await?;
+    }
     state
         .images
         .put(&reference, &safe)
@@ -2071,20 +2092,29 @@ async fn get_image(
     if !reference.starts_with("img_") && !is_draft_namespace {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let private_candidate: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
+    let in_memory = database::is_memory(&state.pool).await?;
+    let private_candidate = if in_memory {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&reference)
             .fetch_optional(&state.pool)
             .await
-            .map_err(internal_error)?;
-    if private_candidate.is_some() || is_draft_namespace {
-        let published: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM recipe_revisions WHERE image_ref=? LIMIT 1")
+            .map_err(internal_error)?
+            .is_some()
+    } else {
+        diesel_images::is_private(&state.pool, reference.clone()).await?
+    };
+    if private_candidate || is_draft_namespace {
+        let published = if in_memory {
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM recipe_revisions WHERE image_ref=? LIMIT 1")
                 .bind(&reference)
                 .fetch_optional(&state.pool)
                 .await
-                .map_err(internal_error)?;
-        if published.is_none() || (is_draft_namespace && private_candidate.is_some()) {
+                .map_err(internal_error)?
+                .is_some()
+        } else {
+            diesel_images::is_published(&state.pool, reference.clone()).await?
+        };
+        if !published || (is_draft_namespace && private_candidate) {
             return Err(ApiError::new("not_found", "Image not found"));
         }
     }
@@ -2127,13 +2157,17 @@ async fn attach_image(
     {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let private_candidate: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
+    let private_candidate = if database::is_memory(&state.pool).await? {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&request.image_ref)
             .fetch_optional(&state.pool)
             .await
-            .map_err(internal_error)?;
-    if private_candidate.is_some() {
+            .map_err(internal_error)?
+            .is_some()
+    } else {
+        diesel_images::is_private(&state.pool, request.image_ref.clone()).await?
+    };
+    if private_candidate {
         return Err(ApiError::new("not_found", "Image not found"));
     }
     append_image_revision(

@@ -123,9 +123,7 @@ pub fn app_with_public_base_url(
 }
 
 pub async fn configure_tokens(pool: &SqlitePool, tokens: &[String]) -> Result<(), sqlx::Error> {
-    let in_memory = database::is_memory(pool)
-        .await
-        .map_err(|error| sqlx::Error::Protocol(error.message))?;
+    let in_memory = database::is_memory(pool);
     for configured in tokens {
         let (label, secret) = configured
             .split_once(':')
@@ -271,7 +269,7 @@ struct CallerIdentity {
 
 async fn authorize_secret(state: &RecipeService, value: &str) -> Result<CallerIdentity, ApiError> {
     let candidate = token_hash(value);
-    let rows = if database::is_memory(&state.pool).await? {
+    let rows = if database::is_memory(&state.pool) {
         sqlx::query_as::<_, TokenRow>(
             "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
         )
@@ -317,7 +315,7 @@ fn record_token_activity(state: &RecipeService, id: &str, hash: &str) {
     let timestamp = now();
     tokio::spawn(async move {
         let _permit = permit;
-        if matches!(database::is_memory(&pool).await, Ok(false)) {
+        if !database::is_memory(&pool) {
             let _ = diesel_auth::record_activity(&pool, id, hash, timestamp).await;
             return;
         }
@@ -332,7 +330,7 @@ async fn caller_is_active(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<bool, ApiError> {
-    if !database::is_memory(&state.pool).await? {
+    if !database::is_memory(&state.pool) {
         return diesel_auth::is_active(
             &state.pool,
             caller.token_id.clone(),
@@ -534,13 +532,17 @@ async fn save_draft(
     caller: &CallerIdentity,
     write: DraftWrite,
 ) -> Result<DraftDocument, ApiError> {
-    if database::is_memory(&state.pool).await? {
-        return legacy_save_draft(state, caller, write).await;
+    if database::is_memory(&state.pool) {
+        return in_memory_save_draft(state, caller, write).await;
     }
     diesel_drafts::save(&state.pool, caller.token_id.clone(), write).await
 }
 
-async fn legacy_save_draft(
+// SQLite `:memory:` databases are private to one connection, so the Diesel
+// helpers (which open their own connection) cannot reach an in-memory pool.
+// The `in_memory_*` functions and inline branches are the SQLx-only path;
+// file-backed databases always use the Diesel implementations above.
+async fn in_memory_save_draft(
     state: &RecipeService,
     caller: &CallerIdentity,
     mut write: DraftWrite,
@@ -672,7 +674,7 @@ async fn get_draft(
     caller: &CallerIdentity,
     id: &str,
 ) -> Result<DraftDocument, ApiError> {
-    if !database::is_memory(&state.pool).await? {
+    if !database::is_memory(&state.pool) {
         return diesel_drafts::get(&state.pool, caller.token_id.clone(), id.to_owned()).await;
     }
     let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
@@ -685,7 +687,7 @@ async fn list_drafts(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<Vec<DraftDocument>, ApiError> {
-    if !database::is_memory(&state.pool).await? {
+    if !database::is_memory(&state.pool) {
         return diesel_drafts::list(&state.pool, caller.token_id.clone()).await;
     }
     let rows = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE owner_token_id=? ORDER BY updated_at,id")
@@ -707,7 +709,7 @@ async fn discard_draft(
             "expected_revision must be positive",
         ));
     }
-    if !database::is_memory(&state.pool).await? {
+    if !database::is_memory(&state.pool) {
         return diesel_drafts::discard(
             &state.pool,
             caller.token_id.clone(),
@@ -739,8 +741,8 @@ async fn publish_draft(
     id: &str,
     expected: DraftRevision,
 ) -> Result<SaveResult, ApiError> {
-    if database::is_memory(&state.pool).await? {
-        return legacy_publish_draft(state, caller, id, expected).await;
+    if database::is_memory(&state.pool) {
+        return in_memory_publish_draft(state, caller, id, expected).await;
     }
     if expected.expected_revision <= 0 {
         return Err(ApiError::new(
@@ -771,8 +773,8 @@ async fn append_state_revision(
     deleted: bool,
     restore: Option<&str>,
 ) -> Result<RecipeDocument, ApiError> {
-    if database::is_memory(&state.pool).await? {
-        return legacy_append_state_revision(state, caller, id, base, deleted, restore).await;
+    if database::is_memory(&state.pool) {
+        return in_memory_append_state_revision(state, caller, id, base, deleted, restore).await;
     }
     let author = &caller.label;
     let source = if let Some(revision) = restore {
@@ -1681,7 +1683,7 @@ async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {
-    let rows = if database::is_memory(&state.pool).await? {
+    let rows = if database::is_memory(&state.pool) {
         let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
         sqlx::query_as::<_, RevisionRow>(&query)
             .bind(id)
@@ -1768,7 +1770,7 @@ async fn generate_draft_cover(
     let reference = new_id("dimg");
     // Commit the private guard before writing to shared storage. This durable guard
     // survives either a failed file write or a later candidate-row failure.
-    if database::is_memory(&state.pool).await? {
+    if database::is_memory(&state.pool) {
         let mut tx = state.pool.begin().await.map_err(internal_error)?;
         let locked = sqlx::query(
             "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
@@ -1807,7 +1809,7 @@ async fn generate_draft_cover(
         .put(&reference, &safe)
         .map_err(internal_error)?;
     // Recheck after I/O; a changed/deleted draft leaves only a guarded orphan.
-    if database::is_memory(&state.pool).await? {
+    if database::is_memory(&state.pool) {
         let mut tx = state.pool.begin().await.map_err(internal_error)?;
         let locked = sqlx::query(
             "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
@@ -1851,7 +1853,7 @@ async fn get_draft_cover(
     reference: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let owner = &caller.token_id;
-    let in_memory = database::is_memory(&state.pool).await?;
+    let in_memory = database::is_memory(&state.pool);
     let row = if in_memory {
         sqlx::query_as::<_, (String, i64)>(
             "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
@@ -1925,7 +1927,7 @@ async fn generate_recipe_cover(
         .map_err(internal_error)?
         .map_err(|message| ApiError::new("invalid_image", message))?;
     let reference = new_id("dimg");
-    if database::is_memory(&state.pool).await? {
+    if database::is_memory(&state.pool) {
         sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
             .bind(&reference)
             .execute(&state.pool)
@@ -2100,7 +2102,7 @@ async fn get_image(
     if !reference.starts_with("img_") && !is_draft_namespace {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let in_memory = database::is_memory(&state.pool).await?;
+    let in_memory = database::is_memory(&state.pool);
     let private_candidate = if in_memory {
         sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&reference)
@@ -2165,7 +2167,7 @@ async fn attach_image(
     {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let private_candidate = if database::is_memory(&state.pool).await? {
+    let private_candidate = if database::is_memory(&state.pool) {
         sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&request.image_ref)
             .fetch_optional(&state.pool)
@@ -2200,7 +2202,7 @@ async fn append_image_revision(
     let source = fetch_revision(&state.pool, id, base).await?;
     let revision_id = new_id("rev");
     let created_at = now();
-    if !database::is_memory(&state.pool).await? {
+    if !database::is_memory(&state.pool) {
         let write = RecipeWrite {
             title: source.title,
             description: source.description,
@@ -2489,8 +2491,8 @@ async fn rename_ingredient(
     id: &str,
     b: NameBody,
 ) -> Result<(), ApiError> {
-    if database::is_memory(&s.pool).await? {
-        return legacy_rename_ingredient(s, caller, id, b).await;
+    if database::is_memory(&s.pool) {
+        return in_memory_rename_ingredient(s, caller, id, b).await;
     }
     let name = b.name.trim();
     let normalized = normalize(name);
@@ -2513,8 +2515,8 @@ async fn add_alias(
     id: &str,
     b: AliasBody,
 ) -> Result<(), ApiError> {
-    if database::is_memory(&s.pool).await? {
-        return legacy_add_alias(s, caller, id, b).await;
+    if database::is_memory(&s.pool) {
+        return in_memory_add_alias(s, caller, id, b).await;
     }
     let alias = b.alias.trim();
     let normalized = normalize(alias);
@@ -2534,8 +2536,8 @@ async fn remove_alias(
     id: &str,
     alias: &str,
 ) -> Result<(), ApiError> {
-    if database::is_memory(&s.pool).await? {
-        return legacy_remove_alias(s, caller, id, alias).await;
+    if database::is_memory(&s.pool) {
+        return in_memory_remove_alias(s, caller, id, alias).await;
     }
     persistence::remove_alias(
         &s.pool,
@@ -2553,8 +2555,8 @@ async fn merge_ingredient(
     id: &str,
     b: MergeBody,
 ) -> Result<(), ApiError> {
-    if database::is_memory(&s.pool).await? {
-        return legacy_merge_ingredient(s, caller, id, b).await;
+    if database::is_memory(&s.pool) {
+        return in_memory_merge_ingredient(s, caller, id, b).await;
     }
     let survivor = normalize(&b.survivor);
     persistence::merge_ingredient(
@@ -2804,15 +2806,15 @@ async fn resolve_ingredient_id(pool: &SqlitePool, value: &str) -> Result<Option<
 }
 
 pub async fn rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    if !database::is_memory(pool).await.map_err(sqlx_protocol)? {
+    if !database::is_memory(pool) {
         return persistence::rebuild_derived(pool)
             .await
             .map_err(sqlx_protocol);
     }
-    legacy_rebuild_derived(pool).await
+    in_memory_rebuild_derived(pool).await
 }
 
-async fn legacy_rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+async fn in_memory_rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM ingredient_occurrences")
         .execute(&mut *tx)
@@ -2878,7 +2880,7 @@ async fn legacy_rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 pub async fn ensure_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let initialized = if database::is_memory(pool).await.map_err(sqlx_protocol)? {
+    let initialized = if database::is_memory(pool) {
         sqlx::query_scalar::<_, String>(
             "SELECT value FROM app_metadata WHERE key='derived_ingredient_provenance_v1'",
         )
@@ -2962,7 +2964,7 @@ fn validate_body(parser: &CooklangParser, body: &str) -> Result<Vec<String>, Api
 }
 
 async fn fetch_current(pool: &SqlitePool, id: &str) -> Result<RevisionRow, ApiError> {
-    if !database::is_memory(pool).await? {
+    if !database::is_memory(pool) {
         return diesel_recipes::fetch_current(pool, id.to_owned()).await;
     }
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipes p JOIN recipe_revisions r ON r.id = p.current_revision_id WHERE p.id = ?");
@@ -2979,7 +2981,7 @@ async fn fetch_revision(
     id: &str,
     revision: &str,
 ) -> Result<RevisionRow, ApiError> {
-    if !database::is_memory(pool).await? {
+    if !database::is_memory(pool) {
         return diesel_recipes::fetch_revision(pool, id.to_owned(), revision.to_owned()).await;
     }
     let query = format!(
@@ -2995,7 +2997,7 @@ async fn fetch_revision(
 }
 
 async fn conflict_error(pool: &SqlitePool, id: &str, message: &str) -> Result<ApiError, ApiError> {
-    let current = if database::is_memory(pool).await? {
+    let current = if database::is_memory(pool) {
         sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
@@ -3017,7 +3019,7 @@ fn revision_conflict(current_revision_id: String, message: &str) -> ApiError {
 }
 
 async fn ensure_current_base(pool: &SqlitePool, id: &str, base: &str) -> Result<(), ApiError> {
-    let current = if database::is_memory(pool).await? {
+    let current = if database::is_memory(pool) {
         sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id=?")
             .bind(id)
             .fetch_optional(pool)
@@ -3072,8 +3074,8 @@ fn sqlx_protocol(error: ApiError) -> sqlx::Error {
     sqlx::Error::Protocol(error.message)
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_publish_draft(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_publish_draft(
     state: &RecipeService,
     caller: &CallerIdentity,
     id: &str,
@@ -3238,8 +3240,8 @@ async fn legacy_publish_draft(
     Ok(SaveResult { recipe, warnings })
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_append_state_revision(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_append_state_revision(
     state: &RecipeService,
     caller: &CallerIdentity,
     id: &str,
@@ -3300,8 +3302,8 @@ async fn legacy_append_state_revision(
         .document()
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_rename_ingredient(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_rename_ingredient(
     s: &RecipeService,
     caller: &CallerIdentity,
     id: &str,
@@ -3345,8 +3347,8 @@ async fn legacy_rename_ingredient(
     Ok(())
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_add_alias(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_add_alias(
     s: &RecipeService,
     caller: &CallerIdentity,
     id: &str,
@@ -3389,8 +3391,8 @@ async fn legacy_add_alias(
     Ok(())
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_remove_alias(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_remove_alias(
     s: &RecipeService,
     caller: &CallerIdentity,
     id: &str,
@@ -3412,8 +3414,8 @@ async fn legacy_remove_alias(
     Ok(())
 }
 
-// Compatibility path for SQLx in-memory pools during the Diesel transition.
-async fn legacy_merge_ingredient(
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_merge_ingredient(
     s: &RecipeService,
     caller: &CallerIdentity,
     id: &str,

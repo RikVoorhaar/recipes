@@ -23,10 +23,7 @@ fn valid_label(label: &str) -> bool {
 }
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<TokenInfo>, sqlx::Error> {
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         return crate::persistence::list_tokens(pool)
             .await
             .map_err(token_error);
@@ -40,10 +37,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<TokenInfo>, sqlx::Error> {
 
 pub async fn rotate_id(pool: &SqlitePool, id: &str) -> Result<String, sqlx::Error> {
     let value = secret();
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         crate::persistence::change_token(
             pool,
             crate::persistence::TokenChange::RotateId {
@@ -67,10 +61,7 @@ pub async fn rotate_id(pool: &SqlitePool, id: &str) -> Result<String, sqlx::Erro
 }
 
 pub async fn revoke_id(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         return crate::persistence::change_token(
             pool,
             crate::persistence::TokenChange::RevokeId { id: id.to_owned() },
@@ -93,10 +84,7 @@ pub async fn create(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
         return Err(sqlx::Error::Protocol("invalid label".into()));
     }
     let value = secret();
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         crate::persistence::change_token(
             pool,
             crate::persistence::TokenChange::Create {
@@ -136,10 +124,7 @@ pub async fn create(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
 
 pub async fn rotate(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Error> {
     let value = secret();
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         crate::persistence::change_token(
             pool,
             crate::persistence::TokenChange::RotateLabel {
@@ -162,10 +147,7 @@ pub async fn rotate(pool: &SqlitePool, label: &str) -> Result<String, sqlx::Erro
 }
 
 pub async fn revoke(pool: &SqlitePool, label: &str) -> Result<(), sqlx::Error> {
-    if !crate::database::is_memory(pool)
-        .await
-        .map_err(token_error)?
-    {
+    if !crate::database::is_memory(pool) {
         return crate::persistence::change_token(
             pool,
             crate::persistence::TokenChange::RevokeLabel {

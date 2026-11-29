@@ -51,11 +51,12 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::migrate::MigrateErro
     MIGRATOR.run(pool).await
 }
 
-pub(crate) async fn is_memory(pool: &SqlitePool) -> Result<bool, crate::ApiError> {
-    Ok(sqlite_path(pool)
-        .await
-        .map_err(crate::internal_error)?
-        .is_empty())
+/// True for an anonymous SQLite in-memory pool. SQLite `:memory:` databases are
+/// private to one connection, so Diesel (which opens its own connection) cannot
+/// reach them. This reads the pool's connection options directly instead of
+/// asking the database on every request.
+pub(crate) fn is_memory(pool: &SqlitePool) -> bool {
+    pool.connect_options().get_filename() == Path::new(":memory:")
 }
 
 /// Resolve the main database filename through the existing async pool so Diesel

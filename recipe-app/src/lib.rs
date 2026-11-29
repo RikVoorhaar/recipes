@@ -908,12 +908,13 @@ struct ScaledIngredient {
 enum InstructionPart {
     Text(String),
     Ingredient(String),
+    OptionalIngredient(String),
 }
 
 impl InstructionPart {
     fn text(&self) -> &str {
         match self {
-            Self::Text(text) | Self::Ingredient(text) => text,
+            Self::Text(text) | Self::Ingredient(text) | Self::OptionalIngredient(text) => text,
         }
     }
 }
@@ -1038,9 +1039,15 @@ fn scaled_view_with<T>(
                 .iter()
                 .map(|item| match item {
                     cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
-                    cooklang::Item::Ingredient { index } => InstructionPart::Ingredient(
-                        recipe.ingredients[*index].display_name().into_owned(),
-                    ),
+                    cooklang::Item::Ingredient { index } => {
+                        let ingredient = &recipe.ingredients[*index];
+                        let name = ingredient.display_name().into_owned();
+                        if ingredient.modifiers().is_optional() {
+                            InstructionPart::OptionalIngredient(name)
+                        } else {
+                            InstructionPart::Ingredient(name)
+                        }
+                    }
                     cooklang::Item::Cookware { index } => {
                         InstructionPart::Text(recipe.cookware[*index].name.clone())
                     }

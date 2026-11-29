@@ -51,6 +51,8 @@
     #for step in recipe.instructions [
       + #step.map(part => if part.kind == "ingredient" {
           ingredient-name(part.text)
+        } else if part.kind == "optional_ingredient" {
+          ingredient-name(part.text) + text(" (optional)")
         } else {
           text(part.text)
         }).join()

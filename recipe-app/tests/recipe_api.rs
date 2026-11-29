@@ -627,7 +627,7 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
         json!({
             "title": "Optional garnish",
             "servings": 2,
-            "body": "Add @salt{2%g} and @butter or oil{1%tbsp}.\n\nGarnish with @?salt{1%g} and @?parsley{5%g}.\n\nAdd @?pepper{} to taste."
+            "body": "Add @salt{2%g} and @butter{1%tbsp}; oil can be substituted.\n\nGarnish with @?salt{1%g} and @?parsley{5%g}.\n\nAdd @?pepper{} to taste."
         }),
     )
     .await;
@@ -638,7 +638,7 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
     assert_eq!(ingredients[0]["name"], "salt");
     assert_eq!(ingredients[0]["quantity"], "4 g");
     assert!(ingredients[0].get("optional").is_none());
-    assert_eq!(ingredients[1]["name"], "butter or oil");
+    assert_eq!(ingredients[1]["name"], "butter");
     assert_eq!(ingredients[1]["quantity"], "2 tbsp");
     assert_eq!(ingredients[2]["name"], "salt");
     assert_eq!(ingredients[2]["quantity"], "2 g");
@@ -655,7 +655,8 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
         .unwrap();
     assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">4 g</span>"));
     assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">2 g</span> <span class=\"gather-note\">optional</span>"));
-    assert!(html.contains("gather-name\">butter or oil</span>"));
+    assert!(html.contains("gather-name\">butter</span>"));
+    assert!(html.contains("oil can be substituted."));
     assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">10 g</span> <span class=\"gather-note\">optional</span>"));
 
     let pdf = app
@@ -673,7 +674,40 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
     assert!(text.contains("2 g salt (optional)"), "{text}");
     assert!(text.contains("10 g parsley (optional)"), "{text}");
     assert!(text.contains("pepper (optional)"), "{text}");
-    assert!(text.contains("butter or oil"), "{text}");
+    assert!(text.contains("oil can be substituted."), "{text}");
+    assert!(
+        text.contains("Garnish with salt (optional) and parsley (optional)."),
+        "{text}"
+    );
+    assert!(text.contains("Add pepper (optional) to taste."), "{text}");
+
+    let registry = tool(&app, "list_ingredients", json!({})).await;
+    let names = registry
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"butter"), "{names:?}");
+    assert!(!names.contains(&"butter or oil"), "{names:?}");
+    assert!(!names.contains(&"oil"), "{names:?}");
+    let butter = tool(
+        &app,
+        "search_recipes",
+        json!({"query":{"ingredients":"butter"}}),
+    )
+    .await;
+    assert!(
+        butter.as_array().unwrap().iter().any(|r| r["id"] == id),
+        "{butter}"
+    );
+    let oil = tool(
+        &app,
+        "search_recipes",
+        json!({"query":{"ingredients":"oil"}}),
+    )
+    .await;
+    assert!(oil.as_array().unwrap().is_empty(), "{oil}");
 }
 
 #[tokio::test]

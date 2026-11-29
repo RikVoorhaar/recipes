@@ -32,6 +32,60 @@ async fn hold_other_process_writer() {
     tx.commit().await.unwrap();
 }
 
+/// Proves that a Diesel write on its own connection waits on SQLite's busy
+/// handler for a lock held elsewhere, rather than merely queueing behind the
+/// in-process writer semaphore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diesel_write_waits_for_a_sqlite_lock_and_completes_after_commit() {
+    use diesel::{connection::SimpleConnection, Connection, RunQueryDsl};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diesel-lock.sqlite");
+    let pool = recipe_app::database::connect(&path).await.unwrap();
+    recipe_app::database::migrate(&pool).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO app_metadata(key,value) VALUES('holder','x')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let writer_path = path.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut conn = diesel::SqliteConnection::establish(writer_path.to_str().unwrap()).unwrap();
+        conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+            .unwrap();
+        started_tx.send(()).ok();
+        diesel::sql_query("INSERT INTO app_metadata(key,value) VALUES('writer','done')")
+            .execute(&mut conn)
+            .unwrap();
+        done_tx.send(()).ok();
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("Diesel writer did not start")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut done_rx)
+            .await
+            .is_err(),
+        "Diesel write completed without waiting for the SQLite writer lock"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), &mut done_rx)
+        .await
+        .expect("Diesel write did not resume after the lock was released")
+        .unwrap();
+    writer.await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_metadata WHERE key='writer'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
 #[tokio::test]
 async fn ingredient_alias_waits_for_another_process_writer() {
     let app = support::TestApp::start().await;

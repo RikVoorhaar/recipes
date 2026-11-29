@@ -4,6 +4,18 @@ Keep the main README readable and skimmable for ordinary users. Put detailed
 protocol, implementation, and operator documentation in `docs/`, and link to
 it from the README where helpful.
 
+# Change policy
+
+Work as a maintainer of this codebase. The owner is its only user. Do not ask
+about hypothetical existing users or let imagined compatibility needs block a
+requested change. Prefer a clean breaking change over legacy paths, compatibility
+shims, fallbacks, or dead code kept solely for backward compatibility. Remove
+superseded code instead of maintaining both versions. Preserve the owner's data
+and honor any explicit migration or rollout requirements; don't silently discard
+data in the name of cleanup.
+
+Do not push directly to `main`. Push a branch and open a pull request.
+
 # Database schema changes
 
 Before changing the database schema, follow the

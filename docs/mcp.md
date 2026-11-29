@@ -23,10 +23,19 @@ Server tool input schemas use the default JSON Schema 2020-12 dialect.
 
 Both protocol eras return a title and all four MCP tool hints for every tool.
 Search, listing, retrieval, validation and guidelines tools are read-only and
-idempotent. Writes are conservatively not marked idempotent: revision checks
-and failed retries do not establish that every repeat has no further effect.
-`generate_cover` alone is marked open-world because it contacts an external
-image service.
+idempotent. Among writes, `save_draft`, `generate_cover` and `rename_ingredient`
+are not idempotent: an identical call can create another draft, make another
+external generation and candidate, or add an alias and another history entry,
+respectively. `generate_cover` alone is open-world.
+
+The other writes are marked idempotent for immediate identical repeats without
+intervening changes. Discard and publish consume the matching draft and revision;
+recipe state and image writes advance the matching recipe's base revision;
+alias additions collide, alias removals find nothing, and a merged source is
+already deleted. Their failed retries add no revision or ingredient history.
+An error response can differ from the first response. This does not guarantee
+safe retries across intervening operations: draft IDs and integer revisions can
+be reused, and aliases can be removed or added again.
 
 `save_draft` can overwrite draft fields without keeping draft revisions;
 `discard_draft` permanently removes the draft; `publish_draft` consumes it and
@@ -44,10 +53,12 @@ successful modern `server/discover` logs the validated request version. These
 handshake logs contain neither request payloads nor tokens. Discovery is not
 mandatory for modern clients, and the server is stateless: absence of a log
 does not establish a client's version. Existing request logs record HTTP method
-and path, not MCP method or version. During issue #16 acceptance, record each
-client's handshake version and per-tool prompts before and after annotations.
+and path, not MCP method or version. During issue #16 acceptance, run connector
+trials one at a time to correlate handshake logs, and record each client's
+handshake version and per-tool prompts before and after annotations.
 Test any legacy-only comparison in an isolated build, not live configuration;
-neither a Perplexity baseline nor its negotiated version has been recorded yet.
+the qualitative Perplexity report says writes prompted despite "Always allow",
+but no structured per-tool baseline or negotiated version has been recorded.
 
 ## Local interoperability checks
 

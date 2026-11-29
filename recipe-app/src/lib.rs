@@ -920,6 +920,8 @@ struct ScaledIngredient {
     name: String,
     quantity: Option<String>,
     note: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    optional: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -927,12 +929,13 @@ struct ScaledIngredient {
 enum InstructionPart {
     Text(String),
     Ingredient(String),
+    OptionalIngredient(String),
 }
 
 impl InstructionPart {
     fn text(&self) -> &str {
         match self {
-            Self::Text(text) | Self::Ingredient(text) => text,
+            Self::Text(text) | Self::Ingredient(text) | Self::OptionalIngredient(text) => text,
         }
     }
 }
@@ -1004,7 +1007,12 @@ fn scaled_view_with<T>(
     let declared_names = declaration_notes
         .keys()
         .filter_map(|index| recipe.ingredients.get(*index))
-        .map(|ingredient| normalize(&ingredient.display_name()))
+        .map(|ingredient| {
+            (
+                normalize(&ingredient.display_name()),
+                ingredient.modifiers().is_optional(),
+            )
+        })
         .collect::<HashSet<_>>();
     let ingredients = recipe
         .ingredients
@@ -1014,7 +1022,10 @@ fn scaled_view_with<T>(
             if ingredient.quantity.is_none()
                 && ingredient.note.as_deref().is_none_or(str::is_empty)
                 && !declaration_notes.contains_key(&index)
-                && declared_names.contains(&normalize(&ingredient.display_name()))
+                && declared_names.contains(&(
+                    normalize(&ingredient.display_name()),
+                    ingredient.modifiers().is_optional(),
+                ))
             {
                 return None;
             }
@@ -1037,6 +1048,7 @@ fn scaled_view_with<T>(
                 name,
                 quantity: ingredient.quantity.as_ref().map(format_quantity),
                 note,
+                optional: ingredient.modifiers().is_optional(),
             })
         })
         .collect();
@@ -1049,9 +1061,15 @@ fn scaled_view_with<T>(
                 .iter()
                 .map(|item| match item {
                     cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
-                    cooklang::Item::Ingredient { index } => InstructionPart::Ingredient(
-                        recipe.ingredients[*index].display_name().into_owned(),
-                    ),
+                    cooklang::Item::Ingredient { index } => {
+                        let ingredient = &recipe.ingredients[*index];
+                        let name = ingredient.display_name().into_owned();
+                        if ingredient.modifiers().is_optional() {
+                            InstructionPart::OptionalIngredient(name)
+                        } else {
+                            InstructionPart::Ingredient(name)
+                        }
+                    }
                     cooklang::Item::Cookware { index } => {
                         InstructionPart::Text(recipe.cookware[*index].name.clone())
                     }
@@ -1356,17 +1374,6 @@ async fn validate_recipe(
         image_ref: request.image_ref,
     };
     let view = scaled_view(state, &row, target)?;
-    let parsed = view
-        .ingredients
-        .iter()
-        .map(|item| {
-            serde_json::json!({
-                "name": item.name,
-                "quantity": item.quantity,
-                "note": item.note
-            })
-        })
-        .collect::<Vec<_>>();
     let fit_view = view.clone();
     let fit_image = fit_view
         .image
@@ -1382,7 +1389,7 @@ async fn validate_recipe(
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
     };
     Ok(serde_json::json!({
-        "ingredients": parsed,
+        "ingredients": view.ingredients,
         "resolutions": resolutions,
         "warnings": warnings,
         "print_fit": {

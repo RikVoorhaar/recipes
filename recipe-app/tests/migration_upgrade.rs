@@ -172,6 +172,19 @@ async fn current_sqlx_database_reopens_without_changing_data_or_migration_histor
     let reopened = database::connect(&path).await.unwrap();
     database::migrate(&reopened).await.unwrap();
     assert_eq!(snapshot(&reopened, Some(&before)).await, before);
+    let references: Vec<String> = sqlx::query_scalar(
+        "SELECT reference_json FROM recipe_revisions WHERE recipe_id='recipe' ORDER BY id",
+    )
+    .fetch_all(&reopened)
+    .await
+    .unwrap();
+    assert_eq!(references, vec!["[]", "[]"]);
+    let applied: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version=9 AND success=1")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+    assert_eq!(applied, 1);
 }
 
 #[tokio::test]

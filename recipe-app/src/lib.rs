@@ -3,6 +3,7 @@ pub mod book_snapshot;
 pub mod config;
 pub mod cover;
 pub mod database;
+mod diesel_drafts;
 mod mcp;
 mod mcp_http;
 mod pdf;
@@ -119,10 +120,25 @@ pub fn app_with_public_base_url(
 }
 
 pub async fn configure_tokens(pool: &SqlitePool, tokens: &[String]) -> Result<(), sqlx::Error> {
+    let in_memory = database::is_memory(pool)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.message))?;
     for configured in tokens {
         let (label, secret) = configured
             .split_once(':')
             .ok_or_else(|| sqlx::Error::Protocol("invalid token".into()))?;
+        if !in_memory {
+            persistence::insert_configured_token(
+                pool,
+                label.to_owned(),
+                token_hash(secret),
+                Uuid::new_v4().to_string(),
+                now(),
+            )
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.message))?;
+            continue;
+        }
         sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES(?,?,?,?)")
             .bind(token_hash(secret))
             .bind(label)
@@ -497,6 +513,17 @@ const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label,
 async fn save_draft(
     state: &RecipeService,
     caller: &CallerIdentity,
+    write: DraftWrite,
+) -> Result<DraftDocument, ApiError> {
+    if database::is_memory(&state.pool).await? {
+        return legacy_save_draft(state, caller, write).await;
+    }
+    diesel_drafts::save(&state.pool, caller.token_id.clone(), write).await
+}
+
+async fn legacy_save_draft(
+    state: &RecipeService,
+    caller: &CallerIdentity,
     mut write: DraftWrite,
 ) -> Result<DraftDocument, ApiError> {
     let owner_id = &caller.token_id;
@@ -626,6 +653,9 @@ async fn get_draft(
     caller: &CallerIdentity,
     id: &str,
 ) -> Result<DraftDocument, ApiError> {
+    if !database::is_memory(&state.pool).await? {
+        return diesel_drafts::get(&state.pool, caller.token_id.clone(), id.to_owned()).await;
+    }
     let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
         .bind(id).bind(&caller.token_id).fetch_optional(&state.pool).await.map_err(internal_error)?
         .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
@@ -636,6 +666,9 @@ async fn list_drafts(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<Vec<DraftDocument>, ApiError> {
+    if !database::is_memory(&state.pool).await? {
+        return diesel_drafts::list(&state.pool, caller.token_id.clone()).await;
+    }
     let rows = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE owner_token_id=? ORDER BY updated_at,id")
         .bind(&caller.token_id).fetch_all(&state.pool).await.map_err(internal_error)?;
     rows.into_iter()
@@ -654,6 +687,15 @@ async fn discard_draft(
             "invalid_request",
             "expected_revision must be positive",
         ));
+    }
+    if !database::is_memory(&state.pool).await? {
+        return diesel_drafts::discard(
+            &state.pool,
+            caller.token_id.clone(),
+            id.to_owned(),
+            revision.expected_revision,
+        )
+        .await;
     }
     let result =
         sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
@@ -1698,53 +1740,77 @@ async fn generate_draft_cover(
     let reference = new_id("dimg");
     // Commit the private guard before writing to shared storage. This durable guard
     // survives either a failed file write or a later candidate-row failure.
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(request.expected_revision)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if locked.rows_affected() == 0 {
-        return Err(ApiError::new(
-            "conflict",
-            "The draft changed during cover generation",
-        ));
-    }
-    sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
-        .bind(&reference)
+    if database::is_memory(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(internal_error)?;
+        let locked = sqlx::query(
+            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(request.expected_revision)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
-    tx.commit().await.map_err(internal_error)?;
+        if locked.rows_affected() == 0 {
+            return Err(ApiError::new(
+                "conflict",
+                "The draft changed during cover generation",
+            ));
+        }
+        sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
+            .bind(&reference)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        tx.commit().await.map_err(internal_error)?;
+    } else {
+        diesel_drafts::save_cover_binding(
+            &state.pool,
+            owner.to_owned(),
+            id.to_owned(),
+            request.expected_revision,
+            reference.clone(),
+            false,
+        )
+        .await?;
+    }
     state
         .images
         .put(&reference, &safe)
         .map_err(internal_error)?;
     // Recheck after I/O; a changed/deleted draft leaves only a guarded orphan.
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(request.expected_revision)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if locked.rows_affected() == 0 {
-        return Err(ApiError::new(
-            "conflict",
-            "The draft changed during cover generation",
-        ));
+    if database::is_memory(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(internal_error)?;
+        let locked = sqlx::query(
+            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(request.expected_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+        if locked.rows_affected() == 0 {
+            return Err(ApiError::new(
+                "conflict",
+                "The draft changed during cover generation",
+            ));
+        }
+        sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
+            .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
+            .execute(&mut *tx).await.map_err(internal_error)?;
+        tx.commit().await.map_err(internal_error)?;
+    } else {
+        diesel_drafts::save_cover_binding(
+            &state.pool,
+            owner.to_owned(),
+            id.to_owned(),
+            request.expected_revision,
+            reference.clone(),
+            true,
+        )
+        .await?;
     }
-    sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
-        .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
-        .execute(&mut *tx).await.map_err(internal_error)?;
-    tx.commit().await.map_err(internal_error)?;
     Ok(DraftCoverCandidate {
         image_ref: reference,
     })

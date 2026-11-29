@@ -71,11 +71,47 @@ where
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut conn = diesel::SqliteConnection::establish(&path).map_err(crate::internal_error)?;
+        // Refuse to create a new empty file if the database was removed or
+        // renamed after the SQLx pool opened it. URI escaping also preserves
+        // filenames containing SQLite URI metacharacters.
+        let mut url = reqwest::Url::from_file_path(&path)
+            .map_err(|_| crate::internal_error("invalid SQLite database path"))?;
+        url.set_query(Some("mode=rw"));
+        let mut conn =
+            diesel::SqliteConnection::establish(url.as_str()).map_err(crate::internal_error)?;
         conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
             .map_err(crate::internal_error)?;
         f(&mut conn)
     })
     .await
     .map_err(crate::internal_error)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diesel::connection::SimpleConnection;
+
+    #[tokio::test]
+    async fn diesel_opens_escaped_filename_and_wont_recreate_a_removed_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("name?#% with spaces.sqlite");
+        let pool = connect(&path).await.unwrap();
+        migrate(&pool).await.unwrap();
+        diesel_call(&pool, |connection| {
+            connection
+                .batch_execute("INSERT INTO app_metadata(key,value) VALUES('k','v')")
+                .map_err(crate::internal_error)
+        })
+        .await
+        .unwrap();
+        let value: String = sqlx::query_scalar("SELECT value FROM app_metadata WHERE key='k'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(value, "v");
+        std::fs::remove_file(&path).unwrap();
+        assert!(diesel_call(&pool, |_| Ok(())).await.is_err());
+        assert!(!path.exists());
+    }
 }

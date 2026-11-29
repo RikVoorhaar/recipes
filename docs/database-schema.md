@@ -50,3 +50,9 @@ ORM-specific format; it must continue to preserve the migration ledger and all
 tables. Readable-book import/export is a separate format and is not a full
 backup of tokens, drafts, or revision history. Run the backup restore and
 readable-book round-trip tests when changing persistence.
+
+During the data-access transition, Diesel and SQLx use separate connections to
+the same WAL database. A transaction must stay on one connection; never split
+an atomic operation between the two libraries. Diesel's synchronous work runs
+on bounded blocking workers, with foreign keys enabled and the same busy
+timeout. SQLx still owns migration history and some runtime operations.

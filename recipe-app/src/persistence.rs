@@ -83,6 +83,27 @@ struct NewToken<'a> {
     created_at: &'a str,
 }
 
+pub(crate) async fn insert_configured_token(
+    pool: &sqlx::SqlitePool,
+    label: String,
+    hash: String,
+    id: String,
+    created: String,
+) -> Result<(), ApiError> {
+    database::diesel_call(pool, move |conn| {
+        diesel::insert_into(api_tokens::table)
+            .values(&NewToken {
+                token_hash: &hash,
+                label: &label,
+                id: &id,
+                created_at: &created,
+            })
+            .execute(conn)?;
+        Ok(())
+    })
+    .await
+}
+
 pub(crate) async fn list_tokens(
     pool: &sqlx::SqlitePool,
 ) -> Result<Vec<crate::token::TokenInfo>, ApiError> {

@@ -2,7 +2,7 @@
 use diesel::prelude::*;
 
 use crate::schema::{
-    api_tokens, draft_cover_candidates, ingredient_aliases, ingredient_history,
+    api_tokens, app_metadata, draft_cover_candidates, ingredient_aliases, ingredient_history,
     ingredient_occurrences, ingredient_resolution_provenance, ingredients, private_image_refs,
     recipe_drafts, recipe_revisions, recipes,
 };
@@ -820,6 +820,130 @@ pub(crate) async fn merge_ingredient(
                 &serde_json::json!({"source": source_id}).to_string(),
                 &author,
             )
+        })
+    })
+    .await
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = app_metadata)]
+struct NewMetadata<'a> {
+    key: &'a str,
+    value: &'a str,
+}
+
+pub(crate) async fn derived_ready(pool: &sqlx::SqlitePool) -> Result<Option<String>, ApiError> {
+    database::diesel_read(pool, |conn| {
+        Ok(app_metadata::table
+            .filter(app_metadata::key.eq("derived_ingredient_provenance_v1"))
+            .select(app_metadata::value)
+            .first::<String>(conn)
+            .optional()?)
+    })
+    .await
+}
+
+/// Rebuild occurrences from recorded resolutions. A resolution is preserved so
+/// a rebuild never silently re-resolves an ingredient that an editor changed.
+pub(crate) async fn rebuild_derived(pool: &sqlx::SqlitePool) -> Result<(), ApiError> {
+    database::diesel_call(pool, |conn| {
+        conn.immediate_transaction(|conn| {
+            diesel::delete(ingredient_occurrences::table).execute(conn)?;
+            let revisions = recipe_revisions::table
+                .select((recipe_revisions::id, recipe_revisions::body))
+                .order((recipe_revisions::created_at, recipe_revisions::id))
+                .load::<(String, String)>(conn)?;
+            for (revision, body) in revisions {
+                for (ordinal, wording) in crate::ingredient_names(&body).iter().enumerate() {
+                    let normalized = crate::normalize(wording);
+                    let ordinal = ordinal as i64;
+                    let resolved = ingredient_resolution_provenance::table
+                        .filter(ingredient_resolution_provenance::revision_id.eq(&revision))
+                        .filter(ingredient_resolution_provenance::ordinal.eq(ordinal))
+                        .filter(
+                            ingredient_resolution_provenance::normalized_wording.eq(&normalized),
+                        )
+                        .select(ingredient_resolution_provenance::ingredient_id)
+                        .first::<String>(conn)
+                        .optional()?;
+                    let canonical = if resolved.is_none() {
+                        ingredients::table
+                            .filter(ingredients::normalized_name.eq(&normalized))
+                            .select((ingredients::id, ingredients::redirect_to))
+                            .first::<(String, Option<String>)>(conn)
+                            .optional()?
+                            .map(|(id, redirect)| redirect.unwrap_or(id))
+                    } else {
+                        None
+                    };
+                    let alias = if resolved.is_none() && canonical.is_none() {
+                        ingredient_aliases::table
+                            .filter(ingredient_aliases::normalized_alias.eq(&normalized))
+                            .select(ingredient_aliases::ingredient_id)
+                            .first::<String>(conn)
+                            .optional()?
+                    } else {
+                        None
+                    };
+                    let id = if let Some(id) = resolved.or(canonical).or(alias) {
+                        id
+                    } else {
+                        let id = new_id("ing");
+                        diesel::insert_into(ingredients::table)
+                            .values(&NewIngredient {
+                                id: &id,
+                                name: wording.trim(),
+                                normalized_name: &normalized,
+                            })
+                            .execute(conn)?;
+                        write_history(
+                            conn,
+                            &id,
+                            "created",
+                            wording.trim(),
+                            "{}",
+                            "derived-data-rebuild",
+                        )?;
+                        id
+                    };
+                    diesel::insert_into(ingredient_resolution_provenance::table)
+                        .values(&NewProvenance {
+                            revision_id: &revision,
+                            ordinal,
+                            normalized_wording: &normalized,
+                            ingredient_id: &id,
+                        })
+                        .on_conflict((
+                            ingredient_resolution_provenance::revision_id,
+                            ingredient_resolution_provenance::ordinal,
+                        ))
+                        .do_update()
+                        .set((
+                            ingredient_resolution_provenance::normalized_wording.eq(&normalized),
+                            ingredient_resolution_provenance::ingredient_id.eq(&id),
+                        ))
+                        .execute(conn)?;
+                    diesel::insert_into(ingredient_occurrences::table)
+                        .values(&NewOccurrence {
+                            revision_id: &revision,
+                            ordinal,
+                            wording,
+                            normalized_wording: &normalized,
+                            ingredient_id: &id,
+                        })
+                        .execute(conn)?;
+                }
+            }
+            diesel::insert_into(app_metadata::table)
+                .values(&NewMetadata {
+                    key: "derived_ingredient_provenance_v1",
+                    value: "ready",
+                })
+                .on_conflict(app_metadata::key)
+                .do_update()
+                .set(app_metadata::value.eq("ready"))
+                .execute(conn)?;
+            Ok(())
         })
     })
     .await

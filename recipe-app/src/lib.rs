@@ -2793,6 +2793,15 @@ async fn resolve_ingredient_id(pool: &SqlitePool, value: &str) -> Result<Option<
 }
 
 pub async fn rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    if !database::is_memory(pool).await.map_err(sqlx_protocol)? {
+        return persistence::rebuild_derived(pool)
+            .await
+            .map_err(sqlx_protocol);
+    }
+    legacy_rebuild_derived(pool).await
+}
+
+async fn legacy_rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM ingredient_occurrences")
         .execute(&mut *tx)
@@ -2858,11 +2867,17 @@ pub async fn rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 pub async fn ensure_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let initialized: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM app_metadata WHERE key='derived_ingredient_provenance_v1'",
-    )
-    .fetch_optional(pool)
-    .await?;
+    let initialized = if database::is_memory(pool).await.map_err(sqlx_protocol)? {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value FROM app_metadata WHERE key='derived_ingredient_provenance_v1'",
+        )
+        .fetch_optional(pool)
+        .await?
+    } else {
+        persistence::derived_ready(pool)
+            .await
+            .map_err(sqlx_protocol)?
+    };
     if initialized.as_deref() != Some("ready") {
         rebuild_derived(pool).await?;
     }
@@ -3028,6 +3043,10 @@ fn now() -> String {
 fn internal_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(error = %error, "API operation failed");
     ApiError::new("internal_error", "The request could not be completed")
+}
+
+fn sqlx_protocol(error: ApiError) -> sqlx::Error {
+    sqlx::Error::Protocol(error.message)
 }
 
 // Compatibility path for SQLx in-memory pools during the Diesel transition.

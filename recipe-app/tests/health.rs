@@ -16,7 +16,7 @@ async fn health_and_restart_with_an_empty_database() {
         option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     );
     let restarted = fixture.restart().await;
-    assert_eq!(restarted.migration_count().await, 9);
+    assert_eq!(restarted.migration_count().await, 10);
     let response = restarted.get("/health").await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert_eq!(

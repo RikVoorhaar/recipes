@@ -22,6 +22,7 @@ struct RevisionRecord {
     deleted: i32,
     image_ref: Option<String>,
     reference_json: String,
+    defining_ingredients: Option<String>,
 }
 
 impl From<RevisionRecord> for RevisionRow {
@@ -35,6 +36,7 @@ impl From<RevisionRecord> for RevisionRow {
             description: record.description,
             servings: record.servings,
             tags: record.tags,
+            defining_ingredients: record.defining_ingredients,
             source_url: record.source_url,
             reference_json: record.reference_json,
             notes: record.notes,

@@ -1,6 +1,8 @@
 use recipe_app::database;
 use sha2::{Digest, Sha384};
-use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection, SqliteConnection};
+use sqlx::{
+    sqlite::SqliteConnectOptions, ConnectOptions, Connection, Row, SqliteConnection, SqlitePool,
+};
 use tempfile::TempDir;
 
 async fn apply_stage_two_schema(connection: &mut SqliteConnection) {
@@ -32,6 +34,126 @@ async fn apply_stage_two_schema(connection: &mut SqliteConnection) {
             .await
             .unwrap();
     }
+}
+
+// Capture every value, including NULLs and blobs, in deterministic order. This
+// intentionally includes SQLx's migration records, not just application data.
+async fn snapshot(pool: &SqlitePool) -> Vec<(String, Vec<String>)> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut result = Vec::new();
+    for table in tables {
+        let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+        let columns = sqlx::query(&format!("PRAGMA table_info({quoted_table})"))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        let expression = columns
+            .iter()
+            .map(|column| {
+                let name: &str = column.get("name");
+                format!("quote(\"{}\")", name.replace('"', "\"\""))
+            })
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT {expression} FROM {quoted_table} ORDER BY 1"
+        ))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        result.push((table, rows));
+    }
+    result
+}
+
+#[tokio::test]
+async fn current_sqlx_database_reopens_without_changing_data_or_migration_history() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("sqlx-current.sqlite3");
+    let migrations = directory.path().join("legacy-migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    // Freeze the pre-Diesel migration set: future migrations must not be
+    // applied when constructing the legacy database.
+    for (name, contents) in [
+        (
+            "0001_bootstrap.sql",
+            include_str!("../migrations/0001_bootstrap.sql"),
+        ),
+        (
+            "0002_recipes.sql",
+            include_str!("../migrations/0002_recipes.sql"),
+        ),
+        (
+            "0003_derived_ingredients.sql",
+            include_str!("../migrations/0003_derived_ingredients.sql"),
+        ),
+        (
+            "0004_ingredient_resolution_provenance.sql",
+            include_str!("../migrations/0004_ingredient_resolution_provenance.sql"),
+        ),
+        (
+            "0005_images.sql",
+            include_str!("../migrations/0005_images.sql"),
+        ),
+        (
+            "0006_drafts.sql",
+            include_str!("../migrations/0006_drafts.sql"),
+        ),
+        (
+            "0007_draft_cover_candidates.sql",
+            include_str!("../migrations/0007_draft_cover_candidates.sql"),
+        ),
+        (
+            "0008_token_identity.sql",
+            include_str!("../migrations/0008_token_identity.sql"),
+        ),
+    ] {
+        std::fs::write(migrations.join(name), contents).unwrap();
+    }
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true),
+    )
+    .await
+    .unwrap();
+    sqlx::migrate::Migrator::new(migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO app_metadata VALUES('book','legacy');
+         INSERT INTO api_tokens(token_hash,label,id,created_at,last_used_at,revoked) VALUES('hash','owner','token-id','created','used',0);
+         INSERT INTO recipes VALUES('recipe','revision-2',0);
+         INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,notes,body,deleted,image_ref) VALUES
+           ('revision-1','recipe','earlier','owner','Old','description',2,'[]',NULL,NULL,'@garlic{1}',0,NULL),
+           ('revision-2','recipe','later','owner','New','description',3,'[\"tag\"]','https://example.test','notes','@garlic{2}',0,'cover');
+         INSERT INTO ingredients VALUES('ingredient','garlic','garlic',NULL,0);
+         INSERT INTO ingredient_aliases VALUES('allium','Allium','ingredient');
+         INSERT INTO ingredient_history(ingredient_id,action,name,details,created_at,author_label) VALUES('ingredient','create','garlic','{}','earlier','owner');
+         INSERT INTO ingredient_occurrences VALUES('revision-2',0,'garlic','garlic','ingredient');
+         INSERT INTO ingredient_resolution_provenance VALUES('revision-2',0,'garlic','ingredient');
+         INSERT INTO recipe_drafts VALUES('draft','token-id',2,'recipe','revision-2','{\"title\":\"draft\"}','earlier','later');
+         INSERT INTO draft_cover_candidates VALUES('candidate','draft','token-id',2,'later');
+         INSERT INTO private_image_refs VALUES('candidate');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    pool.close().await;
+
+    let reopened = database::connect(&path).await.unwrap();
+    database::migrate(&reopened).await.unwrap();
+    assert_eq!(snapshot(&reopened).await, before);
 }
 
 #[tokio::test]

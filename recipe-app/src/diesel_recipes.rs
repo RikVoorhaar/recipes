@@ -82,6 +82,22 @@ pub(crate) async fn fetch_revision(
     .await
 }
 
+pub(crate) async fn list_revisions(
+    pool: &sqlx::SqlitePool,
+    id: String,
+) -> Result<Vec<RevisionRow>, ApiError> {
+    database::diesel_read(pool, move |conn| {
+        recipe_revisions::table
+            .filter(recipe_revisions::recipe_id.eq(id))
+            .order((recipe_revisions::created_at, recipe_revisions::id))
+            .select(RevisionRecord::as_select())
+            .load::<RevisionRecord>(conn)
+            .map(|rows| rows.into_iter().map(Into::into).collect())
+            .map_err(ApiError::from)
+    })
+    .await
+}
+
 pub(crate) async fn current_revision(
     pool: &sqlx::SqlitePool,
     id: String,

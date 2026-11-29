@@ -513,6 +513,8 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
         fs::write(content_stage.path().join(reference), bytes)?;
     }
     crate::rebuild_derived(&pool).await?;
+    // SQLite maintenance pragmas have no Diesel equivalent; keep them on the
+    // pool that owns the import transaction and connection.
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;

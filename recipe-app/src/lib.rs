@@ -820,6 +820,8 @@ async fn append_state_revision(
 }
 
 async fn list_recipes(state: &RecipeService) -> Result<Vec<RecipeDocument>, ApiError> {
+    // Kept as SQL for SQLite's NOCASE title ordering, which Diesel's DSL cannot
+    // express without a custom collation.
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id = r.id WHERE p.deleted = 0 ORDER BY r.title COLLATE NOCASE");
     let rows = sqlx::query_as::<_, RevisionRow>(&query)
         .fetch_all(&state.pool)
@@ -1673,17 +1675,22 @@ fn html(body: String) -> Response {
 }
 
 async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError> {
+    // NOCASE ordering; see list_recipes.
     sqlx::query_as::<_, RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE"))
         .fetch_all(&state.pool).await.map_err(internal_error)
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {
-    let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
-    let rows = sqlx::query_as::<_, RevisionRow>(&query)
-        .bind(id)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    let rows = if database::is_memory(&state.pool).await? {
+        let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
+        sqlx::query_as::<_, RevisionRow>(&query)
+            .bind(id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::list_revisions(&state.pool, id.to_owned()).await?
+    };
     if rows.is_empty() {
         return Err(ApiError::new("not_found", "Recipe not found"));
     }
@@ -2438,6 +2445,8 @@ async fn list_ingredients(
     s: &RecipeService,
     q: IngredientQuery,
 ) -> Result<Vec<IngredientSummary>, ApiError> {
+    // Aggregated usage counts and optional LIKE filtering stay in SQL, where
+    // the grouped query is clearer than a Diesel DSL equivalent.
     let query = q.q.as_deref().map(normalize);
     let rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 AND (? IS NULL OR i.normalized_name LIKE '%' || ? || '%') GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
         .bind(&query).bind(&query).fetch_all(&s.pool).await.map_err(internal_error)?;
@@ -2571,6 +2580,7 @@ async fn history(
 }
 
 async fn list_tags(s: &RecipeService) -> Result<Vec<serde_json::Value>, ApiError> {
+    // json_each aggregation over a JSON column is clearer as SQL.
     let rows:Vec<(String,i64)>=sqlx::query_as("SELECT j.value,COUNT(DISTINCT p.id) FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id JOIN json_each(r.tags) j WHERE p.deleted=0 GROUP BY j.value ORDER BY j.value COLLATE NOCASE").fetch_all(&s.pool).await.map_err(internal_error)?;
     Ok(rows
         .into_iter()

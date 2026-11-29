@@ -94,6 +94,35 @@ fn assert_tool_error(result: &Value, code: &str) {
 }
 
 #[tokio::test]
+async fn ingredient_index_includes_escaped_aliases_for_live_filtering() {
+    let app = support::TestApp::start().await;
+    create(&app, "tomato", "Tomato supper").await;
+    let ingredients = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({}),
+    )
+    .await;
+    let id = ingredients[0]["id"].as_str().unwrap();
+    app.add_ingredient_alias_fixture("Love \"Apple\"", "love \"apple\"", id)
+        .await;
+
+    let page = app.get("/ingredients").await.text().await.unwrap();
+    assert!(page.contains("id=\"ingredient-filter\""));
+    assert!(page.contains("data-aliases=\"[&quot;Love \\&quot;Apple\\&quot;&quot;]\""));
+    assert!(page.contains("<h2>tomato</h2>"));
+    let script = app.get("/assets/ingredient-filter.js").await;
+    assert_eq!(script.status(), 200);
+    assert!(script
+        .text()
+        .await
+        .unwrap()
+        .contains("addEventListener(\"input\""));
+}
+
+#[tokio::test]
 async fn registry_alias_rename_merge_and_rebuild_keep_recipe_history_immutable() {
     let app = support::TestApp::start().await;
     let tomato_recipe = create(&app, "tomato", "Tomato supper").await["recipe"].clone();

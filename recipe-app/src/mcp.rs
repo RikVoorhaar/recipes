@@ -125,11 +125,12 @@ fn tools() -> Value {
 
 fn tool_schema(tool: Tool, required: &[&str]) -> Value {
     let references = json!({"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}});
+    let defining_ingredients = json!({"type":["array","null"],"description":"Explicit defining ingredients and shared browse categories; null means unreviewed, [] means reviewed with none. Ingredient must occur in the Cooklang body.","items":{"type":"object","properties":{"ingredient":{"type":"string"},"category":{"type":"string"}},"required":["ingredient","category"],"additionalProperties":false}});
     let recipe_fields = json!({
         "id":{"type":"string"},
         "recipe_id":{"type":"string","description":"Published recipe ID to start an edit draft."},
         "expected_revision":{"type":"integer"},
-        "document":{"type":"object","description":"Draft fields; incomplete documents are allowed."},
+        "document":{"type":"object","description":"Draft fields; incomplete documents are allowed.","properties":{"defining_ingredients":defining_ingredients}},
         "revision":{"type":"string"},
         "base_revision":{"type":"string"},
         "title":{"type":"string"},
@@ -184,6 +185,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
                 "description":{"type":"string"},
                 "servings":{"type":"integer","minimum":1},
                 "tags":{"type":"array","items":{"type":"string"}},
+                "defining_ingredients":defining_ingredients,
                 "notes":{"type":["string","null"]},
                 "source_url":{"type":["string","null"],"format":"uri"},
                 "references":references,

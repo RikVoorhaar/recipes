@@ -304,6 +304,8 @@ struct Recipe {
     description: String,
     servings: i64,
     tags: Vec<String>,
+    #[serde(default)]
+    defining_ingredients: Option<Vec<crate::DefiningIngredient>>,
     source_url: Option<String>,
     #[serde(default)]
     references: Vec<crate::RecipeReference>,
@@ -451,10 +453,12 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
             .bind(deleted as i64)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        crate::validate_defining_ingredients(recipe.defining_ingredients.as_deref(), body)
+            .map_err(|_| invalid("invalid defining ingredients"))?;
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,defining_ingredients,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&revision).bind(&recipe.id).bind(&recipe.updated_at).bind(&recipe.author)
             .bind(&recipe.title).bind(&recipe.description).bind(recipe.servings)
-            .bind(serde_json::to_string(&recipe.tags)?).bind(&recipe.source_url).bind(serde_json::to_string(&recipe.references)?).bind(&recipe.notes)
+            .bind(serde_json::to_string(&recipe.tags)?).bind(recipe.defining_ingredients.as_ref().map(serde_json::to_string).transpose()?).bind(&recipe.source_url).bind(serde_json::to_string(&recipe.references)?).bind(&recipe.notes)
             .bind(body).bind(deleted as i64).bind(&recipe.image_ref).execute(&mut *tx).await?;
         let words = ingredient_names(body);
         for link in &recipe.ingredient_links {

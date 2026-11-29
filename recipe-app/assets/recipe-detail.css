@@ -1,0 +1,31 @@
+/* Scoped to the cooking view; step colors do not change the site palette. */
+.recipe-detail .recipe-back { margin-bottom: var(--space-4); }
+.recipe-detail .recipe-tags { margin: var(--space-2) 0 0; }
+.recipe-detail .servings-form { align-items: center; flex-direction: row; }
+.recipe-detail .servings-form input { width: 5rem; }
+.recipe-detail .servings-form .button { white-space: nowrap; }
+.recipe-detail .ingredients-details summary { display: flex; align-items: baseline; justify-content: space-between; cursor: pointer; }
+.recipe-detail .ingredients-details summary h2 { flex: 1; }
+.recipe-detail .ingredients-details summary::after { content: "▾"; margin-left: .5rem; }
+.recipe-detail .ingredients-details:not([open]) summary::after { content: "▸"; }
+.recipe-detail .ingredient-list { display: grid; grid-template-columns: minmax(0, 1fr) minmax(3.5rem, auto) 5rem; column-gap: var(--space-2); }
+.recipe-detail .ingredient-list li { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(3.5rem, 30%) 5rem; align-items: baseline; }
+@supports (grid-template-columns: subgrid) {
+  .recipe-detail .ingredient-list li { grid-template-columns: subgrid; }
+}
+.recipe-detail .gather-name { font-weight: 600; }
+.recipe-detail .gather-unit { color: var(--color-muted); }
+.recipe-detail .gather-note { grid-column: 1 / 3; }
+.recipe-detail .gather-steps { grid-column: 3; grid-row: 1 / span 2; display: flex; flex-wrap: wrap; justify-content: start; gap: .2rem; }
+.recipe-detail .step-color-1 { --step-color: #843c30; }
+.recipe-detail .step-color-2 { --step-color: #35684b; }
+.recipe-detail .step-color-3 { --step-color: #345b86; }
+.recipe-detail .step-color-4 { --step-color: #795080; }
+.recipe-detail .step-color-5 { --step-color: #806016; }
+.recipe-detail .step-color-6 { --step-color: #216b6e; }
+.recipe-detail .step-color-7 { --step-color: #9a465d; }
+.recipe-detail .step-color-8 { --step-color: #555c86; }
+.recipe-detail .step-number, .recipe-detail .gather-steps a { color: white; background: var(--step-color); border-color: var(--step-color); }
+.recipe-detail .gather-steps a { display: inline-grid; place-items: center; min-width: 1.5rem; min-height: 1.5rem; padding: .1rem; border-radius: var(--radius-small); font: 700 .75rem/1 var(--font-ui); text-decoration: none; }
+.recipe-detail .gather-steps a:hover { color: white; text-decoration: underline; }
+.recipe-detail .method-list .ingredient-name { color: var(--step-color); font-weight: 700; background: color-mix(in srgb, var(--step-color) 12%, transparent); border-radius: .15rem; }

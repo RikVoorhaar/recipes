@@ -22,6 +22,7 @@ struct Recipe {
     description: String,
     servings: i64,
     tags: String,
+    defining_ingredients: Option<String>,
     source_url: Option<String>,
     reference_json: String,
     notes: Option<String>,
@@ -65,6 +66,8 @@ struct FrontMatter<'a> {
     description: &'a str,
     servings: i64,
     tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defining_ingredients: Option<Vec<crate::DefiningIngredient>>,
     source_url: &'a Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     references: Vec<RecipeReference>,
@@ -124,7 +127,7 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
     let recipes: Vec<Recipe> = sqlx::query_as(
         "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
          v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
-         v.servings, v.tags, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
+         v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
          FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
          AND v.recipe_id=r.id ORDER BY r.id",
     )
@@ -245,6 +248,11 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
             description: &recipe.description,
             servings: recipe.servings,
             tags: serde_json::from_str(&recipe.tags)?,
+            defining_ingredients: recipe
+                .defining_ingredients
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             source_url: &recipe.source_url,
             references: decode_references(&recipe.reference_json)?,
             notes: &recipe.notes,

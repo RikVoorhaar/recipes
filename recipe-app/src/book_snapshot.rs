@@ -2,48 +2,102 @@
 //!
 //! This is deliberately separate from filesystem publication: callers must
 //! validate paths and stage writes before using these bytes as an export.
+// Diesel's QueryableByName derive expands to `field: field` initializers, which
+// Clippy reports against the derive input.
+#![allow(clippy::redundant_field_names)]
 use crate::{
-    decode_references, ingredient_names, normalize, storage::ImageStorage, RecipeReference,
+    database, decode_references, ingredient_names, normalize, storage::ImageStorage,
+    RecipeReference,
+};
+use diesel::{
+    prelude::*,
+    sql_types::{BigInt, Nullable, Text},
 };
 use serde::Serialize;
-use sqlx::{FromRow, SqlitePool};
-use std::{collections::BTreeMap, error::Error, io};
+use sqlx::SqlitePool;
+use std::{collections::BTreeMap, error::Error, io, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-#[derive(FromRow)]
+#[derive(QueryableByName)]
 struct Recipe {
+    #[diesel(sql_type = Text)]
     id: String,
+    #[diesel(sql_type = Text)]
     revision_id: String,
+    #[diesel(sql_type = BigInt)]
     deleted: i64,
+    #[diesel(sql_type = Text)]
     updated_at: String,
+    #[diesel(sql_type = Text)]
     author: String,
+    #[diesel(sql_type = Text)]
     title: String,
+    #[diesel(sql_type = Text)]
     description: String,
+    #[diesel(sql_type = BigInt)]
     servings: i64,
+    #[diesel(sql_type = Text)]
     tags: String,
+    #[diesel(sql_type = Nullable<Text>)]
     defining_ingredients: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
     source_url: Option<String>,
+    #[diesel(sql_type = Text)]
     reference_json: String,
+    #[diesel(sql_type = Nullable<Text>)]
     notes: Option<String>,
+    #[diesel(sql_type = Text)]
     body: String,
+    #[diesel(sql_type = Nullable<Text>)]
     image_ref: Option<String>,
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(QueryableByName, Serialize)]
 struct Ingredient {
+    #[diesel(sql_type = Text)]
     id: String,
+    #[diesel(sql_type = Text)]
     name: String,
+    #[diesel(sql_type = Text)]
     normalized_name: String,
+    #[diesel(sql_type = Nullable<Text>)]
     redirect_to: Option<String>,
+    #[diesel(sql_type = BigInt)]
     deleted: i64,
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(QueryableByName, Serialize)]
 struct Alias {
+    #[diesel(sql_type = Text)]
     normalized_alias: String,
+    #[diesel(sql_type = Text)]
     alias: String,
+    #[diesel(sql_type = Text)]
     ingredient_id: String,
+}
+
+#[derive(QueryableByName)]
+struct ImageReference {
+    #[diesel(sql_type = BigInt)]
+    #[allow(dead_code)] // Only presence matters; Diesel still needs a typed column.
+    value: i64,
+}
+
+#[derive(QueryableByName)]
+struct Provenance {
+    #[diesel(sql_type = BigInt)]
+    ordinal: i64,
+    #[diesel(sql_type = Text)]
+    normalized_wording: String,
+    #[diesel(sql_type = Text)]
+    ingredient_id: String,
+}
+
+#[derive(QueryableByName)]
+struct Count {
+    #[diesel(sql_type = BigInt)]
+    count: i64,
 }
 
 #[derive(Serialize)]
@@ -122,163 +176,165 @@ fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -
 /// Capture database rows in one SQLite read transaction. Image objects are
 /// immutable, so reading referenced objects during that transaction preserves
 /// the same published state even while the server accepts writes.
-pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Snapshot> {
-    let mut tx = pool.begin().await?;
-    let recipes: Vec<Recipe> = sqlx::query_as(
-        "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
-         v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
-         v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
-         FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
-         AND v.recipe_id=r.id ORDER BY r.id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let recipe_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recipes")
-        .fetch_one(&mut *tx)
-        .await?;
-    if recipe_count != recipes.len() as i64 {
-        return Err(invalid("recipe has no current revision"));
-    }
-    let ingredients: Vec<Ingredient> = sqlx::query_as(
-        "SELECT id,name,normalized_name,redirect_to,deleted FROM ingredients ORDER BY id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let aliases: Vec<Alias> = sqlx::query_as(
-        "SELECT normalized_alias,alias,ingredient_id FROM ingredient_aliases ORDER BY normalized_alias",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut current = BTreeMap::new();
-    for ingredient in &ingredients {
-        current.insert(
-            ingredient.normalized_name.clone(),
-            ingredient
-                .redirect_to
-                .as_ref()
-                .unwrap_or(&ingredient.id)
-                .clone(),
-        );
-    }
-    for alias in &aliases {
-        current
-            .entry(alias.normalized_alias.clone())
-            .or_insert_with(|| alias.ingredient_id.clone());
-    }
-    let mut files = BTreeMap::new();
-    let ingredient_count = ingredients.len();
-    insert(
-        &mut files,
-        "ingredients.yaml".into(),
-        serde_yaml::to_string(&Registry {
-            ingredients,
-            aliases,
-        })?
-        .into_bytes(),
-    )?;
-    for recipe in &recipes {
-        if !recipe.id.starts_with("rcp_")
-            || !recipe
-                .id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || recipe.id.len() < 12
-        {
-            return Err(invalid("invalid recipe id"));
-        }
-        let stem = format!("{}--{}", slug(&recipe.title), &recipe.id[..12]);
-        let image = if let Some(reference) = &recipe.image_ref {
-            // Published draft covers retain their dimg_ key. The private
-            // guard below, not the prefix alone, determines visibility.
-            if !(reference.starts_with("img_") || reference.starts_with("dimg_"))
-                || !reference
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            {
-                return Err(invalid("invalid public image ref"));
-            }
-            let private: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM private_image_refs WHERE image_ref=?")
-                    .bind(reference)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if private.is_some() {
-                return Err(invalid("current recipe references a private image"));
-            }
-            let path = format!("images/{stem}.jpg");
-            insert(&mut files, path.clone(), images.get(reference)?)?;
-            Some(if recipe.deleted == 0 {
-                format!("../{path}")
-            } else {
-                format!("../../{path}")
-            })
-        } else {
-            None
-        };
-        let provenance: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT ordinal,normalized_wording,ingredient_id FROM ingredient_resolution_provenance \
-             WHERE revision_id=? ORDER BY ordinal",
+///
+/// The join, provenance and image queries stay as raw SQL because they are
+/// clearer than the equivalent Diesel DSL; Diesel still maps every result into
+/// the named fields above. `diesel_export` holds a reader permit and opens the
+/// connection read-only, so exports are bounded like other reads.
+pub async fn capture(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
+    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref())).await
+}
+
+fn capture_rows(
+    conn: &mut diesel::SqliteConnection,
+    images: &dyn ImageStorage,
+) -> Result<Snapshot> {
+    conn.transaction(|conn| {
+        let recipes: Vec<Recipe> = diesel::sql_query(
+            "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
+             v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
+             v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
+             FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
+             AND v.recipe_id=r.id ORDER BY r.id",
         )
-        .bind(&recipe.revision_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let words = ingredient_names(&recipe.body);
-        if provenance.len() != words.len() {
-            return Err(invalid("missing ingredient resolution provenance"));
+        .load(conn)?;
+        let recipe_count: Count = diesel::sql_query("SELECT COUNT(*) AS count FROM recipes")
+            .get_result(conn)?;
+        if recipe_count.count != recipes.len() as i64 {
+            return Err(invalid("recipe has no current revision"));
         }
-        let mut links = Vec::new();
-        for (ordinal, (word, (saved_ordinal, saved_word, id))) in
-            words.into_iter().zip(provenance).enumerate()
-        {
-            let normalized = normalize(&word);
-            if saved_ordinal != ordinal as i64 || normalized != saved_word {
-                return Err(invalid("invalid ingredient resolution provenance"));
-            }
-            if current.get(&normalized) != Some(&id) {
-                links.push(Link {
-                    ordinal,
-                    wording: word,
-                    ingredient: id,
-                });
-            }
+        let ingredients: Vec<Ingredient> = diesel::sql_query(
+            "SELECT id,name,normalized_name,redirect_to,deleted FROM ingredients ORDER BY id",
+        )
+        .load(conn)?;
+        let aliases: Vec<Alias> = diesel::sql_query(
+            "SELECT normalized_alias,alias,ingredient_id FROM ingredient_aliases ORDER BY normalized_alias",
+        )
+        .load(conn)?;
+        let mut current = BTreeMap::new();
+        for ingredient in &ingredients {
+            current.insert(
+                ingredient.normalized_name.clone(),
+                ingredient
+                    .redirect_to
+                    .as_ref()
+                    .unwrap_or(&ingredient.id)
+                    .clone(),
+            );
         }
-        let front = FrontMatter {
-            id: &recipe.id,
-            title: &recipe.title,
-            description: &recipe.description,
-            servings: recipe.servings,
-            tags: serde_json::from_str(&recipe.tags)?,
-            defining_ingredients: recipe
-                .defining_ingredients
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
-            source_url: &recipe.source_url,
-            references: decode_references(&recipe.reference_json)?,
-            notes: &recipe.notes,
-            image,
-            image_ref: &recipe.image_ref,
-            updated_at: &recipe.updated_at,
-            author: &recipe.author,
-            ingredient_links: links,
-        };
-        let yaml = serde_yaml::to_string(&front)?;
-        let contents = format!("---\n{}---\n{}", yaml, recipe.body);
-        let directory = if recipe.deleted == 0 {
-            "recipes"
-        } else {
-            "recipes/deleted"
-        };
+        for alias in &aliases {
+            current
+                .entry(alias.normalized_alias.clone())
+                .or_insert_with(|| alias.ingredient_id.clone());
+        }
+        let mut files = BTreeMap::new();
+        let ingredient_count = ingredients.len();
         insert(
             &mut files,
-            format!("{directory}/{stem}.cook"),
-            contents.into_bytes(),
+            "ingredients.yaml".into(),
+            serde_yaml::to_string(&Registry {
+                ingredients,
+                aliases,
+            })?
+            .into_bytes(),
         )?;
-    }
-    tx.commit().await?;
-    Ok(Snapshot {
-        files,
-        recipes: recipes.len(),
-        ingredients: ingredient_count,
+        for recipe in &recipes {
+            if !recipe.id.starts_with("rcp_")
+                || !recipe
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || recipe.id.len() < 12
+            {
+                return Err(invalid("invalid recipe id"));
+            }
+            let stem = format!("{}--{}", slug(&recipe.title), &recipe.id[..12]);
+            let image = if let Some(reference) = &recipe.image_ref {
+                // Published draft covers retain their dimg_ key. The private
+                // guard below, not the prefix alone, determines visibility.
+                if !(reference.starts_with("img_") || reference.starts_with("dimg_"))
+                    || !reference
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                {
+                    return Err(invalid("invalid public image ref"));
+                }
+                let private = diesel::sql_query(
+                    "SELECT 1 AS value FROM private_image_refs WHERE image_ref=?",
+                )
+                .bind::<Text, _>(reference)
+                .get_result::<ImageReference>(conn)
+                .optional()?;
+                if private.is_some() {
+                    return Err(invalid("current recipe references a private image"));
+                }
+                let path = format!("images/{stem}.jpg");
+                insert(&mut files, path.clone(), images.get(reference)?)?;
+                Some(if recipe.deleted == 0 {
+                    format!("../{path}")
+                } else {
+                    format!("../../{path}")
+                })
+            } else {
+                None
+            };
+            let provenance: Vec<Provenance> = diesel::sql_query(
+                "SELECT ordinal,normalized_wording,ingredient_id FROM ingredient_resolution_provenance \
+                 WHERE revision_id=? ORDER BY ordinal",
+            )
+            .bind::<Text, _>(&recipe.revision_id)
+            .load(conn)?;
+            let words = ingredient_names(&recipe.body);
+            if provenance.len() != words.len() {
+                return Err(invalid("missing ingredient resolution provenance"));
+            }
+            let mut links = Vec::new();
+            for (ordinal, (word, saved)) in words.into_iter().zip(provenance).enumerate() {
+                let normalized = normalize(&word);
+                if saved.ordinal != ordinal as i64 || normalized != saved.normalized_wording {
+                    return Err(invalid("invalid ingredient resolution provenance"));
+                }
+                if current.get(&normalized) != Some(&saved.ingredient_id) {
+                    links.push(Link {
+                        ordinal,
+                        wording: word,
+                        ingredient: saved.ingredient_id,
+                    });
+                }
+            }
+            let front = FrontMatter {
+                id: &recipe.id,
+                title: &recipe.title,
+                description: &recipe.description,
+                servings: recipe.servings,
+                tags: serde_json::from_str(&recipe.tags)?,
+                defining_ingredients: recipe.defining_ingredients.as_deref().map(serde_json::from_str).transpose()?,
+                source_url: &recipe.source_url,
+                references: decode_references(&recipe.reference_json)?,
+                notes: &recipe.notes,
+                image,
+                image_ref: &recipe.image_ref,
+                updated_at: &recipe.updated_at,
+                author: &recipe.author,
+                ingredient_links: links,
+            };
+            let yaml = serde_yaml::to_string(&front)?;
+            let contents = format!("---\n{}---\n{}", yaml, recipe.body);
+            let directory = if recipe.deleted == 0 {
+                "recipes"
+            } else {
+                "recipes/deleted"
+            };
+            insert(
+                &mut files,
+                format!("{directory}/{stem}.cook"),
+                contents.into_bytes(),
+            )?;
+        }
+        Ok(Snapshot {
+            files,
+            recipes: recipes.len(),
+            ingredients: ingredient_count,
+        })
     })
 }

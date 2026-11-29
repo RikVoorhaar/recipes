@@ -1,10 +1,10 @@
-.PHONY: ci fmt clippy test test-python container-build
+.PHONY: ci fmt clippy test test-python schema-check container-build
 
 # Keep CI and local runs on the same smaller debug profiles.
 export CARGO_PROFILE_DEV_DEBUG ?= 0
 export CARGO_PROFILE_TEST_DEBUG ?= 0
 
-ci: fmt clippy test test-python
+ci: fmt clippy test test-python schema-check
 
 fmt:
 	cargo fmt --all -- --check
@@ -17,6 +17,9 @@ test:
 
 test-python:
 	python3 -m unittest discover -s tests -p 'ops*_test.py' -v
+
+schema-check:
+	python3 scripts/check_diesel_schema.py
 
 IMAGE ?= recipes-local:dev
 container-build:

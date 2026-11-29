@@ -185,9 +185,12 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
         b"image-bytes"
     );
     let target_pool = database::connect(&target_db).await.unwrap();
-    let restored = book_snapshot::capture(&target_pool, &FileImageStorage::new(&target_content))
-        .await
-        .unwrap();
+    let restored = book_snapshot::capture(
+        &target_pool,
+        std::sync::Arc::new(FileImageStorage::new(&target_content)),
+    )
+    .await
+    .unwrap();
     assert_eq!(before, restored.files);
     let second = root.join("second");
     let out = run(&target_db, &target_content, "export", "--dest", &second);
@@ -309,7 +312,9 @@ async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
     sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,body) VALUES('rev','rcp_1234567890','2025-01-01','cook','Old','',2,'[]','https://example.org/legacy','Heat water.')")
         .execute(&seed).await.unwrap();
     let images = FileImageStorage::new(tmp.path());
-    let snapshot = book_snapshot::capture(&seed, &images).await.unwrap();
+    let snapshot = book_snapshot::capture(&seed, std::sync::Arc::new(images))
+        .await
+        .unwrap();
     assert!(!String::from_utf8_lossy(&snapshot.files[path]).contains("references:"));
     book_archive::write_tree(&tree, snapshot).unwrap();
     let mut legacy: serde_json::Value =
@@ -340,9 +345,10 @@ async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
         .execute(&pool)
         .await
         .unwrap();
-    let snapshot = book_snapshot::capture(&pool, &FileImageStorage::new(&content))
-        .await
-        .unwrap();
+    let snapshot =
+        book_snapshot::capture(&pool, std::sync::Arc::new(FileImageStorage::new(&content)))
+            .await
+            .unwrap();
     book_archive::write_tree(&tree, snapshot).unwrap();
     let (manifest, files) = book_archive::read_tree(&tree).unwrap();
     assert_eq!(manifest.format_version, 2);

@@ -1,0 +1,3 @@
+# Unified-diff context lines are a single space, so trailing whitespace here is
+# part of the format Diesel applies to its generated schema.
+recipe-app/schema.patch -whitespace

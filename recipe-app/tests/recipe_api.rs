@@ -2016,7 +2016,9 @@ async fn corrupt_reference_metadata_fails_closed_in_reads_and_edits() {
     assert_eq!(app.get(&format!("/recipes/{id}")).await.status(), 500);
     assert!(recipe_app::book_snapshot::capture(
         app.pool(),
-        &recipe_app::storage::FileImageStorage::new(app.content_dir())
+        std::sync::Arc::new(recipe_app::storage::FileImageStorage::new(
+            app.content_dir()
+        ))
     )
     .await
     .is_err());

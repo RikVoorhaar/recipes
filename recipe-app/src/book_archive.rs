@@ -374,36 +374,8 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
     let staged_db = db_stage.path().join("book.sqlite");
     let pool = database::connect(&staged_db).await?;
     database::migrate(&pool).await?;
-    let mut tx = pool.begin().await?;
-    for ingredient in &registry.ingredients {
-        sqlx::query("INSERT INTO ingredients(id,name,normalized_name,deleted) VALUES(?,?,?,?)")
-            .bind(&ingredient.id)
-            .bind(&ingredient.name)
-            .bind(&ingredient.normalized_name)
-            .bind(ingredient.deleted)
-            .execute(&mut *tx)
-            .await?;
-    }
-    for ingredient in &registry.ingredients {
-        if let Some(redirect) = &ingredient.redirect_to {
-            sqlx::query("UPDATE ingredients SET redirect_to=? WHERE id=?")
-                .bind(redirect)
-                .bind(&ingredient.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
-    for alias in &registry.aliases {
-        sqlx::query(
-            "INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?)",
-        )
-        .bind(&alias.normalized_alias)
-        .bind(&alias.alias)
-        .bind(&alias.ingredient_id)
-        .execute(&mut *tx)
-        .await?;
-    }
     let mut image_refs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut entries = Vec::new();
     let mut count = 0;
     for (path, bytes) in &files {
         if !path.starts_with("recipes/") {
@@ -447,45 +419,124 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
             _ => return Err(invalid("image and image_ref must occur together")),
         }
         let revision = format!("rev_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES(?,?,?)")
-            .bind(&recipe.id)
-            .bind(&revision)
-            .bind(deleted as i64)
-            .execute(&mut *tx)
-            .await?;
         crate::validate_defining_ingredients(recipe.defining_ingredients.as_deref(), body)
             .map_err(|_| invalid("invalid defining ingredients"))?;
-        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,defining_ingredients,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&revision).bind(&recipe.id).bind(&recipe.updated_at).bind(&recipe.author)
-            .bind(&recipe.title).bind(&recipe.description).bind(recipe.servings)
-            .bind(serde_json::to_string(&recipe.tags)?).bind(recipe.defining_ingredients.as_ref().map(serde_json::to_string).transpose()?).bind(&recipe.source_url).bind(serde_json::to_string(&recipe.references)?).bind(&recipe.notes)
-            .bind(body).bind(deleted as i64).bind(&recipe.image_ref).execute(&mut *tx).await?;
         let words = ingredient_names(body);
         for link in &recipe.ingredient_links {
             if words.get(link.ordinal) != Some(&link.wording) {
                 return Err(invalid("ingredient link does not match body"));
             }
-            sqlx::query("INSERT INTO ingredient_resolution_provenance(revision_id,ordinal,normalized_wording,ingredient_id) VALUES(?,?,?,?)")
-                .bind(&revision).bind(link.ordinal as i64).bind(normalize(&link.wording)).bind(&link.ingredient)
-                .execute(&mut *tx).await?;
         }
+        entries.push((recipe, revision, deleted, body.to_owned()));
     }
     if count != manifest.recipes {
         return Err(invalid("recipe count mismatch"));
     }
-    tx.commit().await?;
+    database::diesel_call(&pool, move |conn| {
+        use crate::schema::{
+            ingredient_aliases, ingredient_resolution_provenance, ingredients, recipe_revisions,
+            recipes,
+        };
+        use diesel::prelude::*;
+        conn.immediate_transaction(|conn| {
+            for ingredient in &registry.ingredients {
+                let deleted = i32::try_from(ingredient.deleted).map_err(crate::internal_error)?;
+                diesel::insert_into(ingredients::table)
+                    .values((
+                        ingredients::id.eq(&ingredient.id),
+                        ingredients::name.eq(&ingredient.name),
+                        ingredients::normalized_name.eq(&ingredient.normalized_name),
+                        ingredients::deleted.eq(deleted),
+                    ))
+                    .execute(conn)?;
+            }
+            for ingredient in &registry.ingredients {
+                if let Some(redirect) = &ingredient.redirect_to {
+                    diesel::update(ingredients::table.filter(ingredients::id.eq(&ingredient.id)))
+                        .set(ingredients::redirect_to.eq(redirect))
+                        .execute(conn)?;
+                }
+            }
+            for alias in &registry.aliases {
+                diesel::insert_into(ingredient_aliases::table)
+                    .values((
+                        ingredient_aliases::normalized_alias.eq(&alias.normalized_alias),
+                        ingredient_aliases::alias.eq(&alias.alias),
+                        ingredient_aliases::ingredient_id.eq(&alias.ingredient_id),
+                    ))
+                    .execute(conn)?;
+            }
+            for (recipe, revision, deleted, body) in &entries {
+                let deleted = i32::from(*deleted);
+                diesel::insert_into(recipes::table)
+                    .values((
+                        recipes::id.eq(&recipe.id),
+                        recipes::current_revision_id.eq(revision),
+                        recipes::deleted.eq(deleted),
+                    ))
+                    .execute(conn)?;
+                let tags = serde_json::to_string(&recipe.tags).map_err(crate::internal_error)?;
+                let defining = recipe
+                    .defining_ingredients
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(crate::internal_error)?;
+                let references =
+                    serde_json::to_string(&recipe.references).map_err(crate::internal_error)?;
+                diesel::insert_into(recipe_revisions::table)
+                    .values((
+                        recipe_revisions::id.eq(revision),
+                        recipe_revisions::recipe_id.eq(&recipe.id),
+                        recipe_revisions::created_at.eq(&recipe.updated_at),
+                        recipe_revisions::author_label.eq(&recipe.author),
+                        recipe_revisions::title.eq(&recipe.title),
+                        recipe_revisions::description.eq(&recipe.description),
+                        recipe_revisions::servings.eq(recipe.servings),
+                        recipe_revisions::tags.eq(tags),
+                        recipe_revisions::defining_ingredients.eq(defining),
+                        recipe_revisions::source_url.eq(&recipe.source_url),
+                        recipe_revisions::reference_json.eq(references),
+                        recipe_revisions::notes.eq(&recipe.notes),
+                        recipe_revisions::body.eq(body),
+                        recipe_revisions::deleted.eq(deleted),
+                        recipe_revisions::image_ref.eq(&recipe.image_ref),
+                    ))
+                    .execute(conn)?;
+                for link in &recipe.ingredient_links {
+                    diesel::insert_into(ingredient_resolution_provenance::table)
+                        .values((
+                            ingredient_resolution_provenance::revision_id.eq(revision),
+                            ingredient_resolution_provenance::ordinal.eq(link.ordinal as i64),
+                            ingredient_resolution_provenance::normalized_wording
+                                .eq(normalize(&link.wording)),
+                            ingredient_resolution_provenance::ingredient_id.eq(&link.ingredient),
+                        ))
+                        .execute(conn)?;
+                }
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| invalid(&error.message))?;
     for (reference, bytes) in &image_refs {
         fs::write(content_stage.path().join(reference), bytes)?;
     }
     crate::rebuild_derived(&pool).await?;
+    // SQLite maintenance pragmas have no Diesel equivalent; keep them on the
+    // pool that owns the import transaction and connection.
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;
     if integrity != "ok" {
         return Err(invalid("SQLite integrity check failed"));
     }
-    let rebuilt =
-        crate::book_snapshot::capture(&pool, &FileImageStorage::new(content_stage.path())).await?;
+    let rebuilt = crate::book_snapshot::capture(
+        &pool,
+        std::sync::Arc::new(FileImageStorage::new(content_stage.path())),
+    )
+    .await?;
     if rebuilt.files != files {
         return Err(invalid("export does not round-trip faithfully"));
     }

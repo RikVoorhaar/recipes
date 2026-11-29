@@ -89,9 +89,12 @@ async fn defining_choices_filter_main_dishes_and_survive_revisions_and_archive()
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let snapshot = book_snapshot::capture(app.pool(), &FileImageStorage::new(app.content_dir()))
-        .await
-        .unwrap();
+    let snapshot = book_snapshot::capture(
+        app.pool(),
+        std::sync::Arc::new(FileImageStorage::new(app.content_dir())),
+    )
+    .await
+    .unwrap();
     let tree = tmp.path().join("tree");
     book_archive::write_tree(&tree, snapshot).unwrap();
     let db = tmp.path().join("restored.sqlite");

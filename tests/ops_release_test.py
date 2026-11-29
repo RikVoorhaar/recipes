@@ -247,12 +247,21 @@ class ReleaseOperations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = {"format_version": 1, "app_version": "1", "exported_at": "now", "recipes": 0, "ingredients": 0}
-            for name, digest in [("../secret", "0" * 64), ("ingredients.yaml", "0" * 64)]:
-                data["files"] = {name: digest}
-                (root / "manifest.json").write_text(json.dumps(data))
-                (root / "ingredients.yaml").write_text("content")
-                with self.assertRaises(ValueError):
-                    ops.manifest(root)
+            (root / "ingredients.yaml").write_text("content")
+            for version in (1, 2):
+                data["format_version"] = version
+                for name, digest in [("../secret", "0" * 64), ("ingredients.yaml", "0" * 64)]:
+                    with self.subTest(version=version, name=name):
+                        data["files"] = {name: digest}
+                        (root / "manifest.json").write_text(json.dumps(data))
+                        with self.assertRaises(ValueError):
+                            ops.manifest(root)
+            for version in (0, 3, True, 2.0, "2"):
+                with self.subTest(invalid_version=repr(version)):
+                    data.update(format_version=version, files={})
+                    (root / "manifest.json").write_text(json.dumps(data))
+                    with self.assertRaisesRegex(ValueError, "unsupported manifest"):
+                        ops.manifest(root)
 
     def test_backup_and_deploy_share_host_lock(self):
         ctx = multiprocessing.get_context("fork")
@@ -365,7 +374,7 @@ class ReleaseOperations(unittest.TestCase):
             (seed / "unrelated").write_text("keep")
             for args in (["add", "."], ["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "init"], ["remote", "add", "origin", str(bare)], ["push", "origin", "main"]):
                 subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True)
-            state = {"data": b"ingredients: []\n", "timestamp": "one"}
+            state = {"data": b"ingredients: []\n", "timestamp": "one", "format_version": 1}
             real_run = ops.run
 
             def fake_run(*args, **kwargs):
@@ -376,7 +385,7 @@ class ReleaseOperations(unittest.TestCase):
                     folder.mkdir()
                     (folder / "ingredients.yaml").write_bytes(state["data"])
                     (folder / "manifest.json").write_text(json.dumps({
-                        "format_version": 1, "app_version": "1", "exported_at": state["timestamp"],
+                        "format_version": state["format_version"], "app_version": "1", "exported_at": state["timestamp"],
                         "recipes": 0, "ingredients": 0,
                         "files": {"ingredients.yaml": hashlib.sha256(state["data"]).hexdigest()},
                     }))
@@ -393,11 +402,26 @@ class ReleaseOperations(unittest.TestCase):
                 state["timestamp"] = "two"
                 ops.main(["backup"])
                 self.assertEqual(head(), first)
+                state["format_version"] = 2
+                ops.main(["backup"])
+                upgrade = head()
+                self.assertNotEqual(upgrade, first)
+                state["timestamp"] = "three"
+                ops.main(["backup"])
+                self.assertEqual(head(), upgrade)
                 state["data"] = b"ingredients: [changed]\n"
                 ops.main(["backup"])
-                self.assertNotEqual(head(), first)
+                changed = head()
+                self.assertNotEqual(changed, upgrade)
+                state["format_version"] = 1
+                state["data"] = b"ingredients: []\n"
+                with self.assertRaisesRegex(ValueError, "backup format downgrade"):
+                    ops.main(["backup"])
+                self.assertEqual(head(), changed)
             self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:unrelated"]), b"keep")
-            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:book/current/ingredients.yaml"]), state["data"])
+            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:book/current/ingredients.yaml"]), b"ingredients: [changed]\n")
+            manifest = subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:book/current/manifest.json"])
+            self.assertEqual(json.loads(manifest)["format_version"], 2)
 
 
 if __name__ == "__main__":

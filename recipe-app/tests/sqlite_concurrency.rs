@@ -1,4 +1,6 @@
 use recipe_app::database;
+#[path = "support/mcp.rs"]
+mod mcp;
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -36,6 +38,59 @@ async fn in_memory_database_still_works() {
         .await
         .unwrap();
     assert_eq!(result, 42);
+}
+
+#[tokio::test]
+async fn in_memory_publication_and_aliases_work_during_transition() {
+    use serde_json::json;
+
+    let pool = database::connect(Path::new(":memory:")).await.unwrap();
+    database::migrate(&pool).await.unwrap();
+    recipe_app::configure_tokens(&pool, &["owner:test-secret".into()])
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, recipe_app::app(pool)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let draft = mcp::tool(
+        &client,
+        &base,
+        "test-secret",
+        "save_draft",
+        json!({"document":{"title":"Soup","servings":2,"body":"@tomato{1}"}}),
+    )
+    .await;
+    mcp::tool(
+        &client,
+        &base,
+        "test-secret",
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":draft["revision"]}),
+    )
+    .await;
+    let ingredients = mcp::tool(&client, &base, "test-secret", "list_ingredients", json!({})).await;
+    let id = ingredients[0]["id"].as_str().unwrap();
+    let alias = mcp::call(
+        &client,
+        &base,
+        "test-secret",
+        "add_ingredient_alias",
+        json!({"id":id,"alias":"pomodoro"}),
+    )
+    .await;
+    assert_ne!(alias["isError"], true, "{alias}");
+    let detail = mcp::tool(
+        &client,
+        &base,
+        "test-secret",
+        "get_ingredient",
+        json!({"id":id}),
+    )
+    .await;
+    assert_eq!(detail["aliases"], json!(["pomodoro"]));
 }
 
 #[tokio::test]

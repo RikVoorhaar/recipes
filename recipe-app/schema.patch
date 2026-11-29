@@ -1,0 +1,87 @@
+--- schema.rs
++++ schema.rs
+@@ -20,13 +20,13 @@
+ 
+ diesel::table! {
+     draft_cover_candidates (image_ref) {
+         image_ref -> Text,
+         draft_id -> Text,
+         owner_token_id -> Text,
+-        draft_revision -> Integer,
++        draft_revision -> BigInt,
+         created_at -> Text,
+     }
+ }
+ 
+ diesel::table! {
+     ingredient_aliases (normalized_alias) {
+@@ -35,36 +35,36 @@
+         ingredient_id -> Text,
+     }
+ }
+ 
+ diesel::table! {
+     ingredient_history (id) {
+-        id -> Nullable<Integer>,
++        id -> Integer,
+         ingredient_id -> Text,
+         action -> Text,
+         name -> Text,
+         details -> Text,
+         created_at -> Text,
+         author_label -> Text,
+     }
+ }
+ 
+ diesel::table! {
+     ingredient_occurrences (revision_id, ordinal) {
+         revision_id -> Text,
+-        ordinal -> Integer,
++        ordinal -> BigInt,
+         wording -> Text,
+         normalized_wording -> Text,
+         ingredient_id -> Text,
+     }
+ }
+ 
+ diesel::table! {
+     ingredient_resolution_provenance (revision_id, ordinal) {
+         revision_id -> Text,
+-        ordinal -> Integer,
++        ordinal -> BigInt,
+         normalized_wording -> Text,
+         ingredient_id -> Text,
+     }
+ }
+ 
+ diesel::table! {
+@@ -84,13 +84,13 @@
+ }
+ 
+ diesel::table! {
+     recipe_drafts (id) {
+         id -> Text,
+         owner_token_id -> Text,
+-        revision -> Integer,
++        revision -> BigInt,
+         base_recipe_id -> Nullable<Text>,
+         base_revision_id -> Nullable<Text>,
+         document -> Text,
+         created_at -> Text,
+         updated_at -> Text,
+     }
+@@ -101,13 +101,13 @@
+         id -> Text,
+         recipe_id -> Text,
+         created_at -> Text,
+         author_label -> Text,
+         title -> Text,
+         description -> Text,
+-        servings -> Integer,
++        servings -> BigInt,
+         tags -> Text,
+         source_url -> Nullable<Text>,
+         notes -> Nullable<Text>,
+         body -> Text,
+         deleted -> Integer,
+         image_ref -> Nullable<Text>,

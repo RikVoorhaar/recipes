@@ -260,7 +260,9 @@ async fn draft_candidate_is_private_revision_bound_and_publishable() {
     assert!(!app.image_ref_is_private(reference).await);
     let book = recipe_app::book_snapshot::capture(
         app.pool(),
-        &recipe_app::storage::FileImageStorage::new(app.content_dir()),
+        std::sync::Arc::new(recipe_app::storage::FileImageStorage::new(
+            app.content_dir(),
+        )),
     )
     .await
     .unwrap();

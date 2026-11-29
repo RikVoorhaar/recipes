@@ -185,7 +185,8 @@ def manifest(directory):
     value = json.loads((directory / "manifest.json").read_text())
     if set(value) != {"format_version", "app_version", "exported_at", "recipes", "ingredients", "files"}:
         raise ValueError("invalid manifest")
-    if value["format_version"] != 1 or not isinstance(value["files"], dict):
+    version = value["format_version"]
+    if type(version) is not int or version not in (1, 2) or not isinstance(value["files"], dict):
         raise ValueError("unsupported manifest")
     for name, expected in value["files"].items():
         if not isinstance(name, str) or not MANAGED.fullmatch(name):
@@ -227,6 +228,10 @@ def backup():
             if current.is_symlink() or (repo / "book").is_symlink() or (current / "manifest.json").is_symlink():
                 raise ValueError("invalid backup destination")
             old = manifest(current) if (current / "manifest.json").exists() else None
+            # A rolled-back app exports into a fresh directory and cannot
+            # itself see that the existing Git backup uses a newer format.
+            if old and new["format_version"] < old["format_version"]:
+                raise ValueError("backup format downgrade")
             if old and meaningful(old) == meaningful(new):
                 local = run("/usr/bin/git", "-C", str(repo), "rev-parse", "HEAD", capture=True).strip()
                 remote = run("/usr/bin/git", "-C", str(repo), "ls-remote", "origin", "refs/heads/main", capture=True).split()
@@ -313,6 +318,8 @@ if __name__ == "__main__":
             "recipes is not running; first install requires operator provisioning": "service-not-running",
             "backup branch changed during export": "backup-branch-changed",
             "invalid manifest": "invalid-manifest",
+            "unsupported manifest": "unsupported-manifest",
+            "backup format downgrade": "backup-format-downgrade",
             "managed checksum mismatch": "checksum-mismatch",
         }
         diagnostic("operation", known.get(str(error), "failed") if isinstance(error, ValueError) else "failed")

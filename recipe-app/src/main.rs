@@ -66,7 +66,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .read_only(true)
             .busy_timeout(Duration::from_secs(5));
         let pool = sqlx::SqlitePool::connect_with(options).await?;
-        let snapshot = book_snapshot::capture(&pool, &book_archive::ExportImages(content)).await?;
+        let snapshot = book_snapshot::capture(
+            &pool,
+            std::sync::Arc::new(book_archive::ExportImages(content)),
+        )
+        .await?;
         book_archive::write_tree(dest, snapshot)?;
         println!("Book exported.");
         return Ok(());

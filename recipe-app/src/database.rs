@@ -34,12 +34,40 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::migrate::MigrateErro
 }
 
 pub(crate) async fn is_memory(pool: &SqlitePool) -> Result<bool, crate::ApiError> {
-    let path: String =
-        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-            .fetch_one(pool)
-            .await
-            .map_err(crate::internal_error)?;
-    Ok(path.is_empty())
+    Ok(sqlite_path(pool)
+        .await
+        .map_err(crate::internal_error)?
+        .is_empty())
+}
+
+/// Resolve the main database filename through the existing async pool so Diesel
+/// can open a separate connection to the same file.
+pub(crate) async fn sqlite_path(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+        .fetch_one(pool)
+        .await
+}
+
+/// Open a Diesel connection with the same safety pragmas as the async pool.
+/// `mode` is `rw` for application writes and `ro` for read-only exports.
+pub(crate) fn open(
+    path: &str,
+    mode: &str,
+) -> Result<diesel::SqliteConnection, Box<dyn Error + Send + Sync>> {
+    use diesel::{connection::SimpleConnection, Connection};
+    // Refuse to create a new empty file if the database was removed or renamed
+    // after the SQLx pool opened it. URI escaping also preserves filenames
+    // containing SQLite URI metacharacters.
+    let mut url = reqwest::Url::from_file_path(path).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid SQLite database path",
+        )
+    })?;
+    url.set_query(Some(&format!("mode={mode}")));
+    let mut conn = diesel::SqliteConnection::establish(url.as_str())?;
+    conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    Ok(conn)
 }
 
 /// Run synchronous Diesel work away from the async executor. Each invocation
@@ -68,7 +96,6 @@ where
     T: Send + 'static,
     F: FnOnce(&mut diesel::SqliteConnection) -> Result<T, crate::ApiError> + Send + 'static,
 {
-    use diesel::{connection::SimpleConnection, Connection};
     use std::sync::{Arc, OnceLock};
     static WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     static READERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
@@ -79,11 +106,7 @@ where
         .acquire_owned()
         .await
         .map_err(crate::internal_error)?;
-    let path: String =
-        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-            .fetch_one(pool)
-            .await
-            .map_err(crate::internal_error)?;
+    let path = sqlite_path(pool).await.map_err(crate::internal_error)?;
     if path.is_empty() {
         return Err(crate::internal_error(
             "Diesel persistence requires a file-backed SQLite database",
@@ -91,16 +114,7 @@ where
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        // Refuse to create a new empty file if the database was removed or
-        // renamed after the SQLx pool opened it. URI escaping also preserves
-        // filenames containing SQLite URI metacharacters.
-        let mut url = reqwest::Url::from_file_path(&path)
-            .map_err(|_| crate::internal_error("invalid SQLite database path"))?;
-        url.set_query(Some("mode=rw"));
-        let mut conn =
-            diesel::SqliteConnection::establish(url.as_str()).map_err(crate::internal_error)?;
-        conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
-            .map_err(crate::internal_error)?;
+        let mut conn = open(&path, "rw").map_err(crate::internal_error)?;
         f(&mut conn)
     })
     .await

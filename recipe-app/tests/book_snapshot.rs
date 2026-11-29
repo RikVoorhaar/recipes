@@ -56,9 +56,13 @@ async fn snapshot_is_repeatable_and_excludes_private_state() {
         .execute(&pool).await.unwrap();
     std::fs::write(dir.path().join("img_public"), b"public-image").unwrap();
     std::fs::write(dir.path().join("dimg_secret"), b"private-image").unwrap();
-    let storage = FileImageStorage::new(dir.path());
-    let first = book_snapshot::capture(&pool, &storage).await.unwrap();
-    let second = book_snapshot::capture(&pool, &storage).await.unwrap();
+    let storage = std::sync::Arc::new(FileImageStorage::new(dir.path()));
+    let first = book_snapshot::capture(&pool, storage.clone())
+        .await
+        .unwrap();
+    let second = book_snapshot::capture(&pool, storage.clone())
+        .await
+        .unwrap();
     assert_eq!(first.files, second.files);
     assert_eq!((first.recipes, first.ingredients), (2, 2));
     assert_eq!(
@@ -97,7 +101,11 @@ async fn missing_saved_provenance_fails_instead_of_changing_identity() {
         .unwrap();
     sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','@salt{1%g}')")
         .execute(&pool).await.unwrap();
-    let result = book_snapshot::capture(&pool, &FileImageStorage::new(dir.path())).await;
+    let result = book_snapshot::capture(
+        &pool,
+        std::sync::Arc::new(FileImageStorage::new(dir.path())),
+    )
+    .await;
     assert!(result.err().unwrap().to_string().contains("provenance"));
 }
 
@@ -114,11 +122,12 @@ async fn malicious_recipe_ids_are_not_used_as_paths() {
         .unwrap();
     sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_../../escape','now','cook','../escape','',1,'[]','water')")
         .execute(&pool).await.unwrap();
-    assert!(
-        book_snapshot::capture(&pool, &FileImageStorage::new(dir.path()))
-            .await
-            .is_err()
-    );
+    assert!(book_snapshot::capture(
+        &pool,
+        std::sync::Arc::new(FileImageStorage::new(dir.path()))
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]
@@ -139,13 +148,17 @@ async fn published_draft_cover_is_exported_only_after_private_guard_is_removed()
         .await
         .unwrap();
     std::fs::write(dir.path().join("dimg_cover"), b"cover").unwrap();
-    let storage = FileImageStorage::new(dir.path());
-    assert!(book_snapshot::capture(&pool, &storage).await.is_err());
+    let storage = std::sync::Arc::new(FileImageStorage::new(dir.path()));
+    assert!(book_snapshot::capture(&pool, storage.clone())
+        .await
+        .is_err());
     sqlx::query("DELETE FROM private_image_refs WHERE image_ref='dimg_cover'")
         .execute(&pool)
         .await
         .unwrap();
-    let snapshot = book_snapshot::capture(&pool, &storage).await.unwrap();
+    let snapshot = book_snapshot::capture(&pool, storage.clone())
+        .await
+        .unwrap();
     assert_eq!(snapshot.files["images/soup--rcp_12345678.jpg"], b"cover");
     assert!(
         String::from_utf8_lossy(&snapshot.files["recipes/soup--rcp_12345678.cook"])
@@ -183,7 +196,9 @@ async fn snapshot_keeps_one_read_view_during_a_live_write() {
         resume: resume.clone(),
     };
     let snapshot_pool = pool.clone();
-    let task = tokio::spawn(async move { book_snapshot::capture(&snapshot_pool, &image).await });
+    let task = tokio::spawn(async move {
+        book_snapshot::capture(&snapshot_pool, std::sync::Arc::new(image)).await
+    });
     tokio::task::spawn_blocking(move || entered.wait())
         .await
         .unwrap();

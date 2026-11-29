@@ -519,8 +519,11 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
     if integrity != "ok" {
         return Err(invalid("SQLite integrity check failed"));
     }
-    let rebuilt =
-        crate::book_snapshot::capture(&pool, &FileImageStorage::new(content_stage.path())).await?;
+    let rebuilt = crate::book_snapshot::capture(
+        &pool,
+        std::sync::Arc::new(FileImageStorage::new(content_stage.path())),
+    )
+    .await?;
     if rebuilt.files != files {
         return Err(invalid("export does not round-trip faithfully"));
     }

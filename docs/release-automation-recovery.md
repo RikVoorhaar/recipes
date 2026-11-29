@@ -127,3 +127,18 @@ investigate and retry, never force-push. Metadata-only timestamp or app-version
 changes do not create commits. Keep the repository private: book exports are
 sensitive. Workflows and host scripts suppress book and command output, but
 operators must also avoid sharing private logs and data.
+
+Before deploying a release that exports book format 2, update the installed
+host helper from a trusted checkout that supports both formats. On the VPS,
+from that checkout's root, run:
+
+```sh
+sudo flock /var/lib/recipes/operations.lock \
+  install -o root -g root -m 755 deploy/bin/recipes-ops /usr/local/libexec/recipes-ops
+```
+
+Run **Backup book** once against the old release before publishing the new
+release, and again after deployment to verify format 2. A rollback to an
+app that exports format 1 after the Git book has upgraded will refuse to
+overwrite its format-2 backup, by design. Preserve that backup; use a
+format-2-capable release to resume automated backup and deploy.

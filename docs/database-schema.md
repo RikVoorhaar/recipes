@@ -55,5 +55,11 @@ During the data-access transition, Diesel and SQLx use separate connections to
 the same WAL database. A transaction must stay on one connection; never split
 an atomic operation between the two libraries. Diesel's synchronous work runs
 on bounded blocking workers, with separate reader and writer budgets, foreign
-keys enabled and the same busy timeout. SQLx still owns migration history and
-some runtime operations.
+keys enabled and the same busy timeout. Named Diesel fields cover all
+file-backed writes (publication, drafts, tokens, images, ingredient aliases and
+merges, derived-data rebuilds) and the revision, image and token lookups on the
+normal read path. SQLx still owns migration history, in-memory test databases,
+SQLite maintenance pragmas, and aggregate or dynamic search queries where raw
+SQL with `COLLATE NOCASE`, `json_each` or variable filters is clearer. The
+readable-book export opens a Diesel connection in read-only mode and keeps one
+read transaction while image bytes are captured.

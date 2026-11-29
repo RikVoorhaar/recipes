@@ -4,11 +4,15 @@
 
 `deploy/docker-compose.yml` is the reference for a dedicated infrastructure
 service directory. It assumes host-networked Traefik with Docker discovery,
-the `websecure` entrypoint and a configured certificate covering
-`recipes.rikvoorhaar.com`. It publishes no host ports; Traefik reaches the
-container on its dedicated bridge network. The MCP router applies its own rate
-and request-body limits. Verify the actual proxy configuration, certificate
-coverage and DNS before deploying; this repository does not configure them.
+the `web` (HTTP on port 80) and `websecure` (HTTPS) entrypoints, and a configured
+certificate covering `recipes.rikvoorhaar.com`. It publishes no host ports;
+Traefik reaches the container on its dedicated bridge network. The HTTP router
+redirects only this hostname to HTTPS, keeping its path and query and never
+forwarding to the app. The MCP router applies its own rate and request-body
+limits. Verify the proxy entrypoints, certificate coverage and DNS before
+deploying; the repository configures the site's routers, not the proxy's
+listeners or the public edge. If a CDN fronts Traefik, verify that it sends
+HTTPS traffic to `websecure`, not to the HTTP redirect router.
 
 Copy the Compose file to the service directory and create `recipes-data` before
 starting it. The image runs as UID/GID **10001:10001**; the directory and any
@@ -55,9 +59,14 @@ Do not run Compose while a deployment is pending recovery.
 
 After reviewing the file and provisioning secrets and storage, use
 `docker compose config --quiet`, then `docker compose up -d`. Check
-`docker compose ps` and `docker compose logs recipes`, public pages, and
-authenticated MCP access. An unauthenticated request to `/mcp` should return 401. The `recipe-app healthcheck` command probes the configured local listener
-without opening or modifying the database. Migrations run on startup.
+`docker compose ps` and `docker compose logs recipes`. From outside the host,
+request the HTTP homepage and an existing recipe URL with a query string. Each
+should return a single redirect to the same path and query on HTTPS, followed
+by a 200 for the expected page. Check that HTTPS `/health` returns 200. An
+unauthenticated HTTPS POST to `/mcp` should return 401; use a configured MCP
+client over HTTPS to verify an authenticated read-only operation. The
+`recipe-app healthcheck` command probes the configured local listener without
+opening or modifying the database. Migrations run on startup.
 
 Create tokens after startup from the host (never via MCP). Each client or
 purpose can have its own token and label:

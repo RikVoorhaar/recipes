@@ -3,10 +3,16 @@ pub mod book_snapshot;
 pub mod config;
 pub mod cover;
 pub mod database;
+mod diesel_auth;
+mod diesel_drafts;
+mod diesel_images;
+mod diesel_recipes;
 mod mcp;
 mod mcp_http;
 mod pdf;
+mod persistence;
 mod recipe_web;
+pub mod schema;
 pub mod storage;
 pub mod token;
 
@@ -117,10 +123,23 @@ pub fn app_with_public_base_url(
 }
 
 pub async fn configure_tokens(pool: &SqlitePool, tokens: &[String]) -> Result<(), sqlx::Error> {
+    let in_memory = database::is_memory(pool);
     for configured in tokens {
         let (label, secret) = configured
             .split_once(':')
             .ok_or_else(|| sqlx::Error::Protocol("invalid token".into()))?;
+        if !in_memory {
+            persistence::insert_configured_token(
+                pool,
+                label.to_owned(),
+                token_hash(secret),
+                Uuid::new_v4().to_string(),
+                now(),
+            )
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.message))?;
+            continue;
+        }
         sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES(?,?,?,?)")
             .bind(token_hash(secret))
             .bind(label)
@@ -250,12 +269,16 @@ struct CallerIdentity {
 
 async fn authorize_secret(state: &RecipeService, value: &str) -> Result<CallerIdentity, ApiError> {
     let candidate = token_hash(value);
-    let rows = sqlx::query_as::<_, TokenRow>(
-        "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let rows = if database::is_memory(&state.pool) {
+        sqlx::query_as::<_, TokenRow>(
+            "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_auth::active_tokens(&state.pool).await?
+    };
     let mut matched = None;
     for row in rows {
         if row.token_hash.as_bytes().ct_eq(candidate.as_bytes()).into() {
@@ -292,6 +315,10 @@ fn record_token_activity(state: &RecipeService, id: &str, hash: &str) {
     let timestamp = now();
     tokio::spawn(async move {
         let _permit = permit;
+        if !database::is_memory(&pool) {
+            let _ = diesel_auth::record_activity(&pool, id, hash, timestamp).await;
+            return;
+        }
         let _ = sqlx::query(
             "UPDATE api_tokens SET last_used_at=? WHERE id=? AND token_hash=? AND revoked=0 AND (last_used_at IS NULL OR last_used_at < ?)",
         )
@@ -303,6 +330,14 @@ async fn caller_is_active(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<bool, ApiError> {
+    if !database::is_memory(&state.pool) {
+        return diesel_auth::is_active(
+            &state.pool,
+            caller.token_id.clone(),
+            caller.token_hash.clone(),
+        )
+        .await;
+    }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE id=? AND token_hash=? AND revoked=0)",
     )
@@ -495,6 +530,21 @@ const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label,
 async fn save_draft(
     state: &RecipeService,
     caller: &CallerIdentity,
+    write: DraftWrite,
+) -> Result<DraftDocument, ApiError> {
+    if database::is_memory(&state.pool) {
+        return in_memory_save_draft(state, caller, write).await;
+    }
+    diesel_drafts::save(&state.pool, caller.token_id.clone(), write).await
+}
+
+// SQLite `:memory:` databases are private to one connection, so the Diesel
+// helpers (which open their own connection) cannot reach an in-memory pool.
+// The `in_memory_*` functions and inline branches are the SQLx-only path;
+// file-backed databases always use the Diesel implementations above.
+async fn in_memory_save_draft(
+    state: &RecipeService,
+    caller: &CallerIdentity,
     mut write: DraftWrite,
 ) -> Result<DraftDocument, ApiError> {
     let owner_id = &caller.token_id;
@@ -624,6 +674,9 @@ async fn get_draft(
     caller: &CallerIdentity,
     id: &str,
 ) -> Result<DraftDocument, ApiError> {
+    if !database::is_memory(&state.pool) {
+        return diesel_drafts::get(&state.pool, caller.token_id.clone(), id.to_owned()).await;
+    }
     let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
         .bind(id).bind(&caller.token_id).fetch_optional(&state.pool).await.map_err(internal_error)?
         .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
@@ -634,6 +687,9 @@ async fn list_drafts(
     state: &RecipeService,
     caller: &CallerIdentity,
 ) -> Result<Vec<DraftDocument>, ApiError> {
+    if !database::is_memory(&state.pool) {
+        return diesel_drafts::list(&state.pool, caller.token_id.clone()).await;
+    }
     let rows = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE owner_token_id=? ORDER BY updated_at,id")
         .bind(&caller.token_id).fetch_all(&state.pool).await.map_err(internal_error)?;
     rows.into_iter()
@@ -652,6 +708,15 @@ async fn discard_draft(
             "invalid_request",
             "expected_revision must be positive",
         ));
+    }
+    if !database::is_memory(&state.pool) {
+        return diesel_drafts::discard(
+            &state.pool,
+            caller.token_id.clone(),
+            id.to_owned(),
+            revision.expected_revision,
+        )
+        .await;
     }
     let result =
         sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
@@ -676,159 +741,33 @@ async fn publish_draft(
     id: &str,
     expected: DraftRevision,
 ) -> Result<SaveResult, ApiError> {
-    let owner_id = &caller.token_id;
-    let author = &caller.label;
+    if database::is_memory(&state.pool) {
+        return in_memory_publish_draft(state, caller, id, expected).await;
+    }
     if expected.expected_revision <= 0 {
         return Err(ApiError::new(
             "invalid_request",
             "expected_revision must be positive",
         ));
     }
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    // Acquire SQLite's write lock before reading so concurrent publishers serialize
-    // instead of both opening deferred read transactions and failing lock upgrade.
-    let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
-    )
-    .bind(id)
-    .bind(owner_id)
-    .bind(expected.expected_revision)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if locked.rows_affected() == 0 {
-        return Err(ApiError::new(
-            "conflict",
-            "Draft not found or revision changed",
-        ));
-    }
-    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
-        .bind(id).bind(owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?
-        .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
-    if row.revision != expected.expected_revision {
-        return Err(ApiError::new("conflict", "The draft changed"));
-    }
-    if let (Some(recipe), Some(base)) = (&row.base_recipe_id, &row.base_revision_id) {
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=? AND deleted=0")
-                .bind(recipe)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(internal_error)?;
-        if current.as_deref() != Some(base.as_str()) {
-            let latest: Option<String> =
-                sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
-                    .bind(recipe)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(internal_error)?;
-            tx.rollback().await.map_err(internal_error)?;
-            return Err(match latest {
-                Some(revision) => {
-                    revision_conflict(revision, "The recipe changed since this draft was started")
-                }
-                None => ApiError::new("not_found", "Recipe not found"),
-            });
-        }
-    }
-    let value: serde_json::Value = serde_json::from_str(&row.document).map_err(internal_error)?;
-    let write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
-        ApiError::new(
-            "invalid_request",
-            "Draft is incomplete; title, servings, and body are required",
-        )
-    })?;
-    validate_write(&write)?;
-    let warnings = state.parse_body(&write.body)?;
-    if let Some(reference) = expected.image_ref.as_deref() {
-        let candidate: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=? AND draft_revision=?",
-        )
-        .bind(reference)
-        .bind(id)
-        .bind(owner_id)
-        .bind(expected.expected_revision)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-        if candidate.is_none() || !reference.starts_with("dimg_") {
-            return Err(ApiError::new(
-                "not_found",
-                "Draft cover candidate not found",
-            ));
-        }
-    }
-    let (recipe_id, revision_id, image_ref) = if let (Some(recipe), Some(base)) =
-        (&row.base_recipe_id, &row.base_revision_id)
-    {
-        let query = format!(
-            "SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id=? AND r.id=?"
-        );
-        let current = sqlx::query_as::<_, RevisionRow>(&query)
-            .bind(recipe)
-            .bind(base)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal_error)?
-            .ok_or_else(|| ApiError::new("not_found", "Recipe revision not found"))?;
-        let revision = new_id("rev");
-        let result = sqlx::query("UPDATE recipes SET current_revision_id=? WHERE id=? AND current_revision_id=? AND deleted=0")
-            .bind(&revision).bind(recipe).bind(base).execute(&mut *tx).await.map_err(internal_error)?;
-        if result.rows_affected() == 0 {
-            let latest: Option<String> =
-                sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
-                    .bind(recipe)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(internal_error)?;
-            return Err(match latest {
-                Some(revision) => revision_conflict(revision, "The recipe changed"),
-                None => ApiError::new("not_found", "Recipe not found"),
-            });
-        }
-        (
-            recipe.clone(),
-            revision,
-            expected.image_ref.clone().or(current.image_ref),
-        )
-    } else {
-        let recipe = new_id("rcp");
-        let revision = new_id("rev");
-        sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES(?,?)")
-            .bind(&recipe)
-            .bind(&revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-        (recipe, revision, expected.image_ref.clone())
-    };
-    insert_revision(
-        &mut tx,
-        &revision_id,
-        &recipe_id,
-        &now(),
-        author,
-        &write,
-        false,
-        image_ref.as_deref(),
+    let write = diesel_drafts::publish_write(
+        &state.pool,
+        caller.token_id.clone(),
+        id.to_owned(),
+        expected.expected_revision,
     )
     .await?;
-    if let Some(reference) = expected.image_ref.as_deref() {
-        sqlx::query("DELETE FROM private_image_refs WHERE image_ref=?")
-            .bind(reference)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    }
-    derive_revision(&mut tx, &revision_id, &write.body, author).await?;
-    sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
-        .bind(id)
-        .bind(owner_id)
-        .bind(expected.expected_revision)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    tx.commit().await.map_err(internal_error)?;
+    let warnings = state.parse_body(&write.body)?;
+    let (recipe_id, revision_id, warnings) = persistence::publish_draft(
+        &state.pool,
+        caller.token_id.clone(),
+        caller.label.clone(),
+        id.to_owned(),
+        expected.expected_revision,
+        expected.image_ref,
+        warnings,
+    )
+    .await?;
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
         .await?
         .document()?;
@@ -843,6 +782,9 @@ async fn append_state_revision(
     deleted: bool,
     restore: Option<&str>,
 ) -> Result<RecipeDocument, ApiError> {
+    if database::is_memory(&state.pool) {
+        return in_memory_append_state_revision(state, caller, id, base, deleted, restore).await;
+    }
     let author = &caller.label;
     let source = if let Some(revision) = restore {
         fetch_revision(&state.pool, id, revision).await?
@@ -853,14 +795,6 @@ async fn append_state_revision(
     let source_image_ref = source.image_ref.clone();
     let revision_id = new_id("rev");
     let created_at = now();
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let result = sqlx::query("UPDATE recipes SET current_revision_id = ?, deleted = ? WHERE id = ? AND current_revision_id = ?")
-        .bind(&revision_id).bind(i64::from(deleted)).bind(id).bind(base)
-        .execute(&mut *tx).await.map_err(internal_error)?;
-    if result.rows_affected() == 0 {
-        tx.rollback().await.map_err(internal_error)?;
-        return Err(conflict_error(&state.pool, id, "The recipe changed or does not exist").await?);
-    }
     let write = RecipeWrite {
         title: source.title,
         description: source.description,
@@ -871,32 +805,34 @@ async fn append_state_revision(
         notes: source.notes,
         body: source.body,
     };
-    insert_revision(
-        &mut tx,
-        &revision_id,
-        id,
-        &created_at,
-        author,
-        &write,
-        deleted,
-        source_image_ref.as_deref(),
+    let changed = persistence::append_state_revision(
+        &state.pool,
+        persistence::StateRevision {
+            recipe_id: id.to_owned(),
+            base: base.to_owned(),
+            revision_id: revision_id.clone(),
+            source_revision_id,
+            created_at,
+            author: author.to_owned(),
+            write,
+            deleted,
+            image_ref: source_image_ref,
+            require_live: false,
+            release_private_image: false,
+        },
     )
     .await?;
-    copy_revision_derived(
-        &mut tx,
-        &source_revision_id,
-        &revision_id,
-        &write.body,
-        author,
-    )
-    .await?;
-    tx.commit().await.map_err(internal_error)?;
+    if !changed {
+        return Err(conflict_error(&state.pool, id, "The recipe changed or does not exist").await?);
+    }
     fetch_revision(&state.pool, id, &revision_id)
         .await?
         .document()
 }
 
 async fn list_recipes(state: &RecipeService) -> Result<Vec<RecipeDocument>, ApiError> {
+    // Kept as SQL for SQLite's NOCASE title ordering, which Diesel's DSL cannot
+    // express without a custom collation.
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id = r.id WHERE p.deleted = 0 ORDER BY r.title COLLATE NOCASE");
     let rows = sqlx::query_as::<_, RevisionRow>(&query)
         .fetch_all(&state.pool)
@@ -1750,17 +1686,22 @@ fn html(body: String) -> Response {
 }
 
 async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError> {
+    // NOCASE ordering; see list_recipes.
     sqlx::query_as::<_, RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE"))
         .fetch_all(&state.pool).await.map_err(internal_error)
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {
-    let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
-    let rows = sqlx::query_as::<_, RevisionRow>(&query)
-        .bind(id)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    let rows = if database::is_memory(&state.pool) {
+        let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
+        sqlx::query_as::<_, RevisionRow>(&query)
+            .bind(id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::list_revisions(&state.pool, id.to_owned()).await?
+    };
     if rows.is_empty() {
         return Err(ApiError::new("not_found", "Recipe not found"));
     }
@@ -1838,53 +1779,77 @@ async fn generate_draft_cover(
     let reference = new_id("dimg");
     // Commit the private guard before writing to shared storage. This durable guard
     // survives either a failed file write or a later candidate-row failure.
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(request.expected_revision)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if locked.rows_affected() == 0 {
-        return Err(ApiError::new(
-            "conflict",
-            "The draft changed during cover generation",
-        ));
-    }
-    sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
-        .bind(&reference)
+    if database::is_memory(&state.pool) {
+        let mut tx = state.pool.begin().await.map_err(internal_error)?;
+        let locked = sqlx::query(
+            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(request.expected_revision)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
-    tx.commit().await.map_err(internal_error)?;
+        if locked.rows_affected() == 0 {
+            return Err(ApiError::new(
+                "conflict",
+                "The draft changed during cover generation",
+            ));
+        }
+        sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
+            .bind(&reference)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        tx.commit().await.map_err(internal_error)?;
+    } else {
+        diesel_drafts::save_cover_binding(
+            &state.pool,
+            owner.to_owned(),
+            id.to_owned(),
+            request.expected_revision,
+            reference.clone(),
+            false,
+        )
+        .await?;
+    }
     state
         .images
         .put(&reference, &safe)
         .map_err(internal_error)?;
     // Recheck after I/O; a changed/deleted draft leaves only a guarded orphan.
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(request.expected_revision)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if locked.rows_affected() == 0 {
-        return Err(ApiError::new(
-            "conflict",
-            "The draft changed during cover generation",
-        ));
+    if database::is_memory(&state.pool) {
+        let mut tx = state.pool.begin().await.map_err(internal_error)?;
+        let locked = sqlx::query(
+            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(request.expected_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+        if locked.rows_affected() == 0 {
+            return Err(ApiError::new(
+                "conflict",
+                "The draft changed during cover generation",
+            ));
+        }
+        sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
+            .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
+            .execute(&mut *tx).await.map_err(internal_error)?;
+        tx.commit().await.map_err(internal_error)?;
+    } else {
+        diesel_drafts::save_cover_binding(
+            &state.pool,
+            owner.to_owned(),
+            id.to_owned(),
+            request.expected_revision,
+            reference.clone(),
+            true,
+        )
+        .await?;
     }
-    sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
-        .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
-        .execute(&mut *tx).await.map_err(internal_error)?;
-    tx.commit().await.map_err(internal_error)?;
     Ok(DraftCoverCandidate {
         image_ref: reference,
     })
@@ -1897,22 +1862,38 @@ async fn get_draft_cover(
     reference: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let owner = &caller.token_id;
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
-    ).bind(reference).bind(id).fetch_optional(&state.pool).await.map_err(internal_error)?;
+    let in_memory = database::is_memory(&state.pool);
+    let row = if in_memory {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
+        )
+        .bind(reference)
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_images::draft_cover_candidate(&state.pool, reference.to_owned(), id.to_owned())
+            .await?
+    };
     let Some((candidate_owner, candidate_revision)) = row else {
         return Err(ApiError::new(
             "not_found",
             "Draft cover candidate not found",
         ));
     };
-    let current_revision: Option<i64> =
-        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?")
-            .bind(id)
-            .bind(owner)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
+    let current_revision = if in_memory {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        diesel_images::draft_revision(&state.pool, owner.clone(), id.to_owned()).await?
+    };
     if candidate_owner != *owner || current_revision != Some(candidate_revision) {
         return Err(ApiError::new(
             "not_found",
@@ -1955,11 +1936,15 @@ async fn generate_recipe_cover(
         .map_err(internal_error)?
         .map_err(|message| ApiError::new("invalid_image", message))?;
     let reference = new_id("dimg");
-    sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
-        .bind(&reference)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    if database::is_memory(&state.pool) {
+        sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
+            .bind(&reference)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    } else {
+        diesel_images::guard_private(&state.pool, reference.clone()).await?;
+    }
     state
         .images
         .put(&reference, &safe)
@@ -2126,20 +2111,29 @@ async fn get_image(
     if !reference.starts_with("img_") && !is_draft_namespace {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let private_candidate: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
+    let in_memory = database::is_memory(&state.pool);
+    let private_candidate = if in_memory {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&reference)
             .fetch_optional(&state.pool)
             .await
-            .map_err(internal_error)?;
-    if private_candidate.is_some() || is_draft_namespace {
-        let published: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM recipe_revisions WHERE image_ref=? LIMIT 1")
+            .map_err(internal_error)?
+            .is_some()
+    } else {
+        diesel_images::is_private(&state.pool, reference.clone()).await?
+    };
+    if private_candidate || is_draft_namespace {
+        let published = if in_memory {
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM recipe_revisions WHERE image_ref=? LIMIT 1")
                 .bind(&reference)
                 .fetch_optional(&state.pool)
                 .await
-                .map_err(internal_error)?;
-        if published.is_none() || (is_draft_namespace && private_candidate.is_some()) {
+                .map_err(internal_error)?
+                .is_some()
+        } else {
+            diesel_images::is_published(&state.pool, reference.clone()).await?
+        };
+        if !published || (is_draft_namespace && private_candidate) {
             return Err(ApiError::new("not_found", "Image not found"));
         }
     }
@@ -2182,13 +2176,17 @@ async fn attach_image(
     {
         return Err(ApiError::new("not_found", "Image not found"));
     }
-    let private_candidate: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
+    let private_candidate = if database::is_memory(&state.pool) {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM private_image_refs WHERE image_ref=? LIMIT 1")
             .bind(&request.image_ref)
             .fetch_optional(&state.pool)
             .await
-            .map_err(internal_error)?;
-    if private_candidate.is_some() {
+            .map_err(internal_error)?
+            .is_some()
+    } else {
+        diesel_images::is_private(&state.pool, request.image_ref.clone()).await?
+    };
+    if private_candidate {
         return Err(ApiError::new("not_found", "Image not found"));
     }
     append_image_revision(
@@ -2213,6 +2211,47 @@ async fn append_image_revision(
     let source = fetch_revision(&state.pool, id, base).await?;
     let revision_id = new_id("rev");
     let created_at = now();
+    if !database::is_memory(&state.pool) {
+        let write = RecipeWrite {
+            title: source.title,
+            description: source.description,
+            servings: source.servings as u32,
+            tags: serde_json::from_str(&source.tags).unwrap_or_default(),
+            source_url: source.source_url,
+            references: decode_references(&source.reference_json).map_err(internal_error)?,
+            notes: source.notes,
+            body: source.body,
+        };
+        let changed = persistence::append_state_revision(
+            &state.pool,
+            persistence::StateRevision {
+                recipe_id: id.to_owned(),
+                base: base.to_owned(),
+                revision_id: revision_id.clone(),
+                source_revision_id: base.to_owned(),
+                created_at,
+                author: author.to_owned(),
+                write,
+                deleted: false,
+                image_ref: image_ref.map(str::to_owned),
+                require_live: true,
+                release_private_image: image_ref
+                    .is_some_and(|reference| reference.starts_with("dimg_")),
+            },
+        )
+        .await?;
+        if !changed {
+            return Err(conflict_error(
+                &state.pool,
+                id,
+                "The recipe changed, was deleted, or does not exist",
+            )
+            .await?);
+        }
+        return fetch_revision(&state.pool, id, &revision_id)
+            .await?
+            .document();
+    }
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     let updated = sqlx::query("UPDATE recipes SET current_revision_id=? WHERE id=? AND current_revision_id=? AND deleted=0")
         .bind(&revision_id).bind(id).bind(base).execute(&mut *tx).await.map_err(internal_error)?;
@@ -2417,6 +2456,8 @@ async fn list_ingredients(
     s: &RecipeService,
     q: IngredientQuery,
 ) -> Result<Vec<IngredientSummary>, ApiError> {
+    // Aggregated usage counts and optional LIKE filtering stay in SQL, where
+    // the grouped query is clearer than a Diesel DSL equivalent.
     let query = q.q.as_deref().map(normalize);
     let rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 AND (? IS NULL OR i.normalized_name LIKE '%' || ? || '%') GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
         .bind(&query).bind(&query).fetch_all(&s.pool).await.map_err(internal_error)?;
@@ -2459,42 +2500,22 @@ async fn rename_ingredient(
     id: &str,
     b: NameBody,
 ) -> Result<(), ApiError> {
+    if database::is_memory(&s.pool) {
+        return in_memory_rename_ingredient(s, caller, id, b).await;
+    }
     let name = b.name.trim();
     let normalized = normalize(name);
     if normalized.is_empty() {
         return Err(ApiError::new("invalid_request", "name must not be empty"));
     }
-    // Reserve the writer before reading: WAL cannot upgrade a stale snapshot.
-    let mut tx = s
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(internal_error)?;
-    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? AND id<>? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(id).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
-    if collision.is_some() {
-        return Err(ApiError::new(
-            "conflict",
-            "ingredient name is already in use",
-        ));
-    }
-    let old: Option<String> =
-        sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    let old = old.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
-    sqlx::query("UPDATE ingredients SET name=?, normalized_name=? WHERE id=?")
-        .bind(name)
-        .bind(&normalized)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    sqlx::query("INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?) ON CONFLICT(normalized_alias) DO UPDATE SET alias=excluded.alias, ingredient_id=excluded.ingredient_id").bind(normalize(&old)).bind(&old).bind(id).execute(&mut *tx).await.map_err(internal_error)?;
-    history(&mut tx, id, "rename", name, "{}", &caller.label).await?;
-    tx.commit().await.map_err(internal_error)?;
-    Ok(())
+    persistence::rename_ingredient(
+        &s.pool,
+        id.to_owned(),
+        name.to_owned(),
+        normalized,
+        caller.label.clone(),
+    )
+    .await
 }
 
 async fn add_alias(
@@ -2503,41 +2524,19 @@ async fn add_alias(
     id: &str,
     b: AliasBody,
 ) -> Result<(), ApiError> {
+    if database::is_memory(&s.pool) {
+        return in_memory_add_alias(s, caller, id, b).await;
+    }
     let alias = b.alias.trim();
     let normalized = normalize(alias);
-    let mut tx = s
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(internal_error)?;
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM ingredients WHERE id=? AND deleted=0")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    if exists.is_none() {
-        return Err(ApiError::new("not_found", "Ingredient not found"));
-    }
-    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
-    if collision.is_some() {
-        return Err(ApiError::new(
-            "conflict",
-            "alias collides with a canonical name or existing alias",
-        ));
-    }
-    sqlx::query(
-        "INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?)",
+    persistence::add_alias(
+        &s.pool,
+        id.to_owned(),
+        alias.to_owned(),
+        normalized,
+        caller.label.clone(),
     )
-    .bind(&normalized)
-    .bind(alias)
-    .bind(id)
-    .execute(&mut *tx)
     .await
-    .map_err(internal_error)?;
-    history(&mut tx, id, "alias_added", alias, "{}", &caller.label).await?;
-    tx.commit().await.map_err(internal_error)?;
-    Ok(())
 }
 
 async fn remove_alias(
@@ -2546,20 +2545,17 @@ async fn remove_alias(
     id: &str,
     alias: &str,
 ) -> Result<(), ApiError> {
-    let mut tx = s.pool.begin().await.map_err(internal_error)?;
-    let result =
-        sqlx::query("DELETE FROM ingredient_aliases WHERE normalized_alias=? AND ingredient_id=?")
-            .bind(normalize(alias))
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    if result.rows_affected() == 0 {
-        return Err(ApiError::new("not_found", "Alias not found"));
+    if database::is_memory(&s.pool) {
+        return in_memory_remove_alias(s, caller, id, alias).await;
     }
-    history(&mut tx, id, "alias_removed", alias, "{}", &caller.label).await?;
-    tx.commit().await.map_err(internal_error)?;
-    Ok(())
+    persistence::remove_alias(
+        &s.pool,
+        id.to_owned(),
+        alias.to_owned(),
+        normalize(alias),
+        caller.label.clone(),
+    )
+    .await
 }
 
 async fn merge_ingredient(
@@ -2568,90 +2564,18 @@ async fn merge_ingredient(
     id: &str,
     b: MergeBody,
 ) -> Result<(), ApiError> {
-    let survivor = normalize(&b.survivor);
-    let mut tx = s
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(internal_error)?;
-    let source: Option<String> =
-        sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    let source = source.ok_or_else(|| ApiError::new("not_found", "Source ingredient not found"))?;
-    let target: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM ingredients WHERE id=? AND deleted=0 UNION SELECT id FROM ingredients WHERE normalized_name=? AND deleted=0 UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=? LIMIT 1",
-    )
-    .bind(&b.survivor)
-    .bind(&survivor)
-    .bind(&survivor)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    let target =
-        target.ok_or_else(|| ApiError::new("not_found", "Survivor ingredient not found"))?;
-    if target == id {
-        return Err(ApiError::new(
-            "invalid_request",
-            "source and survivor resolve to the same ingredient",
-        ));
+    if database::is_memory(&s.pool) {
+        return in_memory_merge_ingredient(s, caller, id, b).await;
     }
-    // Keep redirect resolution one hop so old names and IDs survive arbitrary
-    // subsequent merges without relying on aliases or recursive joins.
-    sqlx::query("UPDATE ingredients SET redirect_to=? WHERE redirect_to=?")
-        .bind(&target)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    sqlx::query("UPDATE ingredient_occurrences SET ingredient_id=? WHERE ingredient_id=?")
-        .bind(&target)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    sqlx::query("UPDATE ingredient_aliases SET ingredient_id=? WHERE ingredient_id=?")
-        .bind(&target)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    sqlx::query(
-        "UPDATE ingredient_resolution_provenance SET ingredient_id=? WHERE ingredient_id=?",
+    let survivor = normalize(&b.survivor);
+    persistence::merge_ingredient(
+        &s.pool,
+        id.to_owned(),
+        b.survivor,
+        survivor,
+        caller.label.clone(),
     )
-    .bind(&target)
-    .bind(id)
-    .execute(&mut *tx)
     .await
-    .map_err(internal_error)?;
-    sqlx::query("UPDATE ingredients SET deleted=1, redirect_to=? WHERE id=?")
-        .bind(&target)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    history(
-        &mut tx,
-        id,
-        "merged",
-        &source,
-        &serde_json::json!({"survivor":target}).to_string(),
-        &caller.label,
-    )
-    .await?;
-    history(
-        &mut tx,
-        &target,
-        "merge_received",
-        &source,
-        &serde_json::json!({"source":id}).to_string(),
-        &caller.label,
-    )
-    .await?;
-    tx.commit().await.map_err(internal_error)?;
-    Ok(())
 }
 
 async fn history(
@@ -2667,6 +2591,7 @@ async fn history(
 }
 
 async fn list_tags(s: &RecipeService) -> Result<Vec<serde_json::Value>, ApiError> {
+    // json_each aggregation over a JSON column is clearer as SQL.
     let rows:Vec<(String,i64)>=sqlx::query_as("SELECT j.value,COUNT(DISTINCT p.id) FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id JOIN json_each(r.tags) j WHERE p.deleted=0 GROUP BY j.value ORDER BY j.value COLLATE NOCASE").fetch_all(&s.pool).await.map_err(internal_error)?;
     Ok(rows
         .into_iter()
@@ -2890,6 +2815,15 @@ async fn resolve_ingredient_id(pool: &SqlitePool, value: &str) -> Result<Option<
 }
 
 pub async fn rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    if !database::is_memory(pool) {
+        return persistence::rebuild_derived(pool)
+            .await
+            .map_err(sqlx_protocol);
+    }
+    in_memory_rebuild_derived(pool).await
+}
+
+async fn in_memory_rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM ingredient_occurrences")
         .execute(&mut *tx)
@@ -2955,11 +2889,17 @@ pub async fn rebuild_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 pub async fn ensure_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let initialized: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM app_metadata WHERE key='derived_ingredient_provenance_v1'",
-    )
-    .fetch_optional(pool)
-    .await?;
+    let initialized = if database::is_memory(pool) {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value FROM app_metadata WHERE key='derived_ingredient_provenance_v1'",
+        )
+        .fetch_optional(pool)
+        .await?
+    } else {
+        persistence::derived_ready(pool)
+            .await
+            .map_err(sqlx_protocol)?
+    };
     if initialized.as_deref() != Some("ready") {
         rebuild_derived(pool).await?;
     }
@@ -3033,6 +2973,9 @@ fn validate_body(parser: &CooklangParser, body: &str) -> Result<Vec<String>, Api
 }
 
 async fn fetch_current(pool: &SqlitePool, id: &str) -> Result<RevisionRow, ApiError> {
+    if !database::is_memory(pool) {
+        return diesel_recipes::fetch_current(pool, id.to_owned()).await;
+    }
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipes p JOIN recipe_revisions r ON r.id = p.current_revision_id WHERE p.id = ?");
     sqlx::query_as::<_, RevisionRow>(&query)
         .bind(id)
@@ -3047,6 +2990,9 @@ async fn fetch_revision(
     id: &str,
     revision: &str,
 ) -> Result<RevisionRow, ApiError> {
+    if !database::is_memory(pool) {
+        return diesel_recipes::fetch_revision(pool, id.to_owned(), revision.to_owned()).await;
+    }
     let query = format!(
         "SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? AND r.id = ?"
     );
@@ -3060,12 +3006,15 @@ async fn fetch_revision(
 }
 
 async fn conflict_error(pool: &SqlitePool, id: &str, message: &str) -> Result<ApiError, ApiError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id = ?")
+    let current = if database::is_memory(pool) {
+        sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await
-            .map_err(internal_error)?;
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::current_revision(pool, id.to_owned()).await?
+    };
     let Some(current_revision_id) = current else {
         return Ok(ApiError::new("not_found", "Recipe not found"));
     };
@@ -3079,12 +3028,15 @@ fn revision_conflict(current_revision_id: String, message: &str) -> ApiError {
 }
 
 async fn ensure_current_base(pool: &SqlitePool, id: &str, base: &str) -> Result<(), ApiError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
+    let current = if database::is_memory(pool) {
+        sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id=?")
             .bind(id)
             .fetch_optional(pool)
             .await
-            .map_err(internal_error)?;
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::current_revision(pool, id.to_owned()).await?
+    };
     let Some(current) = current else {
         return Err(ApiError::new("not_found", "Recipe not found"));
     };
@@ -3125,4 +3077,441 @@ fn now() -> String {
 fn internal_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(error = %error, "API operation failed");
     ApiError::new("internal_error", "The request could not be completed")
+}
+
+fn sqlx_protocol(error: ApiError) -> sqlx::Error {
+    sqlx::Error::Protocol(error.message)
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_publish_draft(
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    expected: DraftRevision,
+) -> Result<SaveResult, ApiError> {
+    let owner_id = &caller.token_id;
+    let author = &caller.label;
+    if expected.expected_revision <= 0 {
+        return Err(ApiError::new(
+            "invalid_request",
+            "expected_revision must be positive",
+        ));
+    }
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    // Acquire SQLite's write lock before reading so concurrent publishers serialize
+    // instead of both opening deferred read transactions and failing lock upgrade.
+    let locked = sqlx::query(
+        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(expected.expected_revision)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    if locked.rows_affected() == 0 {
+        return Err(ApiError::new(
+            "conflict",
+            "Draft not found or revision changed",
+        ));
+    }
+    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
+        .bind(id).bind(owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?
+        .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
+    if row.revision != expected.expected_revision {
+        return Err(ApiError::new("conflict", "The draft changed"));
+    }
+    if let (Some(recipe), Some(base)) = (&row.base_recipe_id, &row.base_revision_id) {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=? AND deleted=0")
+                .bind(recipe)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+        if current.as_deref() != Some(base.as_str()) {
+            let latest: Option<String> =
+                sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
+                    .bind(recipe)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(internal_error)?;
+            tx.rollback().await.map_err(internal_error)?;
+            return Err(match latest {
+                Some(revision) => {
+                    revision_conflict(revision, "The recipe changed since this draft was started")
+                }
+                None => ApiError::new("not_found", "Recipe not found"),
+            });
+        }
+    }
+    let value: serde_json::Value = serde_json::from_str(&row.document).map_err(internal_error)?;
+    let write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
+        ApiError::new(
+            "invalid_request",
+            "Draft is incomplete; title, servings, and body are required",
+        )
+    })?;
+    validate_write(&write)?;
+    let warnings = state.parse_body(&write.body)?;
+    if let Some(reference) = expected.image_ref.as_deref() {
+        let candidate: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=? AND draft_revision=?",
+        )
+        .bind(reference)
+        .bind(id)
+        .bind(owner_id)
+        .bind(expected.expected_revision)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+        if candidate.is_none() || !reference.starts_with("dimg_") {
+            return Err(ApiError::new(
+                "not_found",
+                "Draft cover candidate not found",
+            ));
+        }
+    }
+    let (recipe_id, revision_id, image_ref) = if let (Some(recipe), Some(base)) =
+        (&row.base_recipe_id, &row.base_revision_id)
+    {
+        let query = format!(
+            "SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id=? AND r.id=?"
+        );
+        let current = sqlx::query_as::<_, RevisionRow>(&query)
+            .bind(recipe)
+            .bind(base)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| ApiError::new("not_found", "Recipe revision not found"))?;
+        let revision = new_id("rev");
+        let result = sqlx::query("UPDATE recipes SET current_revision_id=? WHERE id=? AND current_revision_id=? AND deleted=0")
+            .bind(&revision).bind(recipe).bind(base).execute(&mut *tx).await.map_err(internal_error)?;
+        if result.rows_affected() == 0 {
+            let latest: Option<String> =
+                sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
+                    .bind(recipe)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(internal_error)?;
+            return Err(match latest {
+                Some(revision) => revision_conflict(revision, "The recipe changed"),
+                None => ApiError::new("not_found", "Recipe not found"),
+            });
+        }
+        (
+            recipe.clone(),
+            revision,
+            expected.image_ref.clone().or(current.image_ref),
+        )
+    } else {
+        let recipe = new_id("rcp");
+        let revision = new_id("rev");
+        sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES(?,?)")
+            .bind(&recipe)
+            .bind(&revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        (recipe, revision, expected.image_ref.clone())
+    };
+    insert_revision(
+        &mut tx,
+        &revision_id,
+        &recipe_id,
+        &now(),
+        author,
+        &write,
+        false,
+        image_ref.as_deref(),
+    )
+    .await?;
+    if let Some(reference) = expected.image_ref.as_deref() {
+        sqlx::query("DELETE FROM private_image_refs WHERE image_ref=?")
+            .bind(reference)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+    }
+    derive_revision(&mut tx, &revision_id, &write.body, author).await?;
+    sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
+        .bind(id)
+        .bind(owner_id)
+        .bind(expected.expected_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
+        .await?
+        .document()?;
+    Ok(SaveResult { recipe, warnings })
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_append_state_revision(
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    base: &str,
+    deleted: bool,
+    restore: Option<&str>,
+) -> Result<RecipeDocument, ApiError> {
+    let author = &caller.label;
+    let source = if let Some(revision) = restore {
+        fetch_revision(&state.pool, id, revision).await?
+    } else {
+        fetch_current(&state.pool, id).await?
+    };
+    let source_revision_id = source.id.clone();
+    let source_image_ref = source.image_ref.clone();
+    let revision_id = new_id("rev");
+    let created_at = now();
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    let result = sqlx::query("UPDATE recipes SET current_revision_id = ?, deleted = ? WHERE id = ? AND current_revision_id = ?")
+        .bind(&revision_id).bind(i64::from(deleted)).bind(id).bind(base)
+        .execute(&mut *tx).await.map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await.map_err(internal_error)?;
+        return Err(conflict_error(&state.pool, id, "The recipe changed or does not exist").await?);
+    }
+    let write = RecipeWrite {
+        title: source.title,
+        description: source.description,
+        servings: source.servings as u32,
+        tags: serde_json::from_str(&source.tags).unwrap_or_default(),
+        source_url: source.source_url,
+        references: decode_references(&source.reference_json).map_err(internal_error)?,
+        notes: source.notes,
+        body: source.body,
+    };
+    insert_revision(
+        &mut tx,
+        &revision_id,
+        id,
+        &created_at,
+        author,
+        &write,
+        deleted,
+        source_image_ref.as_deref(),
+    )
+    .await?;
+    copy_revision_derived(
+        &mut tx,
+        &source_revision_id,
+        &revision_id,
+        &write.body,
+        author,
+    )
+    .await?;
+    tx.commit().await.map_err(internal_error)?;
+    fetch_revision(&state.pool, id, &revision_id)
+        .await?
+        .document()
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_rename_ingredient(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: NameBody,
+) -> Result<(), ApiError> {
+    let name = b.name.trim();
+    let normalized = normalize(name);
+    if normalized.is_empty() {
+        return Err(ApiError::new("invalid_request", "name must not be empty"));
+    }
+    // Reserve the writer before reading: WAL cannot upgrade a stale snapshot.
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? AND id<>? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(id).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
+    if collision.is_some() {
+        return Err(ApiError::new(
+            "conflict",
+            "ingredient name is already in use",
+        ));
+    }
+    let old: Option<String> =
+        sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+    let old = old.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+    sqlx::query("UPDATE ingredients SET name=?, normalized_name=? WHERE id=?")
+        .bind(name)
+        .bind(&normalized)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?) ON CONFLICT(normalized_alias) DO UPDATE SET alias=excluded.alias, ingredient_id=excluded.ingredient_id").bind(normalize(&old)).bind(&old).bind(id).execute(&mut *tx).await.map_err(internal_error)?;
+    history(&mut tx, id, "rename", name, "{}", &caller.label).await?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(())
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_add_alias(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: AliasBody,
+) -> Result<(), ApiError> {
+    let alias = b.alias.trim();
+    let normalized = normalize(alias);
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM ingredients WHERE id=? AND deleted=0")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+    if exists.is_none() {
+        return Err(ApiError::new("not_found", "Ingredient not found"));
+    }
+    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
+    if collision.is_some() {
+        return Err(ApiError::new(
+            "conflict",
+            "alias collides with a canonical name or existing alias",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?)",
+    )
+    .bind(&normalized)
+    .bind(alias)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    history(&mut tx, id, "alias_added", alias, "{}", &caller.label).await?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(())
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_remove_alias(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    alias: &str,
+) -> Result<(), ApiError> {
+    let mut tx = s.pool.begin().await.map_err(internal_error)?;
+    let result =
+        sqlx::query("DELETE FROM ingredient_aliases WHERE normalized_alias=? AND ingredient_id=?")
+            .bind(normalize(alias))
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::new("not_found", "Alias not found"));
+    }
+    history(&mut tx, id, "alias_removed", alias, "{}", &caller.label).await?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(())
+}
+
+// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_merge_ingredient(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: MergeBody,
+) -> Result<(), ApiError> {
+    let survivor = normalize(&b.survivor);
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let source: Option<String> =
+        sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+    let source = source.ok_or_else(|| ApiError::new("not_found", "Source ingredient not found"))?;
+    let target: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM ingredients WHERE id=? AND deleted=0 UNION SELECT id FROM ingredients WHERE normalized_name=? AND deleted=0 UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=? LIMIT 1",
+    )
+    .bind(&b.survivor)
+    .bind(&survivor)
+    .bind(&survivor)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    let target =
+        target.ok_or_else(|| ApiError::new("not_found", "Survivor ingredient not found"))?;
+    if target == id {
+        return Err(ApiError::new(
+            "invalid_request",
+            "source and survivor resolve to the same ingredient",
+        ));
+    }
+    // Keep redirect resolution one hop so old names and IDs survive arbitrary
+    // subsequent merges without relying on aliases or recursive joins.
+    sqlx::query("UPDATE ingredients SET redirect_to=? WHERE redirect_to=?")
+        .bind(&target)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("UPDATE ingredient_occurrences SET ingredient_id=? WHERE ingredient_id=?")
+        .bind(&target)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("UPDATE ingredient_aliases SET ingredient_id=? WHERE ingredient_id=?")
+        .bind(&target)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE ingredient_resolution_provenance SET ingredient_id=? WHERE ingredient_id=?",
+    )
+    .bind(&target)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query("UPDATE ingredients SET deleted=1, redirect_to=? WHERE id=?")
+        .bind(&target)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    history(
+        &mut tx,
+        id,
+        "merged",
+        &source,
+        &serde_json::json!({"survivor":target}).to_string(),
+        &caller.label,
+    )
+    .await?;
+    history(
+        &mut tx,
+        &target,
+        "merge_received",
+        &source,
+        &serde_json::json!({"source":id}).to_string(),
+        &caller.label,
+    )
+    .await?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(())
 }

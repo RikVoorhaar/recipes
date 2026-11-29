@@ -1,0 +1,4 @@
+[print_schema]
+file = "recipe-app/src/schema.rs"
+patch_file = "recipe-app/schema.patch"
+filter = { except_tables = ["^_sqlx_migrations$"] }

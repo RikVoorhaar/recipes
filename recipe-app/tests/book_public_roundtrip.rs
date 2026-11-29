@@ -94,10 +94,12 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     .await;
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("book");
-    let snapshot =
-        book_snapshot::capture(source.pool(), &FileImageStorage::new(source.content_dir()))
-            .await
-            .unwrap();
+    let snapshot = book_snapshot::capture(
+        source.pool(),
+        std::sync::Arc::new(FileImageStorage::new(source.content_dir())),
+    )
+    .await
+    .unwrap();
     let recipe_file = snapshot
         .files
         .iter()

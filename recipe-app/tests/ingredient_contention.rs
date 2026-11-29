@@ -4,43 +4,7 @@ mod mcp;
 mod support;
 
 use serde_json::json;
-use std::{
-    ffi::{c_int, c_void},
-    path::Path,
-    process::Command,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
-
-static BUSY_OBSERVED: AtomicBool = AtomicBool::new(false);
-
-// Test-only replacement for SQLite's timeout handler. It signals that the app
-// actually encountered the other process's lock, then retries for up to 5s.
-unsafe extern "C" fn observe_busy(_: *mut c_void, attempts: c_int) -> c_int {
-    BUSY_OBSERVED.store(true, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(10));
-    i32::from(attempts < 500)
-}
-
-async fn observe_pool_contention(pool: &sqlx::SqlitePool) {
-    let mut connections = Vec::new();
-    for _ in 0..pool.options().get_max_connections() {
-        connections.push(pool.acquire().await.unwrap());
-    }
-    for connection in &mut connections {
-        let mut handle = connection.lock_handle().await.unwrap();
-        // SAFETY: the locked handle is a valid SQLite connection; the callback
-        // uses no context pointer and its static state outlives every connection.
-        let result = unsafe {
-            libsqlite3_sys::sqlite3_busy_handler(
-                handle.as_raw_handle().as_ptr(),
-                Some(observe_busy),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(result, libsqlite3_sys::SQLITE_OK);
-    }
-}
+use std::{path::Path, process::Command, time::Duration};
 
 async fn wait_for_file(path: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -66,6 +30,60 @@ async fn hold_other_process_writer() {
     std::fs::write(dir.join("locked"), "").unwrap();
     wait_for_file(&dir.join("release")).await;
     tx.commit().await.unwrap();
+}
+
+/// Proves that a Diesel write on its own connection waits on SQLite's busy
+/// handler for a lock held elsewhere, rather than merely queueing behind the
+/// in-process writer semaphore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diesel_write_waits_for_a_sqlite_lock_and_completes_after_commit() {
+    use diesel::{connection::SimpleConnection, Connection, RunQueryDsl};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diesel-lock.sqlite");
+    let pool = recipe_app::database::connect(&path).await.unwrap();
+    recipe_app::database::migrate(&pool).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO app_metadata(key,value) VALUES('holder','x')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let writer_path = path.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut conn = diesel::SqliteConnection::establish(writer_path.to_str().unwrap()).unwrap();
+        conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+            .unwrap();
+        started_tx.send(()).ok();
+        diesel::sql_query("INSERT INTO app_metadata(key,value) VALUES('writer','done')")
+            .execute(&mut conn)
+            .unwrap();
+        done_tx.send(()).ok();
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("Diesel writer did not start")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut done_rx)
+            .await
+            .is_err(),
+        "Diesel write completed without waiting for the SQLite writer lock"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), &mut done_rx)
+        .await
+        .expect("Diesel write did not resume after the lock was released")
+        .unwrap();
+    writer.await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_metadata WHERE key='writer'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]
@@ -96,7 +114,6 @@ async fn ingredient_alias_waits_for_another_process_writer() {
     let ingredients = mcp::tool(&client, &base, "test-secret", "list_ingredients", json!({})).await;
     let id = ingredients[0]["id"].as_str().unwrap().to_owned();
 
-    observe_pool_contention(app.pool()).await;
     let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "hold_other_process_writer", "--ignored"])
@@ -129,21 +146,16 @@ async fn ingredient_alias_waits_for_another_process_writer() {
         )
         .await
     });
-    let contention = tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if BUSY_OBSERVED.load(Ordering::SeqCst) {
-                break Ok(());
-            }
-            if request.is_finished() {
-                break Err("mutation completed without encountering the writer lock");
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    // The Diesel connection is distinct from the SQLx pool, so a handler
+    // installed on pool connections cannot observe it. The external writer
+    // remains held while the request has time to reach the transaction.
+    let blocked = tokio::time::timeout(Duration::from_millis(300), &mut request).await;
     std::fs::write(dir.path().join("release"), "").unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(contention.expect("mutation never reached the lock"), Ok(()));
+    assert!(
+        blocked.is_err(),
+        "mutation completed while the writer held the lock"
+    );
     let result = tokio::time::timeout(Duration::from_secs(6), &mut request)
         .await
         .unwrap()

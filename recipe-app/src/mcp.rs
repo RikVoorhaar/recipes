@@ -62,6 +62,36 @@ define_tools! {
     GetGuidelines => ("get_guidelines", "Get recipe-writing guidelines. Read before drafting. Workflow: read guidelines, save a draft, read it back and validate, then explicitly publish.", ""),
 }
 
+impl Tool {
+    // Hints describe all supported argument variants, not just the safest path.
+    fn annotations(self) -> Value {
+        use Tool::*;
+        let (read_only, destructive, open_world) = match self {
+            SearchRecipes | ListRecipes | GetRecipe | GetDraft | ListDrafts | ListRevisions
+            | GetRevision | ListIngredients | GetIngredient | ListTags | ValidateRecipe
+            | GetGuidelines => (true, false, false),
+            // Draft edits overwrite unversioned draft data; publishing consumes the draft
+            // and its unselected cover candidates. Neither has an undo operation.
+            SaveDraft | DiscardDraft | PublishDraft | MergeIngredients => (false, true, false),
+            GenerateCover => (false, false, true),
+            DeleteRecipe
+            | RestoreRecipe
+            | RestoreRevision
+            | AttachImage
+            | DetachImage
+            | AddIngredientAlias
+            | RemoveIngredientAlias
+            | RenameIngredient => (false, false, false),
+        };
+        json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": read_only,
+            "openWorldHint": open_world
+        })
+    }
+}
+
 fn tools() -> Value {
     Value::Array(
         Tool::ALL
@@ -69,10 +99,23 @@ fn tools() -> Value {
             .map(|&tool| {
                 let (name, description, required) = tool.metadata();
                 let required: Vec<&str> = required.split(',').filter(|s| !s.is_empty()).collect();
+                let title = name
+                    .split('_')
+                    .map(|word| {
+                        let mut chars = word.chars();
+                        chars
+                            .next()
+                            .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 json!({
                     "name": name,
+                    "title": title,
                     "description": description,
-                    "inputSchema": tool_schema(tool, &required)
+                    "inputSchema": tool_schema(tool, &required),
+                    "annotations": tool.annotations()
                 })
             })
             .collect(),
@@ -591,7 +634,37 @@ pub(crate) async fn handle(
         }
         _ => return Some(error(-32601, "method not found")),
     };
+    if let Some((method, version)) = handshake_version(&message, &result) {
+        tracing::info!(
+            method,
+            protocol_version = version,
+            "MCP handshake completed"
+        );
+    }
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+// Only log server-selected or validated, supported versions, never client payloads.
+fn handshake_version(message: &Value, result: &Value) -> Option<(&'static str, &'static str)> {
+    match message["method"].as_str()? {
+        "initialize" => {
+            let version = result["protocolVersion"].as_str()?;
+            PROTOCOLS
+                .iter()
+                .find(|(v, era)| *v == version && *era == ProtocolEra::Legacy)
+                .map(|(v, _)| ("initialize", *v))
+        }
+        "server/discover" => {
+            let version = message
+                .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")?
+                .as_str()?;
+            PROTOCOLS
+                .iter()
+                .find(|(v, era)| *v == version && *era == ProtocolEra::Modern)
+                .map(|(v, _)| ("server/discover", *v))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -755,6 +828,49 @@ mod tests {
             let name = entry["name"].as_str().unwrap();
             assert!(names.insert(name), "duplicate tool name: {name}");
             assert_eq!(Tool::parse(name), Some(*tool));
+            assert!(!entry["title"].as_str().unwrap().is_empty());
+            let hints = &entry["annotations"];
+            for field in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(hints[field].is_boolean(), "{name}: missing {field}");
+            }
+            let read_only = matches!(
+                tool,
+                Tool::SearchRecipes
+                    | Tool::ListRecipes
+                    | Tool::GetRecipe
+                    | Tool::GetDraft
+                    | Tool::ListDrafts
+                    | Tool::ListRevisions
+                    | Tool::GetRevision
+                    | Tool::ListIngredients
+                    | Tool::GetIngredient
+                    | Tool::ListTags
+                    | Tool::ValidateRecipe
+                    | Tool::GetGuidelines
+            );
+            assert_eq!(hints["readOnlyHint"], read_only, "{name}");
+            assert_eq!(hints["idempotentHint"], read_only, "{name}");
+            assert_eq!(
+                hints["openWorldHint"],
+                *tool == Tool::GenerateCover,
+                "{name}"
+            );
+            assert_eq!(
+                hints["destructiveHint"],
+                matches!(
+                    tool,
+                    Tool::SaveDraft
+                        | Tool::DiscardDraft
+                        | Tool::PublishDraft
+                        | Tool::MergeIngredients
+                ),
+                "{name}"
+            );
         }
         assert!(!catalog.iter().any(|tool| tool["name"] == "upload_image"));
         let removed = tool(
@@ -787,6 +903,31 @@ mod tests {
         )
         .await;
         assert_eq!(error["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn handshake_logging_uses_selected_supported_versions_only() {
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"initialize","params":{"protocolVersion":"secret"}}),
+                &json!({"protocolVersion":"2025-11-25"})
+            ),
+            Some(("initialize", "2025-11-25"))
+        );
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
+                &json!({})
+            ),
+            Some(("server/discover", "2026-07-28"))
+        );
+        assert_eq!(
+            handshake_version(
+                &json!({"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"secret"}}}),
+                &json!({})
+            ),
+            None
+        );
     }
 
     #[tokio::test]

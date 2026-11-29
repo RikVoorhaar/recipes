@@ -19,6 +19,36 @@ the same authorization context); these hints do not replace access controls.
 See the [2026 caching specification](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching).
 Server tool input schemas use the default JSON Schema 2020-12 dialect.
 
+## Tool annotations and client confirmation
+
+Both protocol eras return a title and all four MCP tool hints for every tool.
+Search, listing, retrieval, validation and guidelines tools are read-only and
+idempotent. Writes are conservatively not marked idempotent: revision checks
+and failed retries do not establish that every repeat has no further effect.
+`generate_cover` alone is marked open-world because it contacts an external
+image service.
+
+`save_draft` can overwrite draft fields without keeping draft revisions;
+`discard_draft` permanently removes the draft; `publish_draft` consumes it and
+its private cover candidates; and `merge_ingredients` has no unmerge operation.
+These are marked destructive. Recipe deletion is soft and restorable, recipe
+revisions preserve prior content, and ingredient aliases can be added back.
+Hints describe the most consequential supported use of a tool.
+
+Annotations are advisory, not a security boundary or a promise that a client
+will skip confirmation. Authentication, draft ownership and revision checks
+remain the controls. Perplexity's actual use of hints is unverified.
+
+Successful legacy `initialize` logs the server-selected protocol version;
+successful modern `server/discover` logs the validated request version. These
+handshake logs contain neither request payloads nor tokens. Discovery is not
+mandatory for modern clients, and the server is stateless: absence of a log
+does not establish a client's version. Existing request logs record HTTP method
+and path, not MCP method or version. During issue #16 acceptance, record each
+client's handshake version and per-tool prompts before and after annotations.
+Test any legacy-only comparison in an isolated build, not live configuration;
+neither a Perplexity baseline nor its negotiated version has been recorded yet.
+
 ## Local interoperability checks
 
 `scripts/mcp_2026_probe.py` (`python-stdlib-mcp-probe` 1.0, Python 3.12.3)

@@ -1,57 +1,43 @@
 # Recipe App
 
-Publish an existing Cooklang recipe through the `recipe-mcp` adapter to the live preview at <http://100.81.11.110:38080>. Do not create or edit a local recipe file for publication.
-
 ## OpenCode quickstart
 
-Install [Rust and Cargo with rustup](https://rustup.rs/) on the machine running OpenCode. From this checkout, run:
+Connect using the remote MCP endpoint. Modern and older clients are supported;
+see [MCP compatibility and technical details](docs/mcp.md).
 
-```sh
-cargo install --path recipe-mcp --locked
-command -v recipe-mcp
-```
-
-Merge this into `~/.config/opencode/opencode.json`, using the absolute path printed above:
+Merge this into `~/.config/opencode/opencode.json`:
 
 ```json
 {
   "mcp": {
     "servers": {
       "recipes": {
-        "type": "local",
-        "command": ["/absolute/path/to/recipe-mcp"],
-        "environment": {
-          "RECIPE_API_BASE_URL": "http://100.81.11.110:38080",
-          "RECIPE_API_TOKEN": "{file:~/.config/recipe-preview.token}"
-        }
+        "type": "remote",
+        "url": "https://recipes.rikvoorhaar.com/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {file:~/.config/recipes.token}" }
       }
     }
   }
 }
 ```
 
-OpenCode's [file substitution](https://opencode.ai/docs/config#variables) reads the mode-`0600` token file, which must contain only the API **secret** (not `label:secret`). Keep it outside the repo; never put the token in config, commands, prompts, or chat.
+An operator creates a bearer secret using the host-local CLI described in
+[operations](docs/operations.md). Save the printed `rcp_` secret to
+`~/.config/recipes.token` on the OpenCode machine and set permissions with
+`chmod 600 ~/.config/recipes.token`. OpenCode reads it through
+[file substitution](https://opencode.ai/docs/config#variables). Keep it
+outside the repo; never put the secret in config, commands, prompts, or chat.
 
-**OpenCode on the preview host:** extract the secret from its single-entry env file (no token is printed):
-
-```bash
-(
-  set +x
-  . /tmp/opencode/recipe-preview/app.env || exit 1
-  mkdir -p "$HOME/.config"
-  install -m 600 /dev/null "$HOME/.config/recipe-preview.token" &&
-    printf '%s' "${APP__API_TOKENS#*:}" > "$HOME/.config/recipe-preview.token"
-)
-```
-
-**OpenCode on another tailnet machine:** get the bearer secret privately from the preview host and save it to `~/.config/recipe-preview.token` on the OpenCode machine. Set the permissions with `chmod 600 ~/.config/recipe-preview.token`.
+Operators configuring browser clients or public links should see the
+[MCP configuration guide](docs/mcp.md#server-configuration).
 
 Config reloads automatically; if needed run `/reload`. In that session, use `/mcps` and confirm `recipes` connects, then call `recipes_get_guidelines` through MCP. If MCP or the call is unavailable, stop and ask—do not create a file or bypass MCP.
 
 Through MCP, first read `get_guidelines`, save the recipe as a draft, read it
 back and validate it, and only then call `publish_draft` when publication is
-explicitly requested. Drafts are private to the API token owner and survive
-separate MCP processes.
+explicitly requested. Drafts are private to the token owner and persist across
+MCP sessions.
 
 ### Cover generation (server configuration)
 
@@ -68,4 +54,7 @@ Then prompt:
 
 > Read the writing guidelines, draft a chicken soup recipe, read it back and validate it, then explicitly publish it using the recipes MCP tools. Do not create or edit local files. Verify it on the public site and give me its URL. If MCP is unavailable, stop and tell me.
 
-See the [v1 specification](ai-docs/recipe-app-v1-spec.md), [implementation plan](ai-docs/recipe-app-v1-implementation-plan.md), [cover prompt](ai-docs/recipe-cover-image-prompt.md), [operations guide](docs/operations.md), [OpenAPI spec](openapi.yaml), and [live acceptance evidence](ai-docs/stage7-live-acceptance.md). For local development, run `cp config.example.toml config.toml && cargo run -p recipe-app`; health is at <http://127.0.0.1:3000/health>.
+See the [cover prompt](ai-docs/recipe-cover-image-prompt.md) and [operations guide](docs/operations.md). For local development, run `cp config.example.toml config.toml && cargo run -p recipe-app`; health is at <http://127.0.0.1:3000/health>. The health response includes the release tag as `version` (the Cargo package version for local builds).
+
+Run `make ci` for the same format, Clippy, Rust, and Python checks as CI. Use
+`make container-build` to build the image locally; this does not publish it.

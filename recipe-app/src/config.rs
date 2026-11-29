@@ -8,7 +8,9 @@ pub struct Settings {
     pub database_path: PathBuf,
     pub content_dir: PathBuf,
     #[serde(default)]
-    pub api_tokens: Vec<String>,
+    pub mcp_allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub public_base_url: Option<String>,
     #[serde(default = "default_cover_model")]
     pub cover_model: String,
     #[serde(default)]
@@ -28,12 +30,12 @@ impl Settings {
             Err(std::env::VarError::NotPresent) => "config.toml".into(),
             Err(std::env::VarError::NotUnicode(_)) => return Err(invalid_configuration().into()),
         };
-        let environment_tokens = match std::env::var("APP__API_TOKENS") {
+        let environment_origins = match std::env::var("APP__MCP_ALLOWED_ORIGINS") {
             Ok(value) => Some(
                 value
                     .split(',')
                     .map(str::trim)
-                    .filter(|token| !token.is_empty())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect::<Vec<_>>(),
             ),
@@ -51,18 +53,61 @@ impl Settings {
             .map_err(|_| invalid_configuration())?
             .add_source(File::from(PathBuf::from(config_file)).required(false))
             .add_source(Environment::with_prefix("APP").separator("__"));
-        let settings = if let Some(tokens) = environment_tokens {
+        let settings = if let Some(origins) = environment_origins {
             settings
-                .set_override("api_tokens", tokens)
+                .set_override("mcp_allowed_origins", origins)
                 .map_err(|_| invalid_configuration())?
         } else {
             settings
         };
-        let settings = settings.build().map_err(|_| invalid_configuration())?;
-        settings
+        let settings: Self = settings
+            .build()
+            .map_err(|_| invalid_configuration())?
             .try_deserialize()
-            .map_err(|_| invalid_configuration().into())
+            .map_err(|_| invalid_configuration())?;
+        if settings
+            .mcp_allowed_origins
+            .iter()
+            .any(|origin| !crate::mcp_http::valid_origin(origin))
+        {
+            return Err(invalid_configuration().into());
+        }
+        if settings
+            .public_base_url
+            .as_deref()
+            .is_some_and(|value| parse_public_base_url(value).is_none())
+        {
+            return Err(invalid_configuration().into());
+        }
+        Ok(settings)
     }
+}
+
+pub fn parse_public_base_url(value: &str) -> Option<reqwest::Url> {
+    if value.trim() != value || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, remainder) = value.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || remainder.split(['/', '?', '#']).next()?.contains('@')
+        || value.contains('\\')
+    {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Some(url)
 }
 
 fn invalid_configuration() -> io::Error {

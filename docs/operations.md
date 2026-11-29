@@ -1,155 +1,250 @@
 # Operations
 
-## Paths, configuration, and lifecycle
+## Compose deployment
 
-The process reads `APP_CONFIG_FILE` (default `config.toml`), then environment
-variables; environment overrides file values. The app's relevant settings are
-`bind_addr` (default `127.0.0.1:3000`), `database_path` (default
-`data/recipes.sqlite3`), `content_dir` (default `data/content`), and
-`api_tokens` (array of `label:secret`). `APP__BIND_ADDR`,
-`APP__DATABASE_PATH`, and `APP__CONTENT_DIR` override file settings;
-`APP__API_TOKENS` is a comma-separated list of `label:secret` values. Keep
-tokens in a root-readable environment file, never in source control or command
-arguments. The app logs JSON to stderr/stdout through tracing and does not log
-authorization headers or token values.
+`deploy/docker-compose.yml` is the reference for a dedicated infrastructure
+service directory. It assumes host-networked Traefik with Docker discovery,
+the `websecure` entrypoint and a configured certificate covering
+`recipes.rikvoorhaar.com`. It publishes no host ports; Traefik reaches the
+container on its dedicated bridge network. The MCP router applies its own rate
+and request-body limits. Verify the actual proxy configuration, certificate
+coverage and DNS before deploying; this repository does not configure them.
 
-Migrations run automatically on each application startup. Startup also runs
-the derived-data ensure step. To intentionally rebuild ingredient links and
-search-derived state, stop the service and invoke the binary with the service's
-config file explicitly:
+Copy the Compose file to the service directory and create `recipes-data` before
+starting it. The image runs as UID/GID **10001:10001**; the directory and any
+existing database, SQLite sidecar files and content must be writable by that
+identity. For a fresh directory, an operator can use `install -d -m 700 -o
+10001 -g 10001 recipes-data`. Do not blindly change ownership of existing data.
+File-backed databases use SQLite WAL mode and a five-second busy timeout.
+Writers still serialize and may fail if a lock lasts longer than that; the
+database directory must allow SQLite to create its `-wal` and `-shm` files.
 
-```sh
-sudo systemctl stop recipe-app
-sudo -u recipe-app env APP_CONFIG_FILE=/etc/recipe-app/config.toml \
-  /opt/recipe-app/recipe-app rebuild-derived
-sudo systemctl start recipe-app
+Create `.env` in that directory, restrict it to the deployment operator
+(`chmod 600 .env`), and keep it out of version control:
+
+```dotenv
+# Select a verified published immutable digest; there is no latest tag.
+RECIPES_IMAGE=ghcr.io/rikvoorhaar/recipes@sha256:replace-with-64-hex-digest
+# Optional restored paths under the /data mount; omit for a fresh installation.
+# RECIPES_DATABASE_PATH=/data/restore.sqlite3
+# RECIPES_CONTENT_DIR=/data/restore-content
+# Optional; enables cover generation.
+APP__OPENROUTER_API_KEY=replace-with-provider-key
+# Optional; exact trusted browser origins, comma-separated, no trailing slash.
+APP__MCP_ALLOWED_ORIGINS=https://recipes.rikvoorhaar.com
 ```
 
-The rebuild command loads settings from that file; it does not inherit the
-systemd unit's environment. For a one-off path override, pass the corresponding
-`APP__DATABASE_PATH`, `APP__CONTENT_DIR`, or `APP__BIND_ADDR` in the same
-`env` invocation. Environment values override file values; do not override the
-database/content paths accidentally, and do not put token secrets on a
-command line. `APP__API_TOKENS`, when deliberately supplied in the process
-environment, overrides file tokens (the rebuild command does not reconfigure
-tokens). This explicit maintenance command is safe to repeat.
+Remove optional entries if not needed. Remove any old `APP__API_TOKENS`
+entry after upgrading: existing database tokens are retained, but configuration
+no longer provisions them. Protect the env file and Docker access. Empty origin
+configuration rejects requests carrying Origin, while non-browser requests
+without Origin remain usable. Do not put secrets in command arguments.
+The Compose file configures the public base URL explicitly; it is used for MCP
+links, never inferred from request headers. See `config.example.toml` for other
+settings. Environment variables override the optional config file.
 
-## Consistent backup and restore
+For the automated host, use the one root-owned
+`/etc/recipes/docker-compose.yml` and `/etc/recipes/.env` for every operation.
+Run the commands below as root from `/etc/recipes`, after
+`unset RECIPES_IMAGE RECIPES_DATABASE_PATH RECIPES_CONTENT_DIR COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME`.
+Shell variables override `.env`; do not export these values. Coordinate manual
+Compose operations with the same lock described in
+[release recovery](release-automation-recovery.md#verification-and-recovery).
+The image selection must be exactly one unquoted `RECIPES_IMAGE=...` line.
+Do not run Compose while a deployment is pending recovery.
 
-The backup contains a SQLite online-backup snapshot, a tar archive of the
-whole content directory, and SHA-256 checksums. The SQLite backup API captures
-a consistent database snapshot. It cannot make a cross-resource transaction
-with image files: **stop all application writers first**, so the database
-snapshot and image archive describe the same quiescent state. Do not back up
-only the database or only the content directory. Output is a new directory
-and is never overwritten.
+After reviewing the file and provisioning secrets and storage, use
+`docker compose config --quiet`, then `docker compose up -d`. Check
+`docker compose ps` and `docker compose logs recipes`, public pages, and
+authenticated MCP access. An unauthenticated request to `/mcp` should return 401. The `recipe-app healthcheck` command probes the configured local listener
+without opening or modifying the database. Migrations run on startup.
 
-Example production backup (replace the paths to match `/etc/recipe-app/config.toml`):
-
-```sh
-sudo systemctl stop recipe-app
-sudo -u recipe-app python3 /opt/recipe-app/scripts/ops.py backup \
-  --database /var/lib/recipe-app/recipes.sqlite3 \
-  --content /var/lib/recipe-app/content \
-  --output /var/backups/recipe-app/$(date -u +%Y%m%dT%H%M%SZ)
-sudo systemctl start recipe-app
-```
-
-Check the stop/backup/start exit status and service health before considering
-the backup complete. Keep backup directories off-host and protected: they
-contain the complete private recipe database and images. Retention and
-off-host replication are operator responsibilities.
-
-Restore always targets a **nonexistent** directory and verifies both checksums
-and SQLite integrity before publishing the restored directory:
+Create tokens after startup from the host (never via MCP). Each client or
+purpose can have its own token and label:
 
 ```sh
-sudo systemctl stop recipe-app
-sudo -u recipe-app python3 /opt/recipe-app/scripts/ops.py restore \
-  --backup /var/backups/recipe-app/20261124T120000Z \
-  --destination /var/lib/recipe-app/restore-check
+docker compose exec -T recipes /app/recipe-app token create --label my-client
+docker compose exec -T recipes /app/recipe-app token list
+docker compose exec -T recipes /app/recipe-app token rotate --label my-client
+docker compose exec -T recipes /app/recipe-app token revoke --label my-client
 ```
 
-To recover service data, verify the restored database and content, then make
-the chosen restored paths the configured paths while the service is stopped.
-Do not point a running instance at either the source backup or an in-progress
-restore. The restore command refuses an existing destination rather than
-merging or overwriting it.
+`list` includes stable token IDs. If migrated credentials share a label,
+`--label` refuses to select ambiguously; use `token rotate --id ID` or
+`token revoke --id ID` to manage each credential without transferring drafts.
 
-## Isolated development copy
+Create and rotate print the new `rcp_` secret once; copy it securely to the
+client. It cannot be recovered from the database. Never put secrets in command
+arguments, environment variables, configuration files, logs or chat. List
+shows labels, creation and best-effort last-use timestamps, and status only.
+Last-use updates are best effort, attempted at most once per token per minute
+per server process, with at most one activity write in flight. They may lag or
+be missed during contention. Changes are
+effective immediately without restart. Rotation invalidates the old secret and
+retains its private drafts and cover candidates. Revocation preserves those
+drafts but makes them inaccessible; creating another token does not transfer
+them. Existing tokens and drafts migrate automatically, including orphaned
+drafts, which remain inaccessible. Back up before upgrading.
 
-`dev-copy` creates an isolated instance directory with `recipes.sqlite3` and
-`content/`, using the same verified backup/restore path. The destination must
-not exist; it must be separate from both source paths. Never use the live
-database or content path as a dev destination. Protect and delete copied data
-according to the same privacy policy as production backups.
+Each new request is authenticated against the database, and each message in an
+MCP batch is rechecked immediately before dispatch. Revocation or rotation
+does not cancel a tool already dispatched: it may finish, including writes,
+after the credential changes. If a batch loses authorization between messages,
+the server returns 401 and does not dispatch the remaining messages; earlier
+messages may already have taken effect.
+Publishing a stable GitHub release tagged `vMAJOR.MINOR.PATCH` runs checks and
+builds that same commit to GHCR. When explicitly enabled after provisioning, it
+deploys the resulting digest over restricted SSH. See [release automation](release-automation.md)
+for bootstrap, backup, and recovery. PR and main CI do not build or deploy images.
+For local image verification use `make container-build` (optionally override
+`IMAGE`); this only builds locally.
+Before schema-affecting upgrades, make and verify a consistent backup.
+
+For a derived-data rebuild, stop the service and use the same Compose config
+and mounted data: `docker compose stop recipes`, then
+`docker compose run --rm --no-deps recipes rebuild-derived`, followed by
+`docker compose up -d`. Check command exit status before restarting.
+
+## Backup, restore, and development copies
+
+The scheduled readable-book backup is described in
+[release automation](release-automation.md); there is no borg integration.
+
+### Readable book export and import
+
+With an appropriately mounted export directory, run `recipe-app export --dest
+/export/book`. The destination parent must exist. The command manages only
+paths in its manifest and refuses to overwrite unrelated files. It preserves
+`.git` and other unowned files. The versioned tree contains current published
+and soft-deleted recipes, their current public images, and the ingredient
+registry. It does not contain old revisions, credentials, drafts, private
+images, or ingredient history. Keep the existing `scripts/ops.py` procedure
+below as a fallback until a fresh-instance restore has been verified and the
+VPS cutover completed.
+
+A published cover can retain its `dimg_` reference after its private guard is
+removed on publication. Such a current public image is exported to preserve its
+URL; private guarded candidates and unselected draft images are not exported.
+
+For import, the database path must not exist; the content directory must be
+absent or empty, and both parent directories must exist. The import checks
+hashes, validates references and rebuilds into temporary storage before
+publishing either target. Configure credentials separately after import.
+
+An existing SQLite database is refused even if it appears empty. SQLite can
+have an active WAL reader while permitting a separate process to inspect its
+tables, so an emptiness check cannot prove that replacing its file is safe;
+tokens and other non-book state also make a database non-empty. Stop the app
+and select a **new, nonexistent** database filename and an absent or empty
+content directory. Verify these paths and their parents first; do not remove or
+overwrite an existing database to make the command pass.
+
+For the automated deployment, the one persistent base Compose file gets both
+database and content paths from `/etc/recipes/.env`. To restore, first disable
+release automation and hold `/var/lib/recipes/operations.lock` as described in
+the recovery runbook. Stop the service, then set these two lines in the
+root-owned mode-600 `/etc/recipes/.env` (leave `RECIPES_IMAGE` unchanged):
+
+```dotenv
+RECIPES_DATABASE_PATH=/data/restore.sqlite3
+RECIPES_CONTENT_DIR=/data/restore-content
+```
+
+These paths persist for imports, restarts, and automated deploys. In
+`/etc/recipes`, create this **temporary import-only** `restore.compose.yml`:
+
+```yaml
+services:
+  recipes:
+    volumes:
+      - ./book-export:/restore:ro
+```
+
+Place the verified readable tree at `./book-export/book`, readable by UID 10001. Ensure `./recipes-data` is writable by UID 10001, and that
+`./recipes-data/restore.sqlite3` and its SQLite sidecars do not exist and
+`./recipes-data/restore-content` is absent or empty. With the service stopped,
+use both files only for the import; use the base file alone for every startup:
 
 ```sh
-sudo systemctl stop recipe-app
-sudo -u recipe-app python3 /opt/recipe-app/scripts/ops.py dev-copy \
-  --database /var/lib/recipe-app/recipes.sqlite3 \
-  --content /var/lib/recipe-app/content \
-  --destination /var/lib/recipe-app/dev-copy-$(date -u +%Y%m%dT%H%M%SZ)
-sudo systemctl start recipe-app
+docker compose -f docker-compose.yml stop recipes
+docker compose -f docker-compose.yml --env-file .env config --quiet
+docker compose -f docker-compose.yml --env-file .env -f restore.compose.yml run --rm --no-deps recipes import --src /restore/book
+docker compose -f docker-compose.yml --env-file .env up -d --no-deps --wait recipes
 ```
 
-The copied database has its API-token table cleared, so production credentials
-are not inherited. Start development only with an explicitly separate config,
-bind address, and newly provisioned development token. The command does not
-edit configuration or start the copied app.
-Stopping production is required for a consistent database-plus-files copy.
+Before importing and again before enabling automation, validate the effective
+base configuration without printing its secrets:
 
-## VPS deployment
+```sh
+docker compose -f docker-compose.yml --env-file .env config --format json |
+  python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]["recipes"]; e=s["environment"]; print("database:",e["APP__DATABASE_PATH"],"content:",e["APP__CONTENT_DIR"]); [print("mount:",v.get("source"),"->",v["target"]) for v in s["volumes"]]'
+```
 
-Build the release binary from a reviewed checkout (`cargo build --release -p
-recipe-app`) and install it as `/opt/recipe-app/recipe-app`. Install
-`scripts/ops.py` at `/opt/recipe-app/scripts/ops.py`. Create the service user
-and persistent directory `/var/lib/recipe-app` out-of-band; set ownership to
-that account. Put `config.toml` at `/etc/recipe-app/config.toml`, owned by
-root and readable by the service. Configure persistent paths under
-`/var/lib/recipe-app`, set a loopback bind address, and provision at least one
-`label:secret` API token through the protected environment file. Startup
-applies SQLx migrations automatically. On first install, check service logs
-and `GET /health` before routing traffic.
+Confirm the expected restored paths and `/data` and `/export` mounts, then
+verify the restored book and health. The temporary `/restore` mount is read-only
+and is not part of the ongoing service. Never start with the temporary override
+as the only place where database paths are configured; automation does not use
+it. Keep the prior data and backup intact for recovery.
 
-Install `deploy/recipe-app.service` as `/etc/systemd/system/recipe-app.service`
-and `deploy/nginx-recipe-app.conf.example` as an appropriate site fragment.
-Adapt the TLS certificate paths and hostname to the existing reverse proxy;
-the example assumes TLS termination at nginx and a loopback-only upstream.
-After changes: `systemctl daemon-reload`, enable/start the service, validate
-nginx configuration, and reload nginx using the host's normal change process.
-Do not expose port 3000 publicly. The proxy must preserve normal request bodies
-for image uploads and forward to `/health` for external monitoring.
+The two target paths cannot be published atomically together. The content
+directory is populated first and the database is installed last. A process or
+machine crash during publication can leave content files without a database:
+inspect and clear only that incomplete fresh target before retrying. Export
+stages files and rolls back completed replacements on a returned publication
+error; if rollback itself fails, the error reports a retained private staging
+directory containing `before/` and `plan.json` for manual recovery. Do not
+delete it until the old tree is recovered. After correcting the filesystem
+problem, compare `plan.json` with the destination: restore remaining files
+from `before/` to their matching relative paths, remove only newly created
+paths listed in `new_paths` but not `old_paths`, and restore
+`before/manifest.json` last. Previously restored files may already be absent
+from `before/`; verify the complete tree against the old manifest before
+removing the staging directory. For a failed first export there is no old
+manifest; remove only the listed new paths after checking them.
+Individual file replacements and
+the manifest update are not an atomic group: a crash or forced interruption
+can still leave an inconsistent tree. Restore the prior managed files and
+manifest from a verified Git revision before retrying (or inspect and remove
+only partial managed files after an interrupted first export). Run these commands without concurrent filesystem
+modification of their target paths; the path checks do not defend against a
+hostile process racing them.
+Copying a live SQLite database, especially in WAL mode, is not a consistent
+backup. `scripts/ops.py` remains available on the operator's checkout; it uses
+SQLite's online backup API and includes the content directory. Stop **all**
+writers before backup or dev-copy to keep the database and image files
+consistent with one another. Protect backups off-host; they contain private data.
+For example, after stopping the Compose service and checking it stopped, run
+the existing host script as root (or another identity explicitly authorized to
+traverse and read the UID 10001 data). Root can read the recommended mode-700
+directory without changing its permissions. Use absolute paths and a trusted
+checkout; ensure every parent directory is traversable by the chosen identity.
+Create protected, writable backup and restore parent directories in advance.
+The final backup and restore paths must not already exist:
 
-Inspect service logs with `journalctl -u recipe-app`. Do not enable verbose
-request/header logging or include secrets in diagnostics. Before deploying a
-schema-affecting upgrade, take and verify a backup. After deployment check
-`curl --fail http://127.0.0.1:3000/health`, public pages, and authenticated
-API access. Run `rebuild-derived` only when needed; it reconstructs derived
-ingredient/search state from recipe revisions and the ingredient registry.
+```sh
+sudo install -d -m 700 -o root -g root /secure/backup /secure/restore
+sudo python3 /path/to/trusted/checkout/scripts/ops.py backup \
+  --database /path/to/recipes-data/recipes.sqlite3 \
+  --content /path/to/recipes-data/content --output /secure/backup/new-directory
+sudo python3 /path/to/trusted/checkout/scripts/ops.py restore \
+  --backup /secure/backup/new-directory \
+  --destination /secure/restore/new-directory
+```
+
+Restore verifies checksums and SQLite integrity and refuses an existing
+destination. A root-run restore produces root-owned files; before using the
+restored directory as `/data`, ensure its database, content and directories are
+owned by UID/GID 10001 and writable by that identity, while keeping the data
+private. Adjust ownership only on the verified restored copy, not on the
+backup or a running service. Verify restored data and permissions before using
+it with a stopped service; never merge into live data. Restart with
+`docker compose up -d` and check health. `ops.py dev-copy` similarly requires
+a nonexistent destination and clears copied API tokens. Readable export/import
+(#8) and private Git backup/scheduling (#17) serve different purposes.
 
 ## Verification
 
-The command-level operations test uses temporary SQLite databases and
-filesystem fixtures, including an image referenced only by an old revision.
-From the repository root, run the same commands shown above:
-
-```sh
-python3 scripts/ops.py backup --database "$tmp/live/recipes.sqlite3" \
-  --content "$tmp/live/content" --output "$tmp/backup"
-python3 scripts/ops.py restore --backup "$tmp/backup" --destination "$tmp/restored"
-python3 -m unittest discover -s tests -p 'ops*_test.py' -v
-```
-
-The app-level restore acceptance starts the actual application binary against
-temporary source and restored instances, creates a recipe with old and
-replacement image attachments through the HTTP API, and compares revisions
-and served image bytes after restore:
-
-```sh
-cargo test -p recipe-app --test ops_restore
-```
-
-Both checks use isolated temporary data and have no production-data, VPS, or
-live-MCP dependency. The separate real local MCP release gate has been run;
-see the [Stage 7 live acceptance evidence](../ai-docs/stage7-live-acceptance.md).
+Run `make ci` for formatting, all-target Clippy, Rust workspace tests, and
+Python operations tests. These use isolated fixtures. The real VPS certificate,
+proxy setup, and restoration from its backups require separate operator
+verification.

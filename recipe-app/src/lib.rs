@@ -1,20 +1,21 @@
+pub mod book_archive;
+pub mod book_snapshot;
 pub mod config;
 pub mod cover;
 pub mod database;
+mod mcp;
+mod mcp_http;
 mod pdf;
 mod recipe_web;
 pub mod storage;
+pub mod token;
 
 use axum::{
-    body::Bytes,
-    extract::{
-        rejection::{BytesRejection, JsonRejection},
-        Path, Query, State,
-    },
-    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode},
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
     Json, Router,
 };
 use cooklang::CooklangParser;
@@ -25,7 +26,8 @@ use sqlx::{FromRow, SqlitePool};
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use storage::{FileImageStorage, ImageStorage};
 use subtle::ConstantTimeEq;
@@ -38,6 +40,14 @@ pub(crate) struct RecipeService {
     parser: Arc<CooklangParser>,
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
+    mcp_allowed_origins: Arc<Vec<String>>,
+    public_base_url: Option<reqwest::Url>,
+    token_activity: Arc<TokenActivity>,
+}
+
+struct TokenActivity {
+    last_attempt: Mutex<HashMap<String, Instant>>,
+    writer: Arc<tokio::sync::Semaphore>,
 }
 
 impl RecipeService {
@@ -51,30 +61,17 @@ impl RecipeService {
             parser: Arc::new(CooklangParser::extended()),
             images,
             cover_generator,
+            mcp_allowed_origins: Arc::new(Vec::new()),
+            public_base_url: None,
+            token_activity: Arc::new(TokenActivity {
+                last_attempt: Mutex::new(HashMap::new()),
+                writer: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
         }
     }
 
     pub(crate) fn parse_body(&self, body: &str) -> Result<Vec<String>, ApiError> {
         validate_body(&self.parser, body)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ApiToken {
-    pub label: String,
-    pub secret: String,
-}
-
-impl ApiToken {
-    pub fn from_config(value: &str) -> Result<Self, &'static str> {
-        let (label, secret) = value.split_once(':').ok_or("token must be label:secret")?;
-        if label.trim().is_empty() || secret.is_empty() {
-            return Err("token must have a non-empty label and secret");
-        }
-        Ok(Self {
-            label: label.trim().to_owned(),
-            secret: secret.to_owned(),
-        })
     }
 }
 
@@ -91,45 +88,73 @@ pub fn app_with_storage_and_cover_generator(
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
 ) -> Router {
-    api_router(pool, images, cover_generator)
+    app_with_mcp_origins(pool, images, cover_generator, Vec::new())
 }
 
-pub async fn configure_tokens(pool: &SqlitePool, tokens: &[String]) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM api_tokens")
-        .execute(&mut *tx)
-        .await?;
-    for configured in tokens {
-        let token = ApiToken::from_config(configured)
-            .map_err(|error| sqlx::Error::Protocol(error.to_owned()))?;
-        sqlx::query("INSERT INTO api_tokens(token_hash, label) VALUES (?, ?)")
-            .bind(token_hash(&token.secret))
-            .bind(token.label)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await
-}
-
-fn api_router(
+pub fn app_with_mcp_origins(
     pool: SqlitePool,
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
+    allowed_origins: Vec<String>,
 ) -> Router {
-    let state = RecipeService::new(pool, images, cover_generator);
+    app_with_public_base_url(pool, images, cover_generator, allowed_origins, None)
+}
+
+pub fn app_with_public_base_url(
+    pool: SqlitePool,
+    images: Arc<dyn ImageStorage>,
+    cover_generator: Option<Arc<Generator>>,
+    allowed_origins: Vec<String>,
+    public_base_url: Option<reqwest::Url>,
+) -> Router {
+    app_router(
+        pool,
+        images,
+        cover_generator,
+        allowed_origins,
+        public_base_url,
+    )
+}
+
+pub async fn configure_tokens(pool: &SqlitePool, tokens: &[String]) -> Result<(), sqlx::Error> {
+    for configured in tokens {
+        let (label, secret) = configured
+            .split_once(':')
+            .ok_or_else(|| sqlx::Error::Protocol("invalid token".into()))?;
+        sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES(?,?,?,?)")
+            .bind(token_hash(secret))
+            .bind(label)
+            .bind(Uuid::new_v4().to_string())
+            .bind(now())
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+fn app_router(
+    pool: SqlitePool,
+    images: Arc<dyn ImageStorage>,
+    cover_generator: Option<Arc<Generator>>,
+    allowed_origins: Vec<String>,
+    public_base_url: Option<reqwest::Url>,
+) -> Router {
+    let mut state = RecipeService::new(pool, images, cover_generator);
+    state.mcp_allowed_origins = Arc::new(allowed_origins);
+    state.public_base_url = public_base_url;
+    let mcp_router = Router::new()
+        .route(
+            "/mcp",
+            post(mcp_http::post).options(|| async { StatusCode::NO_CONTENT }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            state.mcp_allowed_origins.clone(),
+            mcp_http::check_origin,
+        ));
     Router::new()
+        .merge(mcp_router)
         .route("/health", get(health))
-        .route("/api/v1/openapi.yaml", get(openapi))
-        .route("/api/v1/guidelines", get(guidelines))
-        .route("/api/v1/drafts", get(list_drafts).post(save_draft))
-        .route("/api/v1/drafts/:id", get(get_draft).delete(discard_draft))
-        .route("/api/v1/drafts/:id/publish", post(publish_draft))
-        .route("/api/v1/drafts/:id/cover", post(generate_draft_cover))
-        .route("/api/v1/drafts/:id/covers/:image_ref", get(get_draft_cover))
-        .route("/api/v1/recipes", get(list_recipes).post(create_recipe))
-        .route("/api/v1/recipes/:id/scaled", get(scaled_recipe))
-        .route("/api/v1/recipes/:id/pdf", get(api_recipe_pdf))
-        .route("/api/v1/recipes/validate", post(validate_recipe))
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
         .route("/ingredients", get(public_ingredients))
@@ -137,37 +162,7 @@ fn api_router(
         .route("/assets/Lora.ttf", get(public_font))
         .route("/tags/:tag", get(public_tag))
         .route("/recipes/:id", get(public_recipe))
-        .route("/api/v1/search", get(search_recipes))
-        .route("/api/v1/images", post(upload_image))
         .route("/images/:ref", get(get_image))
-        .route(
-            "/api/v1/recipes/:id/image",
-            post(attach_image).delete(detach_image),
-        )
-        .route("/api/v1/recipes/:id/cover", post(generate_recipe_cover))
-        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
-        .route("/api/v1/tags", get(list_tags))
-        .route("/api/v1/ingredients", get(list_ingredients))
-        .route(
-            "/api/v1/ingredients/:id",
-            get(get_ingredient).put(rename_ingredient),
-        )
-        .route("/api/v1/ingredients/:id/aliases", post(add_alias))
-        .route(
-            "/api/v1/ingredients/:id/aliases/:alias",
-            delete(remove_alias),
-        )
-        .route("/api/v1/ingredients/:id/merge", post(merge_ingredient))
-        .route(
-            "/api/v1/recipes/:id",
-            get(get_recipe).put(update_recipe).delete(delete_recipe),
-        )
-        .route("/api/v1/recipes/:id/restore", post(restore_recipe))
-        .route("/api/v1/recipes/:id/revisions", get(list_revisions))
-        .route(
-            "/api/v1/recipes/:id/revisions/:revision",
-            get(get_revision).post(restore_revision),
-        )
         .layer(middleware::from_fn(log_request))
         .with_state(state)
 }
@@ -180,10 +175,14 @@ async fn log_request(request: axum::extract::Request, next: middleware::Next) ->
 #[derive(Serialize)]
 struct Health {
     status: &'static str,
+    version: &'static str,
 }
 
 async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
+    Json(Health {
+        status: "ok",
+        version: option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -228,8 +227,6 @@ impl IntoResponse for ApiError {
             "unauthorized" => StatusCode::UNAUTHORIZED,
             "not_found" => StatusCode::NOT_FOUND,
             "conflict" => StatusCode::CONFLICT,
-            "payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_json" => StatusCode::BAD_REQUEST,
             "cooklang_invalid"
             | "cooklang_metadata_forbidden"
             | "invalid_request"
@@ -241,54 +238,86 @@ impl IntoResponse for ApiError {
     }
 }
 
-impl From<JsonRejection> for ApiError {
-    fn from(_: JsonRejection) -> Self {
-        Self::new(
-            "invalid_json",
-            "The request body must be valid JSON matching the endpoint schema",
-        )
-    }
-}
-
 fn token_hash(secret: &str) -> String {
     format!("{:x}", Sha256::digest(secret.as_bytes()))
 }
 
-async fn authorize(state: &RecipeService, headers: &HeaderMap) -> Result<String, ApiError> {
-    authorize_identity(state, headers)
-        .await
-        .map(|(label, _)| label)
+struct CallerIdentity {
+    label: String,
+    token_id: String,
+    token_hash: String,
 }
 
-async fn authorize_identity(
-    state: &RecipeService,
-    headers: &HeaderMap,
-) -> Result<(String, String), ApiError> {
-    let value = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::new("unauthorized", "A bearer token is required"))?;
+async fn authorize_secret(state: &RecipeService, value: &str) -> Result<CallerIdentity, ApiError> {
     let candidate = token_hash(value);
-    let rows = sqlx::query_as::<_, TokenRow>("SELECT token_hash, label FROM api_tokens")
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal_error)?;
-    let mut matched_label = None;
+    let rows = sqlx::query_as::<_, TokenRow>(
+        "SELECT token_hash, label, id FROM api_tokens WHERE revoked=0",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut matched = None;
     for row in rows {
         if row.token_hash.as_bytes().ct_eq(candidate.as_bytes()).into() {
-            matched_label = Some(row.label);
+            matched = Some(row);
         }
     }
-    matched_label
-        .map(|label| (label, candidate))
-        .ok_or_else(|| ApiError::new("unauthorized", "The bearer token is invalid"))
+    let row =
+        matched.ok_or_else(|| ApiError::new("unauthorized", "The bearer token is invalid"))?;
+    // Last-use bookkeeping must not turn read-only requests into SQLite
+    // writers. It is best effort and checks the hash again after rotation.
+    record_token_activity(state, &row.id, &candidate);
+    Ok(CallerIdentity {
+        label: row.label,
+        token_id: row.id,
+        token_hash: candidate,
+    })
+}
+
+fn record_token_activity(state: &RecipeService, id: &str, hash: &str) {
+    let Ok(permit) = state.token_activity.writer.clone().try_acquire_owned() else {
+        return;
+    };
+    let mut attempts = state.token_activity.last_attempt.lock().unwrap();
+    let instant = Instant::now();
+    attempts.retain(|_, previous| instant.duration_since(*previous) < Duration::from_secs(60));
+    if attempts.contains_key(id) || attempts.len() >= 1024 {
+        return;
+    }
+    attempts.insert(id.to_owned(), instant);
+    drop(attempts);
+    let pool = state.pool.clone();
+    let id = id.to_owned();
+    let hash = hash.to_owned();
+    let timestamp = now();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = sqlx::query(
+            "UPDATE api_tokens SET last_used_at=? WHERE id=? AND token_hash=? AND revoked=0 AND (last_used_at IS NULL OR last_used_at < ?)",
+        )
+        .bind(&timestamp).bind(id).bind(hash).bind(&timestamp).execute(&pool).await;
+    });
+}
+
+async fn caller_is_active(
+    state: &RecipeService,
+    caller: &CallerIdentity,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE id=? AND token_hash=? AND revoked=0)",
+    )
+    .bind(&caller.token_id)
+    .bind(&caller.token_hash)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)
 }
 
 #[derive(FromRow)]
 struct TokenRow {
     token_hash: String,
     label: String,
+    id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,8 +366,6 @@ pub struct RecipeWrite {
     #[serde(default)]
     pub notes: Option<String>,
     pub body: String,
-    #[serde(default)]
-    pub base_revision: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -446,12 +473,11 @@ impl RevisionRow {
 const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label, r.title, r.description, r.servings, r.tags, r.source_url, r.notes, r.body, r.deleted, r.image_ref";
 
 async fn save_draft(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-    request: Result<Json<DraftWrite>, JsonRejection>,
-) -> Result<(StatusCode, Json<DraftDocument>), ApiError> {
-    let (_, owner_id) = authorize_identity(&state, &headers).await?;
-    let Json(mut write) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    mut write: DraftWrite,
+) -> Result<DraftDocument, ApiError> {
+    let owner_id = &caller.token_id;
     if !write.document.is_object() {
         return Err(ApiError::new(
             "invalid_request",
@@ -463,10 +489,10 @@ async fn save_draft(
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     if let Some(expected) = write.expected_revision {
         let locked = sqlx::query(
-            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_hash=? AND revision=?",
+            "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
         )
         .bind(&id)
-        .bind(&owner_id)
+        .bind(owner_id)
         .bind(expected)
         .execute(&mut *tx)
         .await
@@ -486,8 +512,8 @@ async fn save_draft(
                 .execute(&mut *tx)
                 .await
         } else {
-            sqlx::query("UPDATE api_tokens SET label=label WHERE token_hash=?")
-                .bind(&owner_id)
+            sqlx::query("UPDATE api_tokens SET label=label WHERE id=? AND revoked=0")
+                .bind(owner_id)
                 .execute(&mut *tx)
                 .await
         }
@@ -497,11 +523,10 @@ async fn save_draft(
         }
     }
     let existing = sqlx::query_as::<_, DraftRow>(
-        "SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_hash=?",
+        "SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?",
     )
-    .bind(&id).bind(&owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?;
-    let (revision, base_recipe, base_revision, document, status) = if let Some(existing) = existing
-    {
+    .bind(&id).bind(owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?;
+    let (revision, base_recipe, base_revision, document) = if let Some(existing) = existing {
         let expected = write.expected_revision.ok_or_else(|| {
             ApiError::new(
                 "invalid_request",
@@ -525,7 +550,6 @@ async fn save_draft(
             existing.base_recipe_id,
             existing.base_revision_id,
             write.document,
-            StatusCode::OK,
         )
     } else {
         if write.expected_revision.is_some() {
@@ -554,69 +578,55 @@ async fn save_draft(
         } else {
             (None, None)
         };
-        (
-            1,
-            base_recipe,
-            base_revision,
-            write.document,
-            StatusCode::CREATED,
-        )
+        (1, base_recipe, base_revision, write.document)
     };
     let encoded = serde_json::to_string(&document).map_err(internal_error)?;
-    let saved = sqlx::query("INSERT INTO recipe_drafts(id,owner_token_hash,revision,base_recipe_id,base_revision_id,document,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, document=excluded.document, updated_at=excluded.updated_at WHERE owner_token_hash=excluded.owner_token_hash AND revision=?")
-        .bind(&id).bind(&owner_id).bind(revision).bind(&base_recipe).bind(&base_revision).bind(encoded).bind(&timestamp).bind(&timestamp)
+    let saved = sqlx::query("INSERT INTO recipe_drafts(id,owner_token_id,revision,base_recipe_id,base_revision_id,document,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, document=excluded.document, updated_at=excluded.updated_at WHERE owner_token_id=excluded.owner_token_id AND revision=?")
+        .bind(&id).bind(owner_id).bind(revision).bind(&base_recipe).bind(&base_revision).bind(encoded).bind(&timestamp).bind(&timestamp)
         .bind(revision - 1)
         .execute(&mut *tx).await.map_err(internal_error)?;
     if saved.rows_affected() == 0 {
         return Err(ApiError::new("conflict", "Draft ID is already in use"));
     }
     tx.commit().await.map_err(internal_error)?;
-    Ok((
-        status,
-        Json(DraftDocument {
-            id,
-            revision,
-            base_recipe_id: base_recipe,
-            base_revision,
-            document,
-            updated_at: timestamp,
-        }),
-    ))
+    Ok(DraftDocument {
+        id,
+        revision,
+        base_recipe_id: base_recipe,
+        base_revision,
+        document,
+        updated_at: timestamp,
+    })
 }
 
 async fn get_draft(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<DraftDocument>, ApiError> {
-    let (_, owner_id) = authorize_identity(&state, &headers).await?;
-    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_hash=?")
-        .bind(id).bind(owner_id).fetch_optional(&state.pool).await.map_err(internal_error)?
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+) -> Result<DraftDocument, ApiError> {
+    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
+        .bind(id).bind(&caller.token_id).fetch_optional(&state.pool).await.map_err(internal_error)?
         .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
-    Ok(Json(row.document()?))
+    row.document()
 }
 
 async fn list_drafts(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<DraftDocument>>, ApiError> {
-    let (_, owner_id) = authorize_identity(&state, &headers).await?;
-    let rows = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE owner_token_hash=? ORDER BY updated_at,id")
-        .bind(owner_id).fetch_all(&state.pool).await.map_err(internal_error)?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+) -> Result<Vec<DraftDocument>, ApiError> {
+    let rows = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE owner_token_id=? ORDER BY updated_at,id")
+        .bind(&caller.token_id).fetch_all(&state.pool).await.map_err(internal_error)?;
     rows.into_iter()
         .map(|row| row.document())
         .collect::<Result<Vec<_>, _>>()
-        .map(Json)
 }
 
 async fn discard_draft(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<ExpectedDraftRevision>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let (_, owner_id) = authorize_identity(&state, &headers).await?;
-    let Json(revision) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    revision: ExpectedDraftRevision,
+) -> Result<(), ApiError> {
     if revision.expected_revision <= 0 {
         return Err(ApiError::new(
             "invalid_request",
@@ -624,9 +634,9 @@ async fn discard_draft(
         ));
     }
     let result =
-        sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_hash=? AND revision=?")
+        sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
             .bind(id)
-            .bind(owner_id)
+            .bind(&caller.token_id)
             .bind(revision.expected_revision)
             .execute(&state.pool)
             .await
@@ -637,17 +647,17 @@ async fn discard_draft(
             "Draft not found or revision changed",
         ));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn publish_draft(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<DraftRevision>, JsonRejection>,
-) -> Result<(StatusCode, Json<SaveResult>), ApiError> {
-    let (author, owner_id) = authorize_identity(&state, &headers).await?;
-    let Json(expected) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    expected: DraftRevision,
+) -> Result<SaveResult, ApiError> {
+    let owner_id = &caller.token_id;
+    let author = &caller.label;
     if expected.expected_revision <= 0 {
         return Err(ApiError::new(
             "invalid_request",
@@ -658,10 +668,10 @@ async fn publish_draft(
     // Acquire SQLite's write lock before reading so concurrent publishers serialize
     // instead of both opening deferred read transactions and failing lock upgrade.
     let locked = sqlx::query(
-        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_hash=? AND revision=?",
+        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
     )
-    .bind(&id)
-    .bind(&owner_id)
+    .bind(id)
+    .bind(owner_id)
     .bind(expected.expected_revision)
     .execute(&mut *tx)
     .await
@@ -672,8 +682,8 @@ async fn publish_draft(
             "Draft not found or revision changed",
         ));
     }
-    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_hash=?")
-        .bind(&id).bind(&owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?
+    let row = sqlx::query_as::<_, DraftRow>("SELECT id,revision,base_recipe_id,base_revision_id,document,updated_at FROM recipe_drafts WHERE id=? AND owner_token_id=?")
+        .bind(id).bind(owner_id).fetch_optional(&mut *tx).await.map_err(internal_error)?
         .ok_or_else(|| ApiError::new("not_found", "Draft not found"))?;
     if row.revision != expected.expected_revision {
         return Err(ApiError::new("conflict", "The draft changed"));
@@ -712,11 +722,11 @@ async fn publish_draft(
     let warnings = state.parse_body(&write.body)?;
     if let Some(reference) = expected.image_ref.as_deref() {
         let candidate: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_hash=? AND draft_revision=?",
+            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=? AND draft_revision=?",
         )
         .bind(reference)
-        .bind(&id)
-        .bind(&owner_id)
+        .bind(id)
+        .bind(owner_id)
         .bind(expected.expected_revision)
         .fetch_optional(&mut *tx)
         .await
@@ -777,7 +787,7 @@ async fn publish_draft(
         &revision_id,
         &recipe_id,
         &now(),
-        &author,
+        author,
         &write,
         false,
         image_ref.as_deref(),
@@ -790,10 +800,10 @@ async fn publish_draft(
             .await
             .map_err(internal_error)?;
     }
-    derive_revision(&mut tx, &revision_id, &write.body, &author).await?;
-    sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_hash=? AND revision=?")
-        .bind(&id)
-        .bind(&owner_id)
+    derive_revision(&mut tx, &revision_id, &write.body, author).await?;
+    sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
+        .bind(id)
+        .bind(owner_id)
         .bind(expected.expected_revision)
         .execute(&mut *tx)
         .await
@@ -802,174 +812,20 @@ async fn publish_draft(
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
         .await?
         .document();
-    Ok((StatusCode::OK, Json(SaveResult { recipe, warnings })))
-}
-
-async fn create_recipe(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-    request: Result<Json<RecipeWrite>, JsonRejection>,
-) -> Result<(StatusCode, Json<SaveResult>), ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(write) = request?;
-    let warnings = state.parse_body(&write.body)?;
-    validate_write(&write)?;
-    let id = new_id("rcp");
-    let revision_id = new_id("rev");
-    let created_at = now();
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    sqlx::query("INSERT INTO recipes(id, current_revision_id) VALUES (?, ?)")
-        .bind(&id)
-        .bind(&revision_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal_error)?;
-    insert_revision(
-        &mut tx,
-        &revision_id,
-        &id,
-        &created_at,
-        &author,
-        &write,
-        false,
-        None,
-    )
-    .await?;
-    derive_revision(&mut tx, &revision_id, &write.body, &author).await?;
-    tx.commit().await.map_err(internal_error)?;
-    let recipe = fetch_revision(&state.pool, &id, &revision_id)
-        .await?
-        .document();
-    Ok((StatusCode::CREATED, Json(SaveResult { recipe, warnings })))
-}
-
-async fn update_recipe(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<RecipeWrite>, JsonRejection>,
-) -> Result<Json<SaveResult>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(write) = request?;
-    let base = write
-        .base_revision
-        .as_deref()
-        .ok_or_else(|| ApiError::new("invalid_request", "base_revision is required for updates"))?;
-    ensure_current_base(&state.pool, &id, base).await?;
-    let current = fetch_revision(&state.pool, &id, base).await?;
-    let image_ref = current.image_ref.clone();
-    let revision_id = new_id("rev");
-    let created_at = now();
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let result = sqlx::query(
-        "UPDATE recipes SET current_revision_id = ? WHERE id = ? AND current_revision_id = ? AND deleted = 0",
-    )
-    .bind(&revision_id)
-    .bind(&id)
-    .bind(base)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal_error)?;
-    if result.rows_affected() == 0 {
-        tx.rollback().await.map_err(internal_error)?;
-        return Err(conflict_error(
-            &state.pool,
-            &id,
-            "The recipe changed, was deleted, or does not exist",
-        )
-        .await?);
-    }
-    if let Err(error) = validate_write(&write) {
-        tx.rollback().await.map_err(internal_error)?;
-        return Err(error);
-    }
-    let warnings = match state.parse_body(&write.body) {
-        Ok(warnings) => warnings,
-        Err(error) => {
-            tx.rollback().await.map_err(internal_error)?;
-            return Err(error);
-        }
-    };
-    insert_revision(
-        &mut tx,
-        &revision_id,
-        &id,
-        &created_at,
-        &author,
-        &write,
-        false,
-        image_ref.as_deref(),
-    )
-    .await?;
-    derive_revision(&mut tx, &revision_id, &write.body, &author).await?;
-    tx.commit().await.map_err(internal_error)?;
-    let recipe = fetch_revision(&state.pool, &id, &revision_id)
-        .await?
-        .document();
-    Ok(Json(SaveResult { recipe, warnings }))
-}
-
-async fn delete_recipe(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<BaseRevision>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
-    append_state_revision(&state, &id, &request.base_revision, &author, true, None)
-        .await
-        .map(Json)
-}
-
-#[derive(Deserialize)]
-struct BaseRevision {
-    base_revision: String,
-}
-
-async fn restore_recipe(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<BaseRevision>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
-    append_state_revision(&state, &id, &request.base_revision, &author, false, None)
-        .await
-        .map(Json)
-}
-
-async fn restore_revision(
-    State(state): State<RecipeService>,
-    Path((id, revision)): Path<(String, String)>,
-    headers: HeaderMap,
-    request: Result<Json<BaseRevision>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
-    append_state_revision(
-        &state,
-        &id,
-        &request.base_revision,
-        &author,
-        false,
-        Some(revision),
-    )
-    .await
-    .map(Json)
+    Ok(SaveResult { recipe, warnings })
 }
 
 async fn append_state_revision(
     state: &RecipeService,
+    caller: &CallerIdentity,
     id: &str,
     base: &str,
-    author: &str,
     deleted: bool,
-    restore: Option<String>,
+    restore: Option<&str>,
 ) -> Result<RecipeDocument, ApiError> {
+    let author = &caller.label;
     let source = if let Some(revision) = restore {
-        fetch_revision(&state.pool, id, &revision).await?
+        fetch_revision(&state.pool, id, revision).await?
     } else {
         fetch_current(&state.pool, id).await?
     };
@@ -985,7 +841,7 @@ async fn append_state_revision(
         tx.rollback().await.map_err(internal_error)?;
         return Err(conflict_error(&state.pool, id, "The recipe changed or does not exist").await?);
     }
-    let mut write = RecipeWrite {
+    let write = RecipeWrite {
         title: source.title,
         description: source.description,
         servings: source.servings as u32,
@@ -993,7 +849,6 @@ async fn append_state_revision(
         source_url: source.source_url,
         notes: source.notes,
         body: source.body,
-        base_revision: None,
     };
     insert_revision(
         &mut tx,
@@ -1015,33 +870,23 @@ async fn append_state_revision(
     )
     .await?;
     tx.commit().await.map_err(internal_error)?;
-    write.base_revision = None;
     Ok(fetch_revision(&state.pool, id, &revision_id)
         .await?
         .document())
 }
 
-async fn list_recipes(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<RecipeDocument>>, ApiError> {
-    authorize(&state, &headers).await?;
+async fn list_recipes(state: &RecipeService) -> Result<Vec<RecipeDocument>, ApiError> {
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id = r.id WHERE p.deleted = 0 ORDER BY r.title COLLATE NOCASE");
     let rows = sqlx::query_as::<_, RevisionRow>(&query)
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(Json(rows.into_iter().map(RevisionRow::document).collect()))
+    Ok(rows.into_iter().map(RevisionRow::document).collect())
 }
 
-async fn get_recipe(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    authorize(&state, &headers).await?;
-    let row = fetch_current(&state.pool, &id).await?;
-    Ok(Json(row.document()))
+async fn get_recipe(state: &RecipeService, id: &str) -> Result<RecipeDocument, ApiError> {
+    let row = fetch_current(&state.pool, id).await?;
+    Ok(row.document())
 }
 
 #[derive(Deserialize)]
@@ -1370,36 +1215,6 @@ fn format_quantity_number(number: &cooklang::quantity::Number) -> String {
     fraction.map_or_else(|| value.to_string(), |fraction| fraction.to_string())
 }
 
-async fn scaled_recipe(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(query): Query<ServingQuery>,
-) -> Result<Json<ScaledRecipe>, ApiError> {
-    authorize(&state, &headers).await?;
-    let row = fetch_current(&state.pool, &id).await?;
-    if row.deleted != 0 {
-        return Err(ApiError::new("not_found", "Recipe not found"));
-    }
-    let target = query.servings.unwrap_or(row.servings as u32);
-    Ok(Json(scaled_view(&state, &row, target)?))
-}
-
-async fn api_recipe_pdf(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(query): Query<ServingQuery>,
-) -> Result<Response, ApiError> {
-    authorize(&state, &headers).await?;
-    let row = fetch_current(&state.pool, &id).await?;
-    if row.deleted != 0 {
-        return Err(ApiError::new("not_found", "Recipe not found"));
-    }
-    let target = query.servings.unwrap_or(row.servings as u32);
-    render_pdf_response(&state, scaled_view(&state, &row, target)?).await
-}
-
 async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
@@ -1458,12 +1273,9 @@ struct ValidationRequest {
 }
 
 async fn validate_recipe(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-    request: Result<Json<ValidationRequest>, JsonRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    authorize(&state, &headers).await?;
-    let Json(request) = request?;
+    state: &RecipeService,
+    request: ValidationRequest,
+) -> Result<serde_json::Value, ApiError> {
     let warnings = state.parse_body(&request.body)?;
     let write = RecipeWrite {
         title: request.title.clone(),
@@ -1473,7 +1285,6 @@ async fn validate_recipe(
         source_url: request.source_url.clone(),
         notes: request.notes.clone(),
         body: request.body.clone(),
-        base_revision: None,
     };
     validate_write(&write)?;
     if let Some(image_ref) = request.image_ref.as_deref() {
@@ -1517,7 +1328,7 @@ async fn validate_recipe(
         deleted: 0,
         image_ref: request.image_ref,
     };
-    let view = scaled_view(&state, &row, target)?;
+    let view = scaled_view(state, &row, target)?;
     let parsed = view
         .ingredients
         .iter()
@@ -1543,7 +1354,7 @@ async fn validate_recipe(
         Err(pdf::RenderError::DoesNotFit { .. }) => (false, None, "does_not_fit"),
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
     };
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "ingredients": parsed,
         "resolutions": resolutions,
         "warnings": warnings,
@@ -1553,7 +1364,7 @@ async fn validate_recipe(
             "status": status,
             "minimum_font_size_pt": 8
         }
-    })))
+    }))
 }
 
 fn escape_html(value: &str) -> String {
@@ -1877,63 +1688,28 @@ async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError
         .fetch_all(&state.pool).await.map_err(internal_error)
 }
 
-async fn list_revisions(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<RecipeDocument>>, ApiError> {
-    authorize(&state, &headers).await?;
+async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? ORDER BY r.created_at, r.id");
     let rows = sqlx::query_as::<_, RevisionRow>(&query)
-        .bind(&id)
+        .bind(id)
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)?;
     if rows.is_empty() {
         return Err(ApiError::new("not_found", "Recipe not found"));
     }
-    Ok(Json(rows.into_iter().map(RevisionRow::document).collect()))
+    Ok(rows.into_iter().map(RevisionRow::document).collect())
 }
 
 async fn get_revision(
-    State(state): State<RecipeService>,
-    Path((id, revision)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    authorize(&state, &headers).await?;
-    Ok(Json(
-        fetch_revision(&state.pool, &id, &revision)
-            .await?
-            .document(),
-    ))
+    state: &RecipeService,
+    id: &str,
+    revision: &str,
+) -> Result<RecipeDocument, ApiError> {
+    Ok(fetch_revision(&state.pool, id, revision).await?.document())
 }
 
-async fn guidelines(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
-    authorize(&state, &headers).await?;
-    Ok((
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/markdown; charset=utf-8",
-        )],
-        include_str!("../guidelines/recipe-writing.md"),
-    ))
-}
-
-async fn openapi() -> impl IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/yaml")],
-        include_str!("../../openapi.yaml"),
-    )
-}
-
-#[derive(Serialize)]
-struct UploadedImage {
-    r#ref: String,
-    url: String,
-}
+const RECIPE_GUIDELINES: &str = include_str!("../guidelines/recipe-writing.md");
 
 #[derive(Deserialize)]
 struct GenerateDraftCover {
@@ -1944,7 +1720,6 @@ struct GenerateDraftCover {
 #[derive(Serialize)]
 struct DraftCoverCandidate {
     image_ref: String,
-    preview_url: String,
 }
 
 #[derive(Deserialize)]
@@ -1956,13 +1731,12 @@ struct GenerateRecipeCover {
 }
 
 async fn generate_draft_cover(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<GenerateDraftCover>, JsonRejection>,
-) -> Result<(StatusCode, Json<DraftCoverCandidate>), ApiError> {
-    let (_, owner) = authorize_identity(&state, &headers).await?;
-    let Json(request) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    request: GenerateDraftCover,
+) -> Result<DraftCoverCandidate, ApiError> {
+    let owner = &caller.token_id;
     if request.expected_revision <= 0 {
         return Err(ApiError::new(
             "invalid_request",
@@ -1974,9 +1748,9 @@ async fn generate_draft_cover(
         .as_ref()
         .ok_or_else(|| ApiError::new("invalid_request", "Cover generation is not configured"))?;
     let exists: Option<i64> =
-        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_hash=?")
-            .bind(&id)
-            .bind(&owner)
+        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?")
+            .bind(id)
+            .bind(owner)
             .fetch_optional(&state.pool)
             .await
             .map_err(internal_error)?;
@@ -1999,8 +1773,15 @@ async fn generate_draft_cover(
     // Commit the private guard before writing to shared storage. This durable guard
     // survives either a failed file write or a later candidate-row failure.
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query("UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_hash=? AND revision=?")
-        .bind(&id).bind(&owner).bind(request.expected_revision).execute(&mut *tx).await.map_err(internal_error)?;
+    let locked = sqlx::query(
+        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(request.expected_revision)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
     if locked.rows_affected() == 0 {
         return Err(ApiError::new(
             "conflict",
@@ -2019,36 +1800,40 @@ async fn generate_draft_cover(
         .map_err(internal_error)?;
     // Recheck after I/O; a changed/deleted draft leaves only a guarded orphan.
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
-    let locked = sqlx::query("UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_hash=? AND revision=?")
-        .bind(&id).bind(&owner).bind(request.expected_revision).execute(&mut *tx).await.map_err(internal_error)?;
+    let locked = sqlx::query(
+        "UPDATE recipe_drafts SET revision=revision WHERE id=? AND owner_token_id=? AND revision=?",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(request.expected_revision)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
     if locked.rows_affected() == 0 {
         return Err(ApiError::new(
             "conflict",
             "The draft changed during cover generation",
         ));
     }
-    sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_hash,draft_revision,created_at) VALUES(?,?,?,?,?)")
-        .bind(&reference).bind(&id).bind(&owner).bind(request.expected_revision).bind(now())
+    sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
+        .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
         .execute(&mut *tx).await.map_err(internal_error)?;
     tx.commit().await.map_err(internal_error)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(DraftCoverCandidate {
-            image_ref: reference.clone(),
-            preview_url: format!("/api/v1/drafts/{id}/covers/{reference}"),
-        }),
-    ))
+    Ok(DraftCoverCandidate {
+        image_ref: reference,
+    })
 }
 
 async fn get_draft_cover(
-    State(state): State<RecipeService>,
-    Path((id, reference)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let (_, owner) = authorize_identity(&state, &headers).await?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    reference: &str,
+) -> Result<Vec<u8>, ApiError> {
+    let owner = &caller.token_id;
     let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT owner_token_hash,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
-    ).bind(&reference).bind(&id).fetch_optional(&state.pool).await.map_err(internal_error)?;
+        "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
+    ).bind(reference).bind(id).fetch_optional(&state.pool).await.map_err(internal_error)?;
     let Some((candidate_owner, candidate_revision)) = row else {
         return Err(ApiError::new(
             "not_found",
@@ -2056,35 +1841,39 @@ async fn get_draft_cover(
         ));
     };
     let current_revision: Option<i64> =
-        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_hash=?")
-            .bind(&id)
-            .bind(&owner)
+        sqlx::query_scalar("SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?")
+            .bind(id)
+            .bind(owner)
             .fetch_optional(&state.pool)
             .await
             .map_err(internal_error)?;
-    if candidate_owner != owner || current_revision != Some(candidate_revision) {
+    if candidate_owner != *owner || current_revision != Some(candidate_revision) {
         return Err(ApiError::new(
             "not_found",
             "Draft cover candidate not found",
         ));
     }
-    private_image_response(&state, &reference)
+    state.images.get(reference).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ApiError::new("not_found", "Image not found")
+        } else {
+            internal_error(error)
+        }
+    })
 }
 
 async fn generate_recipe_cover(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<GenerateRecipeCover>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    request: GenerateRecipeCover,
+) -> Result<RecipeDocument, ApiError> {
     let generator = state
         .cover_generator
         .as_ref()
         .ok_or_else(|| ApiError::new("invalid_request", "Cover generation is not configured"))?;
-    let current = fetch_revision(&state.pool, &id, &request.base_revision).await?;
-    ensure_current_base(&state.pool, &id, &request.base_revision).await?;
+    let current = fetch_revision(&state.pool, id, &request.base_revision).await?;
+    ensure_current_base(&state.pool, id, &request.base_revision).await?;
     if current.image_ref.is_some() && !request.replace {
         return Err(ApiError::new(
             "conflict",
@@ -2109,36 +1898,10 @@ async fn generate_recipe_cover(
         .images
         .put(&reference, &safe)
         .map_err(internal_error)?;
-    append_image_revision(
-        &state,
-        &id,
-        &request.base_revision,
-        Some(&reference),
-        &author,
-    )
-    .await
-    .map(Json)
+    append_image_revision(state, caller, id, &request.base_revision, Some(&reference)).await
 }
 
-fn private_image_response(state: &RecipeService, reference: &str) -> Result<Response, ApiError> {
-    let bytes = state.images.get(reference).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            ApiError::new("not_found", "Image not found")
-        } else {
-            internal_error(error)
-        }
-    })?;
-    let mut response = bytes.into_response();
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("image/jpeg"),
-    );
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    Ok(response)
-}
+const GENERATED_COVER_MIME: &str = "image/jpeg";
 
 fn normalize_generated_image(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
@@ -2174,19 +1937,10 @@ fn normalize_generated_image(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     Ok(output.into_inner())
 }
 
-async fn upload_image(
-    State(state): State<RecipeService>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Result<(StatusCode, Json<UploadedImage>), ApiError> {
-    authorize(&state, &headers).await?;
-    let body = body.map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            ApiError::new("payload_too_large", "Image upload exceeds the 10 MiB limit")
-        } else {
-            ApiError::new("invalid_image", "Image request body could not be read")
-        }
-    })?;
+// Retain upload validation coverage as a test-only seam until upload support is
+// designed separately; it is not exposed by MCP or the web application.
+#[cfg(test)]
+fn normalize_uploaded_image(content_type: &str, body: &[u8]) -> Result<Vec<u8>, ApiError> {
     const MAX_UPLOAD: usize = 10 * 1024 * 1024;
     if body.is_empty() || body.len() > MAX_UPLOAD {
         return Err(ApiError::new(
@@ -2194,10 +1948,6 @@ async fn upload_image(
             "Image must be non-empty and no larger than 10 MiB",
         ));
     }
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
     if !matches!(
         content_type.split(';').next().unwrap_or("").trim(),
         "image/jpeg" | "image/png" | "image/webp"
@@ -2207,7 +1957,7 @@ async fn upload_image(
             "Accepted image types are JPEG, PNG, and WebP",
         ));
     }
-    let reader = image::ImageReader::new(io::Cursor::new(&body))
+    let reader = image::ImageReader::new(io::Cursor::new(body))
         .with_guessed_format()
         .map_err(|_| ApiError::new("invalid_image", "Image format could not be read"))?;
     let decoded_format = reader
@@ -2245,18 +1995,59 @@ async fn upload_image(
     normalized
         .write_to(&mut encoded, image::ImageFormat::Jpeg)
         .map_err(internal_error)?;
-    let reference = new_id("img");
-    state
-        .images
-        .put(&reference, encoded.get_ref())
-        .map_err(internal_error)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(UploadedImage {
-            url: format!("/images/{reference}"),
-            r#ref: reference,
-        }),
-    ))
+    Ok(encoded.into_inner())
+}
+
+#[cfg(test)]
+mod upload_image_tests {
+    use super::normalize_uploaded_image;
+    use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut output = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([220, 30, 40])))
+            .write_to(&mut output, ImageFormat::Png)
+            .unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn upload_validation_and_normalization() {
+        let bytes = png(1800, 900);
+        for (mime, body) in [
+            ("image/gif", bytes.as_slice()),
+            ("image/jpeg", bytes.as_slice()),
+            ("image/png", b"not an image".as_slice()),
+            ("image/png", b"".as_slice()),
+        ] {
+            assert_eq!(
+                normalize_uploaded_image(mime, body).unwrap_err().code,
+                "invalid_image"
+            );
+        }
+        assert_eq!(
+            normalize_uploaded_image("image/png", &vec![0; 10 * 1024 * 1024 + 1])
+                .unwrap_err()
+                .code,
+            "invalid_image"
+        );
+        let normalized = normalize_uploaded_image("image/png", &bytes).unwrap();
+        assert_eq!(&normalized[..2], &[0xff, 0xd8]);
+        assert_eq!(
+            image::load_from_memory(&normalized).unwrap().dimensions(),
+            (1600, 800)
+        );
+    }
+
+    #[test]
+    fn upload_accepts_exact_sixteen_megapixels() {
+        let normalized = normalize_uploaded_image("image/png", &png(4000, 4000)).unwrap();
+        assert_eq!(
+            image::load_from_memory(&normalized).unwrap().dimensions(),
+            (1600, 1600)
+        );
+    }
 }
 
 async fn get_image(
@@ -2312,13 +2103,11 @@ struct AttachImage {
 }
 
 async fn attach_image(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<AttachImage>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    request: AttachImage,
+) -> Result<RecipeDocument, ApiError> {
     if !request.image_ref.starts_with("img_")
         || !state
             .images
@@ -2337,36 +2126,23 @@ async fn attach_image(
         return Err(ApiError::new("not_found", "Image not found"));
     }
     append_image_revision(
-        &state,
-        &id,
+        state,
+        caller,
+        id,
         &request.base_revision,
         Some(&request.image_ref),
-        &author,
     )
     .await
-    .map(Json)
-}
-
-async fn detach_image(
-    State(state): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<BaseRevision>, JsonRejection>,
-) -> Result<Json<RecipeDocument>, ApiError> {
-    let author = authorize(&state, &headers).await?;
-    let Json(request) = request?;
-    append_image_revision(&state, &id, &request.base_revision, None, &author)
-        .await
-        .map(Json)
 }
 
 async fn append_image_revision(
     state: &RecipeService,
+    caller: &CallerIdentity,
     id: &str,
     base: &str,
     image_ref: Option<&str>,
-    author: &str,
 ) -> Result<RecipeDocument, ApiError> {
+    let author = &caller.label;
     ensure_current_base(&state.pool, id, base).await?;
     let source = fetch_revision(&state.pool, id, base).await?;
     let revision_id = new_id("rev");
@@ -2391,7 +2167,6 @@ async fn append_image_revision(
         source_url: source.source_url.clone(),
         notes: source.notes.clone(),
         body: source.body.clone(),
-        base_revision: None,
     };
     insert_revision(
         &mut tx,
@@ -2572,15 +2347,13 @@ struct IngredientQuery {
 }
 
 async fn list_ingredients(
-    State(s): State<RecipeService>,
-    headers: HeaderMap,
-    Query(q): Query<IngredientQuery>,
-) -> Result<Json<Vec<IngredientSummary>>, ApiError> {
-    authorize(&s, &headers).await?;
+    s: &RecipeService,
+    q: IngredientQuery,
+) -> Result<Vec<IngredientSummary>, ApiError> {
     let query = q.q.as_deref().map(normalize);
     let rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 AND (? IS NULL OR i.normalized_name LIKE '%' || ? || '%') GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
         .bind(&query).bind(&query).fetch_all(&s.pool).await.map_err(internal_error)?;
-    Ok(Json(rows))
+    Ok(rows)
 }
 
 #[derive(Serialize, FromRow)]
@@ -2590,19 +2363,14 @@ struct IngredientDetail {
     usage_count: i64,
 }
 
-async fn get_ingredient(
-    State(s): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    authorize(&s, &headers).await?;
+async fn get_ingredient(s: &RecipeService, id: &str) -> Result<serde_json::Value, ApiError> {
     let row = sqlx::query_as::<_, IngredientDetail>("SELECT i.id, i.name, COUNT(DISTINCT p.id) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id AND p.deleted = 0 WHERE i.id = ? AND i.deleted = 0 GROUP BY i.id")
-        .bind(&id).fetch_optional(&s.pool).await.map_err(internal_error)?.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
-    let aliases: Vec<String> = sqlx::query_scalar("SELECT alias FROM ingredient_aliases WHERE ingredient_id = ? ORDER BY alias COLLATE NOCASE").bind(&id).fetch_all(&s.pool).await.map_err(internal_error)?;
-    let recipes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT p.id FROM ingredient_occurrences o JOIN recipe_revisions r ON r.id=o.revision_id JOIN recipes p ON p.current_revision_id=r.id WHERE o.ingredient_id=? AND p.deleted=0 ORDER BY p.id").bind(&id).fetch_all(&s.pool).await.map_err(internal_error)?;
-    Ok(Json(
+        .bind(id).fetch_optional(&s.pool).await.map_err(internal_error)?.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+    let aliases: Vec<String> = sqlx::query_scalar("SELECT alias FROM ingredient_aliases WHERE ingredient_id = ? ORDER BY alias COLLATE NOCASE").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
+    let recipes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT p.id FROM ingredient_occurrences o JOIN recipe_revisions r ON r.id=o.revision_id JOIN recipes p ON p.current_revision_id=r.id WHERE o.ingredient_id=? AND p.deleted=0 ORDER BY p.id").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
+    Ok(
         serde_json::json!({"id":row.id,"name":row.name,"usage_count":row.usage_count,"aliases":aliases,"recipe_ids":recipes}),
-    ))
+    )
 }
 
 #[derive(Deserialize)]
@@ -2619,20 +2387,23 @@ struct MergeBody {
 }
 
 async fn rename_ingredient(
-    State(s): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<NameBody>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let author = authorize(&s, &headers).await?;
-    let Json(b) = request?;
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: NameBody,
+) -> Result<(), ApiError> {
     let name = b.name.trim();
     let normalized = normalize(name);
     if normalized.is_empty() {
         return Err(ApiError::new("invalid_request", "name must not be empty"));
     }
-    let mut tx = s.pool.begin().await.map_err(internal_error)?;
-    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? AND id<>? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(&id).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
+    // Reserve the writer before reading: WAL cannot upgrade a stale snapshot.
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let collision: Option<String>=sqlx::query_scalar("SELECT id FROM ingredients WHERE normalized_name=? AND id<>? UNION SELECT ingredient_id FROM ingredient_aliases WHERE normalized_alias=?").bind(&normalized).bind(id).bind(&normalized).fetch_optional(&mut *tx).await.map_err(internal_error)?;
     if collision.is_some() {
         return Err(ApiError::new(
             "conflict",
@@ -2641,7 +2412,7 @@ async fn rename_ingredient(
     }
     let old: Option<String> =
         sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-            .bind(&id)
+            .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal_error)?;
@@ -2649,30 +2420,32 @@ async fn rename_ingredient(
     sqlx::query("UPDATE ingredients SET name=?, normalized_name=? WHERE id=?")
         .bind(name)
         .bind(&normalized)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
-    sqlx::query("INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?) ON CONFLICT(normalized_alias) DO UPDATE SET alias=excluded.alias, ingredient_id=excluded.ingredient_id").bind(normalize(&old)).bind(&old).bind(&id).execute(&mut *tx).await.map_err(internal_error)?;
-    history(&mut tx, &id, "rename", name, "{}", &author).await?;
+    sqlx::query("INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES(?,?,?) ON CONFLICT(normalized_alias) DO UPDATE SET alias=excluded.alias, ingredient_id=excluded.ingredient_id").bind(normalize(&old)).bind(&old).bind(id).execute(&mut *tx).await.map_err(internal_error)?;
+    history(&mut tx, id, "rename", name, "{}", &caller.label).await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn add_alias(
-    State(s): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<AliasBody>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let author = authorize(&s, &headers).await?;
-    let Json(b) = request?;
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: AliasBody,
+) -> Result<(), ApiError> {
     let alias = b.alias.trim();
     let normalized = normalize(alias);
-    let mut tx = s.pool.begin().await.map_err(internal_error)?;
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
     let exists: Option<String> =
         sqlx::query_scalar("SELECT id FROM ingredients WHERE id=? AND deleted=0")
-            .bind(&id)
+            .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal_error)?;
@@ -2691,50 +2464,52 @@ async fn add_alias(
     )
     .bind(&normalized)
     .bind(alias)
-    .bind(&id)
+    .bind(id)
     .execute(&mut *tx)
     .await
     .map_err(internal_error)?;
-    history(&mut tx, &id, "alias_added", alias, "{}", &author).await?;
+    history(&mut tx, id, "alias_added", alias, "{}", &caller.label).await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(StatusCode::CREATED)
+    Ok(())
 }
 
 async fn remove_alias(
-    State(s): State<RecipeService>,
-    Path((id, alias)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<StatusCode, ApiError> {
-    let author = authorize(&s, &headers).await?;
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    alias: &str,
+) -> Result<(), ApiError> {
     let mut tx = s.pool.begin().await.map_err(internal_error)?;
     let result =
         sqlx::query("DELETE FROM ingredient_aliases WHERE normalized_alias=? AND ingredient_id=?")
-            .bind(normalize(&alias))
-            .bind(&id)
+            .bind(normalize(alias))
+            .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(internal_error)?;
     if result.rows_affected() == 0 {
         return Err(ApiError::new("not_found", "Alias not found"));
     }
-    history(&mut tx, &id, "alias_removed", &alias, "{}", &author).await?;
+    history(&mut tx, id, "alias_removed", alias, "{}", &caller.label).await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn merge_ingredient(
-    State(s): State<RecipeService>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    request: Result<Json<MergeBody>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let author = authorize(&s, &headers).await?;
-    let Json(b) = request?;
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    b: MergeBody,
+) -> Result<(), ApiError> {
     let survivor = normalize(&b.survivor);
-    let mut tx = s.pool.begin().await.map_err(internal_error)?;
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
     let source: Option<String> =
         sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-            .bind(&id)
+            .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal_error)?;
@@ -2760,19 +2535,19 @@ async fn merge_ingredient(
     // subsequent merges without relying on aliases or recursive joins.
     sqlx::query("UPDATE ingredients SET redirect_to=? WHERE redirect_to=?")
         .bind(&target)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
     sqlx::query("UPDATE ingredient_occurrences SET ingredient_id=? WHERE ingredient_id=?")
         .bind(&target)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
     sqlx::query("UPDATE ingredient_aliases SET ingredient_id=? WHERE ingredient_id=?")
         .bind(&target)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
@@ -2780,23 +2555,23 @@ async fn merge_ingredient(
         "UPDATE ingredient_resolution_provenance SET ingredient_id=? WHERE ingredient_id=?",
     )
     .bind(&target)
-    .bind(&id)
+    .bind(id)
     .execute(&mut *tx)
     .await
     .map_err(internal_error)?;
     sqlx::query("UPDATE ingredients SET deleted=1, redirect_to=? WHERE id=?")
         .bind(&target)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
     history(
         &mut tx,
-        &id,
+        id,
         "merged",
         &source,
         &serde_json::json!({"survivor":target}).to_string(),
-        &author,
+        &caller.label,
     )
     .await?;
     history(
@@ -2805,11 +2580,11 @@ async fn merge_ingredient(
         "merge_received",
         &source,
         &serde_json::json!({"source":id}).to_string(),
-        &author,
+        &caller.label,
     )
     .await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn history(
@@ -2824,17 +2599,12 @@ async fn history(
     Ok(())
 }
 
-async fn list_tags(
-    State(s): State<RecipeService>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    authorize(&s, &headers).await?;
+async fn list_tags(s: &RecipeService) -> Result<Vec<serde_json::Value>, ApiError> {
     let rows:Vec<(String,i64)>=sqlx::query_as("SELECT j.value,COUNT(DISTINCT p.id) FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id JOIN json_each(r.tags) j WHERE p.deleted=0 GROUP BY j.value ORDER BY j.value COLLATE NOCASE").fetch_all(&s.pool).await.map_err(internal_error)?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(tag, count)| serde_json::json!({"tag":tag,"count":count}))
-            .collect(),
-    ))
+    Ok(rows
+        .into_iter()
+        .map(|(tag, count)| serde_json::json!({"tag":tag,"count":count}))
+        .collect())
 }
 
 #[derive(Deserialize, Default)]
@@ -2857,11 +2627,9 @@ struct SearchQuery {
 }
 
 async fn search_recipes(
-    State(s): State<RecipeService>,
-    headers: HeaderMap,
-    Query(q): Query<SearchQuery>,
-) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    authorize(&s, &headers).await?;
+    s: &RecipeService,
+    q: SearchQuery,
+) -> Result<Vec<serde_json::Value>, ApiError> {
     let rows:Vec<RevisionRow>=sqlx::query_as::<_,RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id ORDER BY r.title COLLATE NOCASE")).fetch_all(&s.pool).await.map_err(internal_error)?;
     let names = |v: &Option<String>| {
         v.as_deref()
@@ -3039,7 +2807,7 @@ async fn search_recipes(
     let offset = q.offset.unwrap_or(0) as usize;
     let limit = q.limit.unwrap_or(50).min(200) as usize;
     let result=found.into_iter().skip(offset).take(limit).map(|(doc,linked,needle)|{let matched:Vec<String>=linked.into_iter().filter(|(id,word)|if has_requested_ingredients { want.contains(id) } else { !needle.is_empty() && normalize(word).contains(&normalize(&needle)) }).map(|(_,word)|word).collect();let snippet=doc.body.chars().take(180).collect::<String>();serde_json::json!({"id":doc.id,"title":doc.title,"tags":doc.tags,"matched_ingredients":matched,"snippet":snippet})}).collect();
-    Ok(Json(result))
+    Ok(result)
 }
 
 async fn resolve_ingredient_id(pool: &SqlitePool, value: &str) -> Result<Option<String>, ApiError> {

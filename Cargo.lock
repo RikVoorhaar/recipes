@@ -2914,11 +2914,13 @@ dependencies = [
  "cooklang",
  "futures-util",
  "image",
+ "libsqlite3-sys",
  "lopdf",
  "pdf-extract",
  "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "sqlx",
  "subtle",
@@ -2932,22 +2934,6 @@ dependencies = [
  "typst-pdf",
  "unicode-casefold",
  "uuid",
-]
-
-[[package]]
-name = "recipe-mcp"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "image",
- "libc",
- "recipe-app",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

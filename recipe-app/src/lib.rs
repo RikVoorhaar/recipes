@@ -462,9 +462,13 @@ struct RevisionRow {
     image_ref: Option<String>,
 }
 
+fn decode_references(json: &str) -> Result<Vec<RecipeReference>, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
 impl RevisionRow {
-    fn document(self) -> RecipeDocument {
-        RecipeDocument {
+    fn document(self) -> Result<RecipeDocument, ApiError> {
+        Ok(RecipeDocument {
             id: Some(self.recipe_id),
             revision: Some(self.id),
             revision_created_at: Some(self.created_at),
@@ -473,7 +477,7 @@ impl RevisionRow {
             servings: self.servings as u32,
             tags: serde_json::from_str(&self.tags).unwrap_or_default(),
             source_url: self.source_url,
-            references: serde_json::from_str(&self.reference_json).unwrap_or_default(),
+            references: decode_references(&self.reference_json).map_err(internal_error)?,
             notes: self.notes,
             body: self.body,
             deleted: self.deleted != 0,
@@ -482,7 +486,7 @@ impl RevisionRow {
                 r#ref: reference,
             }),
             author_label: Some(self.author_label),
-        }
+        })
     }
 }
 
@@ -584,7 +588,7 @@ async fn save_draft(
                 .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))?;
             let base_revision = current.id.clone();
             let mut base: serde_json::Value =
-                serde_json::to_value(current.document()).map_err(internal_error)?;
+                serde_json::to_value(current.document()?).map_err(internal_error)?;
             if let (Some(target), Some(fields)) = (base.as_object_mut(), write.document.as_object())
             {
                 target.extend(fields.clone());
@@ -827,7 +831,7 @@ async fn publish_draft(
     tx.commit().await.map_err(internal_error)?;
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
         .await?
-        .document();
+        .document()?;
     Ok(SaveResult { recipe, warnings })
 }
 
@@ -863,7 +867,7 @@ async fn append_state_revision(
         servings: source.servings as u32,
         tags: serde_json::from_str(&source.tags).unwrap_or_default(),
         source_url: source.source_url,
-        references: serde_json::from_str(&source.reference_json).map_err(internal_error)?,
+        references: decode_references(&source.reference_json).map_err(internal_error)?,
         notes: source.notes,
         body: source.body,
     };
@@ -887,9 +891,9 @@ async fn append_state_revision(
     )
     .await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(fetch_revision(&state.pool, id, &revision_id)
+    fetch_revision(&state.pool, id, &revision_id)
         .await?
-        .document())
+        .document()
 }
 
 async fn list_recipes(state: &RecipeService) -> Result<Vec<RecipeDocument>, ApiError> {
@@ -898,12 +902,12 @@ async fn list_recipes(state: &RecipeService) -> Result<Vec<RecipeDocument>, ApiE
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(rows.into_iter().map(RevisionRow::document).collect())
+    rows.into_iter().map(RevisionRow::document).collect()
 }
 
 async fn get_recipe(state: &RecipeService, id: &str) -> Result<RecipeDocument, ApiError> {
     let row = fetch_current(&state.pool, id).await?;
-    Ok(row.document())
+    row.document()
 }
 
 #[derive(Deserialize)]
@@ -1085,7 +1089,7 @@ fn scaled_view_with<T>(
         instructions,
         notes: row.notes.clone(),
         source_url: row.source_url.clone(),
-        references: serde_json::from_str(&row.reference_json).map_err(internal_error)?,
+        references: decode_references(&row.reference_json).map_err(internal_error)?,
     };
     let extra = render(&recipe, &declaration_notes, &view);
     Ok((view, extra))
@@ -1753,7 +1757,7 @@ async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDoc
     if rows.is_empty() {
         return Err(ApiError::new("not_found", "Recipe not found"));
     }
-    Ok(rows.into_iter().map(RevisionRow::document).collect())
+    rows.into_iter().map(RevisionRow::document).collect()
 }
 
 async fn get_revision(
@@ -1761,7 +1765,7 @@ async fn get_revision(
     id: &str,
     revision: &str,
 ) -> Result<RecipeDocument, ApiError> {
-    Ok(fetch_revision(&state.pool, id, revision).await?.document())
+    fetch_revision(&state.pool, id, revision).await?.document()
 }
 
 const RECIPE_GUIDELINES: &str = include_str!("../guidelines/recipe-writing.md");
@@ -2220,7 +2224,7 @@ async fn append_image_revision(
         servings: source.servings as u32,
         tags: serde_json::from_str(&source.tags).unwrap_or_default(),
         source_url: source.source_url.clone(),
-        references: serde_json::from_str(&source.reference_json).map_err(internal_error)?,
+        references: decode_references(&source.reference_json).map_err(internal_error)?,
         notes: source.notes.clone(),
         body: source.body.clone(),
     };
@@ -2244,9 +2248,9 @@ async fn append_image_revision(
     }
     copy_revision_derived(&mut tx, base, &revision_id, &write.body, author).await?;
     tx.commit().await.map_err(internal_error)?;
-    Ok(fetch_revision(&state.pool, id, &revision_id)
+    fetch_revision(&state.pool, id, &revision_id)
         .await?
-        .document())
+        .document()
 }
 
 #[derive(Serialize, FromRow)]
@@ -2775,7 +2779,7 @@ async fn search_recipes(
         }) {
             continue;
         }
-        let doc = r.document();
+        let doc = r.document()?;
         let recipe_tags: Vec<String> = doc.tags.iter().map(|x| normalize(x)).collect();
         if tags.iter().any(|t| !recipe_tags.contains(t))
             && q.tag_mode.as_deref().unwrap_or("all") == "all"

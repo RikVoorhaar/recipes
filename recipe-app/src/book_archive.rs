@@ -112,7 +112,7 @@ pub fn read_tree(root: &Path) -> Result<(Manifest, BTreeMap<String, Vec<u8>>)> {
     let manifest_path = root.join("manifest.json");
     safe_path(&manifest_path)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    if manifest.format_version != 1 {
+    if !matches!(manifest.format_version, 1 | 2) {
         return Err(invalid("unsupported export format version"));
     }
     let mut files = BTreeMap::new();
@@ -170,7 +170,7 @@ fn write_tree_with_hook(
         }
     }
     let manifest = Manifest {
-        format_version: 1,
+        format_version: 2,
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at: chrono::Utc::now().to_rfc3339(),
         recipes: snapshot.recipes,

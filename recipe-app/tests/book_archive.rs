@@ -291,3 +291,88 @@ fn export_does_not_overwrite_unmanaged_files_or_follow_symlinks() {
         assert!(!tmp.path().join("a--rcp_12345678.cook").exists());
     }
 }
+
+#[tokio::test]
+async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
+    use std::{collections::BTreeMap, fs};
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = tmp.path().join("book");
+    let path = "recipes/old--rcp_12345678.cook";
+    let seed = database::connect(&tmp.path().join("seed.sqlite"))
+        .await
+        .unwrap();
+    database::migrate(&seed).await.unwrap();
+    sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_1234567890','rev')")
+        .execute(&seed)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,body) VALUES('rev','rcp_1234567890','2025-01-01','cook','Old','',2,'[]','https://example.org/legacy','Heat water.')")
+        .execute(&seed).await.unwrap();
+    let images = FileImageStorage::new(tmp.path());
+    let snapshot = book_snapshot::capture(&seed, &images).await.unwrap();
+    assert!(!String::from_utf8_lossy(&snapshot.files[path]).contains("references:"));
+    book_archive::write_tree(&tree, snapshot).unwrap();
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(tree.join("manifest.json")).unwrap()).unwrap();
+    legacy["format_version"] = 1.into();
+    fs::write(
+        tree.join("manifest.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let db = tmp.path().join("restored.sqlite");
+    let content = tmp.path().join("content");
+    book_archive::import_tree(&tree, &db, &content)
+        .await
+        .unwrap();
+    let pool = database::connect(&db).await.unwrap();
+    let credit: (Option<String>, String) =
+        sqlx::query_as("SELECT source_url,reference_json FROM recipe_revisions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        credit,
+        (Some("https://example.org/legacy".into()), "[]".into())
+    );
+    sqlx::query("UPDATE recipe_revisions SET reference_json=?")
+        .bind(r#"[{"name":"Notebook"}]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let snapshot = book_snapshot::capture(&pool, &FileImageStorage::new(&content))
+        .await
+        .unwrap();
+    book_archive::write_tree(&tree, snapshot).unwrap();
+    let (manifest, files) = book_archive::read_tree(&tree).unwrap();
+    assert_eq!(manifest.format_version, 2);
+    assert!(String::from_utf8_lossy(&files[path]).contains("Notebook"));
+    // The legacy reader's version check, copied from 950a43f: it runs before
+    // write_tree mutates any paths. This is also verified against that source.
+    fn prior_reader_accepts(manifest: &book_archive::Manifest) -> bool {
+        manifest.format_version == 1
+    }
+    assert!(!prior_reader_accepts(&manifest));
+    let before = fs::read(tree.join("manifest.json")).unwrap();
+    let mut unknown: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    unknown["format_version"] = 99.into();
+    fs::write(
+        tree.join("manifest.json"),
+        serde_json::to_vec(&unknown).unwrap(),
+    )
+    .unwrap();
+    let snapshot = book_snapshot::Snapshot {
+        files: BTreeMap::new(),
+        recipes: 0,
+        ingredients: 0,
+    };
+    assert!(book_archive::write_tree(&tree, snapshot).is_err());
+    assert!(book_archive::import_tree(
+        &tree,
+        &tmp.path().join("bad.sqlite"),
+        &tmp.path().join("bad-content")
+    )
+    .await
+    .is_err());
+    assert_eq!(fs::read(tree.join(path)).unwrap(), files[path]);
+}

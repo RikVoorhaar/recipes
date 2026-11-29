@@ -2,7 +2,9 @@
 //!
 //! This is deliberately separate from filesystem publication: callers must
 //! validate paths and stage writes before using these bytes as an export.
-use crate::{ingredient_names, normalize, storage::ImageStorage, RecipeReference};
+use crate::{
+    decode_references, ingredient_names, normalize, storage::ImageStorage, RecipeReference,
+};
 use serde::Serialize;
 use sqlx::{FromRow, SqlitePool};
 use std::{collections::BTreeMap, error::Error, io};
@@ -244,7 +246,7 @@ pub async fn capture(pool: &SqlitePool, images: &dyn ImageStorage) -> Result<Sna
             servings: recipe.servings,
             tags: serde_json::from_str(&recipe.tags)?,
             source_url: &recipe.source_url,
-            references: serde_json::from_str(&recipe.reference_json)?,
+            references: decode_references(&recipe.reference_json)?,
             notes: &recipe.notes,
             image,
             image_ref: &recipe.image_ref,

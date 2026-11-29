@@ -1834,3 +1834,30 @@ async fn references_round_trip_through_drafts_revisions_and_safe_public_pages() 
     let invalid = call(&app, "test-secret", "validate_recipe", json!({"title":"Bad","servings":1,"body":"Cook.","references":[{"name":"X","url":"javascript:alert(1)"}]})).await;
     assert_eq!(error(&invalid)["code"], "invalid_request");
 }
+
+#[tokio::test]
+async fn corrupt_reference_metadata_fails_closed_in_reads_and_edits() {
+    let app = support::TestApp::start().await;
+    let recipe = create(&app).await["recipe"].clone();
+    let id = recipe["id"].as_str().unwrap();
+    sqlx::query("UPDATE recipe_revisions SET reference_json='invalid' WHERE id=?")
+        .bind(recipe["revision"].as_str().unwrap())
+        .execute(app.pool())
+        .await
+        .unwrap();
+    for (name, args) in [
+        ("get_recipe", json!({"id":id})),
+        ("list_recipes", json!({})),
+        ("save_draft", json!({"recipe_id":id,"document":{}})),
+    ] {
+        let result = call(&app, "test-secret", name, args).await;
+        assert_eq!(error(&result)["code"], "internal_error", "{name}");
+    }
+    assert_eq!(app.get(&format!("/recipes/{id}")).await.status(), 500);
+    assert!(recipe_app::book_snapshot::capture(
+        app.pool(),
+        &recipe_app::storage::FileImageStorage::new(app.content_dir())
+    )
+    .await
+    .is_err());
+}

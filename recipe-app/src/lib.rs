@@ -6,6 +6,7 @@ pub mod database;
 mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
+mod diesel_recipes;
 mod mcp;
 mod mcp_http;
 mod pdf;
@@ -2951,6 +2952,9 @@ fn validate_body(parser: &CooklangParser, body: &str) -> Result<Vec<String>, Api
 }
 
 async fn fetch_current(pool: &SqlitePool, id: &str) -> Result<RevisionRow, ApiError> {
+    if !database::is_memory(pool).await? {
+        return diesel_recipes::fetch_current(pool, id.to_owned()).await;
+    }
     let query = format!("SELECT {REVISION_COLUMNS} FROM recipes p JOIN recipe_revisions r ON r.id = p.current_revision_id WHERE p.id = ?");
     sqlx::query_as::<_, RevisionRow>(&query)
         .bind(id)
@@ -2965,6 +2969,9 @@ async fn fetch_revision(
     id: &str,
     revision: &str,
 ) -> Result<RevisionRow, ApiError> {
+    if !database::is_memory(pool).await? {
+        return diesel_recipes::fetch_revision(pool, id.to_owned(), revision.to_owned()).await;
+    }
     let query = format!(
         "SELECT {REVISION_COLUMNS} FROM recipe_revisions r WHERE r.recipe_id = ? AND r.id = ?"
     );
@@ -2978,12 +2985,15 @@ async fn fetch_revision(
 }
 
 async fn conflict_error(pool: &SqlitePool, id: &str, message: &str) -> Result<ApiError, ApiError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id = ?")
+    let current = if database::is_memory(pool).await? {
+        sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await
-            .map_err(internal_error)?;
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::current_revision(pool, id.to_owned()).await?
+    };
     let Some(current_revision_id) = current else {
         return Ok(ApiError::new("not_found", "Recipe not found"));
     };
@@ -2997,12 +3007,15 @@ fn revision_conflict(current_revision_id: String, message: &str) -> ApiError {
 }
 
 async fn ensure_current_base(pool: &SqlitePool, id: &str, base: &str) -> Result<(), ApiError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
+    let current = if database::is_memory(pool).await? {
+        sqlx::query_scalar::<_, String>("SELECT current_revision_id FROM recipes WHERE id=?")
             .bind(id)
             .fetch_optional(pool)
             .await
-            .map_err(internal_error)?;
+            .map_err(internal_error)?
+    } else {
+        diesel_recipes::current_revision(pool, id.to_owned()).await?
+    };
     let Some(current) = current else {
         return Err(ApiError::new("not_found", "Recipe not found"));
     };

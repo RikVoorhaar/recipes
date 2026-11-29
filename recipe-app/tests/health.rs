@@ -6,12 +6,14 @@ async fn health_and_restart_with_an_empty_database() {
     let fixture = support::TestApp::start().await;
     let response = fixture.get("/health").await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = response
+        .json::<serde_json::Value>()
+        .await
+        .expect("JSON body");
+    assert_eq!(body["status"], "ok");
     assert_eq!(
-        response
-            .json::<serde_json::Value>()
-            .await
-            .expect("JSON body")["status"],
-        "ok"
+        body["version"],
+        option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     );
     let restarted = fixture.restart().await;
     assert_eq!(restarted.migration_count().await, 8);

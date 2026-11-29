@@ -2,7 +2,9 @@ FROM rust:1.88-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY recipe-app ./recipe-app
-RUN cargo build --locked --release -p recipe-app
+ARG RELEASE_VERSION
+RUN if [ -n "$RELEASE_VERSION" ]; then export RELEASE_VERSION; else unset RELEASE_VERSION; fi; \
+    cargo build --locked --release -p recipe-app
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

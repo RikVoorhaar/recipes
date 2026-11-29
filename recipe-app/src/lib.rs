@@ -175,10 +175,14 @@ async fn log_request(request: axum::extract::Request, next: middleware::Next) ->
 #[derive(Serialize)]
 struct Health {
     status: &'static str,
+    version: &'static str,
 }
 
 async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
+    Json(Health {
+        status: "ok",
+        version: option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    })
 }
 
 #[derive(Debug, Serialize)]

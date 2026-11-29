@@ -1405,14 +1405,22 @@ fn safe_source_url(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+const PUBLIC_CSS: &str = concat!(
+    include_str!("../assets/site.css"),
+    "\n",
+    include_str!("../assets/recipe-detail.css")
+);
+const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
+
+fn asset_version(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
 async fn public_stylesheet() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        concat!(
-            include_str!("../assets/site.css"),
-            "\n",
-            include_str!("../assets/recipe-detail.css")
-        ),
+        PUBLIC_CSS,
     )
 }
 
@@ -1422,7 +1430,7 @@ async fn public_ingredient_filter() -> impl IntoResponse {
             axum::http::header::CONTENT_TYPE,
             "text/javascript; charset=utf-8",
         )],
-        include_str!("../assets/ingredient-filter.js"),
+        INGREDIENT_FILTER_JS,
     )
 }
 
@@ -1440,8 +1448,8 @@ fn public_page(title: &str, content: &str) -> Response {
         format!("{} | Rik’s Cookbook", escape_html(title))
     };
     html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/site.css\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a></nav></header><main id=\"main\">{}</main></body></html>",
-        page_title, content
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a></nav></header><main id=\"main\">{}</main></body></html>",
+        page_title, asset_version(PUBLIC_CSS), content
     ))
 }
 
@@ -1667,7 +1675,7 @@ async fn public_ingredients(
     } else {
         &entries
     };
-    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js\" defer></script>");
+    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js?v={}\" defer></script>", asset_version(INGREDIENT_FILTER_JS));
     Ok(public_page("Ingredients", &content))
 }
 

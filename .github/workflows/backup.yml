@@ -24,11 +24,20 @@ jobs:
         shell: bash
         run: |
           set -eu
-          [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
-          [[ "$MONITOR_URL" =~ ^https://[^[:space:]\"\\]+$ ]]
+          if ! [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo '::error::Invalid RECIPES_SSH_HOST or RECIPES_SSH_USER'
+            exit 1
+          fi
+          if ! [[ "$MONITOR_URL" =~ ^https://[^[:space:]\"\\]+$ ]]; then
+            echo '::error::RECIPES_BACKUP_MONITOR_URL must be a bare HTTPS URL without whitespace, quotes, or backslashes'
+            exit 1
+          fi
           install -d -m 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_backup
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_backup ~/.ssh/known_hosts
           ssh -F /dev/null -i ~/.ssh/id_backup -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" backup
-          printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - > /dev/null
+          if ! printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - > /dev/null; then
+            echo '::error::Backup succeeded, but the external monitor did not acknowledge the success ping'
+            exit 1
+          fi

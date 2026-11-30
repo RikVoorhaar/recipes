@@ -7,11 +7,12 @@
 #let section(title, size) = block(sticky: true)[#text(size: size * 1.3pt, weight: "bold", stroke: 0.2pt + rgb("#25251f"), title) #line(length: 100%, stroke: 0.5pt + rgb("#d8d3c8")) #v(if size >= 10 { 2.5mm } else { 1.5mm })]
 #let badge(number, size) = box(fill: step-color(number), radius: 2pt, inset: (x: 2pt, y: 1pt), text(size: size * 0.9pt, fill: white, weight: "bold", stroke: 0.1pt + white, str(number)))
 #let step-badge(number, size) = box(width: 6mm, height: 6mm, fill: step-color(number), radius: 2pt, align(center + horizon, text(size: size * 1.1pt, fill: white, weight: "bold", stroke: 0.1pt + white, str(number))))
+#let muted-optional(value) = value.split("(optional)").map(text).join(text(fill: rgb("#62635c"), "(optional)"))
 #let spaced(value) = {
   if value == " " { return h(0.45em) + text("\u{200b}") }
   let start = if value.starts-with(" ") { h(0.45em) + text("\u{200b}") } else { [] }
   let end = if value.ends-with(" ") { h(0.45em) + text("\u{200b}") } else { [] }
-  start + text(value.replace(regex("^ "), "").replace(regex(" $"), "")) + end
+  start + muted-optional(value.replace(regex("^ "), "").replace(regex(" $"), "")) + end
 }
 
 #grid(columns: (1fr, 1fr), gutter: 20mm,
@@ -24,7 +25,7 @@
   let base = size * 1.8pt
   let width = measure(text(size: base, weight: "bold", recipe.title)).width
   let factor = if width > 124mm { 124mm / width } else { 1.0 }
-  text(size: base * factor, weight: "bold", recipe.title)
+  text(size: base * factor, weight: "bold", stroke: 0.2pt + rgb("#25251f"), recipe.title)
 }
 #if recipe.has_image [
   #v(4mm)
@@ -36,7 +37,7 @@
 #section("Ingredients", size)
 #for ingredient in recipe.ingredients [
   #grid(columns: (1fr, auto, auto), gutter: 2mm,
-    [#text(weight: "semibold", ingredient.name + if ingredient.optional { "\u{a0}(optional)" } else { "" })],
+    [#text(weight: "semibold", ingredient.name)#if ingredient.optional [#text(fill: rgb("#62635c"), "\u{a0}(optional)")]],
     [#ingredient.quantity],
     [#for number in ingredient.steps [#badge(number, size) #h(0.5mm)]],
   )

@@ -713,8 +713,10 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
     assert!(text.contains("parsley (optional) 10 g"), "{text}");
     assert!(text.contains("pepper (optional)"), "{text}");
     assert!(text.contains("oil can be substituted."), "{text}");
+    // The extractor may insert a space between separately colored text runs.
+    let normalized = text.replace("(optional) .", "(optional).");
     assert!(
-        text.contains("Garnish with 2 g salt (optional) and 10 g parsley (optional)."),
+        normalized.contains("Garnish with 2 g salt (optional) and 10 g parsley (optional)."),
         "{text}"
     );
     assert!(text.contains("Add pepper (optional) to taste."), "{text}");

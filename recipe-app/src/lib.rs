@@ -179,6 +179,7 @@ fn app_router(
         .route("/recipes.pdf", get(public_collection_pdf))
         .route("/ingredients", get(public_ingredients))
         .route("/assets/site.css", get(public_stylesheet))
+        .route("/assets/recipe-sort.js", get(public_recipe_sort))
         .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
@@ -1322,7 +1323,8 @@ async fn render_pdf_response(
 async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
     let permit = pdf_permit().await?;
     let mut recipes = Vec::new();
-    for row in public_rows(&state).await? {
+    for public in public_rows(&state, false).await? {
+        let row = public.revision;
         let view = scaled_view(&state, &row, row.servings as u32)?;
         let image = view
             .image
@@ -1553,6 +1555,7 @@ const PUBLIC_CSS: &str = concat!(
     include_str!("../assets/recipe-detail.css")
 );
 const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
+const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
 
 fn asset_version(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -1574,6 +1577,30 @@ async fn public_ingredient_filter() -> impl IntoResponse {
         )],
         INGREDIENT_FILTER_JS,
     )
+}
+
+async fn public_recipe_sort() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        RECIPE_SORT_JS,
+    )
+}
+
+fn browse_url(mut params: Vec<String>, q: &str, newest: bool) -> String {
+    if !q.is_empty() {
+        params.push(format!("q={}", query_component(q)));
+    }
+    if newest {
+        params.push("sort=added".to_owned());
+    }
+    if params.is_empty() {
+        "/recipes".into()
+    } else {
+        format!("/recipes?{}", params.join("&"))
+    }
 }
 
 async fn public_font() -> impl IntoResponse {
@@ -1599,7 +1626,10 @@ async fn public_index(
     State(state): State<RecipeService>,
     Query(query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let rows = public_rows(&state).await?;
+    let newest = query.sort.as_deref() == Some("added");
+    let rows = public_rows(&state, newest).await?;
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let filter = q.to_lowercase();
     let tag = query
         .tag
         .as_deref()
@@ -1618,9 +1648,10 @@ async fn public_index(
     };
     let mut categories = std::collections::BTreeMap::new();
     for row in &rows {
-        let tags: Vec<String> = serde_json::from_str(&row.tags).map_err(internal_error)?;
+        let tags: Vec<String> = serde_json::from_str(&row.revision.tags).map_err(internal_error)?;
         if tags.iter().any(|tag| normalize(tag) == "main dish") {
             let assignments: Option<Vec<DefiningIngredient>> = row
+                .revision
                 .defining_ingredients
                 .as_deref()
                 .map(serde_json::from_str)
@@ -1636,12 +1667,15 @@ async fn public_index(
     let cards = rows
         .into_iter()
         .filter(|row| {
-            let tags = serde_json::from_str::<Vec<String>>(&row.tags).unwrap_or_default();
-            tag.as_ref()
-                .is_none_or(|tag| tags.iter().any(|item| normalize(item) == *tag))
+            let tags = serde_json::from_str::<Vec<String>>(&row.revision.tags).unwrap_or_default();
+            row.revision.title.to_lowercase().contains(&filter)
+                && tag
+                    .as_ref()
+                    .is_none_or(|tag| tags.iter().any(|item| normalize(item) == *tag))
                 && (!query.quick || tags.iter().any(|item| normalize(item) == "quick"))
                 && category.as_ref().is_none_or(|category| {
-                    row.defining_ingredients
+                    row.revision
+                        .defining_ingredients
                         .as_deref()
                         .and_then(|json| serde_json::from_str::<Vec<DefiningIngredient>>(json).ok())
                         .is_some_and(|items| {
@@ -1651,17 +1685,20 @@ async fn public_index(
                         })
                 })
         })
-        .map(|row| public_card(&row))
+        .map(|row| public_card(&row, newest, q))
         .collect::<String>();
     let empty = if cards.is_empty() {
         "<p class=\"empty-notice\">No recipes match these filters.</p>"
     } else {
         ""
     };
-    let clear = if tag.is_some() || query.quick || category.is_some() {
-        "<a class=\"text-link\" href=\"/recipes\">Clear filters</a>"
+    let clear = if tag.is_some() || query.quick || category.is_some() || !q.is_empty() {
+        format!(
+            "<a class=\"text-link\" data-sort-link href=\"{}\">Clear filters</a>",
+            escape_html(&browse_url(vec![], "", newest))
+        )
     } else {
-        ""
+        String::new()
     };
     let mut filters = String::new();
     for (label, value) in [
@@ -1684,13 +1721,9 @@ async fn public_index(
                 params.push(format!("category={}", query_component(category)));
             }
         }
-        let href = if params.is_empty() {
-            "/recipes".to_owned()
-        } else {
-            format!("/recipes?{}", params.join("&"))
-        };
+        let href = browse_url(params, q, newest);
         filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" href=\"{}\"{}>{label}</a>",
+            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{label}</a>",
             if selected { " is-active" } else { "" },
             escape_html(&href),
             if selected {
@@ -1710,19 +1743,21 @@ async fn public_index(
     if !query.quick {
         quick_params.push("quick=true".to_owned());
     }
-    let quick_href = if quick_params.is_empty() {
-        "/recipes".to_owned()
-    } else {
-        format!("/recipes?{}", quick_params.join("&"))
-    };
+    let quick_href = browse_url(quick_params, q, newest);
     let mut category_filters = String::new();
     if tag.as_deref() == Some("main dish") && !categories.is_empty() {
-        let quick = if query.quick { "&quick=true" } else { "" };
+        let base_params = || {
+            let mut params = vec!["tag=main%20dish".to_owned()];
+            if query.quick {
+                params.push("quick=true".to_owned());
+            }
+            params
+        };
         category_filters.push_str("<nav class=\"browse-filters\" aria-label=\"Defining ingredient\"><span>Defining ingredient</span>");
         category_filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" href=\"/recipes?tag=main%20dish{}\"{}>All</a>",
+            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>All</a>",
             if category.is_none() { " is-active" } else { "" },
-            quick.replace('&', "&amp;"),
+            escape_html(&browse_url(base_params(), q, newest)),
             if category.is_none() {
                 " aria-current=\"page\""
             } else {
@@ -1731,11 +1766,44 @@ async fn public_index(
         ));
         for (key, label) in &categories {
             let selected = category.as_ref() == Some(key);
-            category_filters.push_str(&format!("<a class=\"browse-filter{}\" href=\"/recipes?tag=main%20dish&amp;category={}{}\"{}>{}</a>", if selected { " is-active" } else { "" }, escape_html(&query_component(key)), quick.replace('&', "&amp;"), if selected { " aria-current=\"page\"" } else { "" }, escape_html(label)));
+            let mut params = base_params();
+            params.insert(1, format!("category={}", query_component(key)));
+            category_filters.push_str(&format!(
+                "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{}</a>",
+                if selected { " is-active" } else { "" },
+                escape_html(&browse_url(params, q, newest)),
+                if selected {
+                    " aria-current=\"page\""
+                } else {
+                    ""
+                },
+                escape_html(label)
+            ));
         }
         category_filters.push_str("</nav>");
     }
-    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><p><a class=\"button button-secondary\" href=\"/recipes.pdf\">Printable cookbook</a></p><section class=\"browse-panel\" aria-label=\"Browse recipes\"><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" href=\"{}\"{}>Quick</a> {clear}</div></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section>", if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" });
+    let hidden = format!(
+        "{}{}{}",
+        tag.as_ref()
+            .map(|t| format!(
+                "<input type=\"hidden\" name=\"tag\" value=\"{}\">",
+                escape_html(t)
+            ))
+            .unwrap_or_default(),
+        category
+            .as_ref()
+            .map(|c| format!(
+                "<input type=\"hidden\" name=\"category\" value=\"{}\">",
+                escape_html(c)
+            ))
+            .unwrap_or_default(),
+        if query.quick {
+            "<input type=\"hidden\" name=\"quick\" value=\"true\">"
+        } else {
+            ""
+        }
+    );
+    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><p><a class=\"button button-secondary\" href=\"/recipes.pdf\">Printable cookbook</a></p><section class=\"browse-panel\" aria-label=\"Browse recipes\"><form class=\"recipe-search\" action=\"/recipes\" method=\"get\">{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><button class=\"button\" type=\"submit\">Search</button></form><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>Quick</a> {clear}</div><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><span>Sort by</span><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section><script src=\"/assets/recipe-sort.js?v={}\" defer></script>", if newest { "added" } else { "title" }, escape_html(q), if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" }, escape_html(q), if newest { "" } else { " is-active" }, !newest, if newest { " is-active" } else { "" }, newest, asset_version(RECIPE_SORT_JS));
     Ok(public_page("Rik’s Cookbook", &content))
 }
 
@@ -1823,7 +1891,9 @@ async fn public_ingredients(
 
 #[derive(Deserialize, Default)]
 struct PublicFilter {
+    q: Option<String>,
     tag: Option<String>,
+    sort: Option<String>,
     category: Option<String>,
     #[serde(default)]
     quick: bool,
@@ -1832,16 +1902,10 @@ struct PublicFilter {
 async fn public_tag(
     State(state): State<RecipeService>,
     Path(tag): Path<String>,
+    Query(mut query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    public_index(
-        State(state),
-        Query(PublicFilter {
-            tag: Some(tag),
-            category: None,
-            quick: false,
-        }),
-    )
-    .await
+    query.tag = Some(tag);
+    public_index(State(state), Query(query)).await
 }
 
 async fn public_recipe(
@@ -1861,6 +1925,13 @@ async fn public_recipe(
         let view = scaled_view(&state, &row, target)?;
         return render_pdf_response(&state, view).await;
     }
+    let added: String =
+        sqlx::query_scalar("SELECT COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) FROM recipes p WHERE p.id=?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let added = book_archive::publication_time(&added).unwrap_or(added);
     let (view, (ingredients, instructions)) =
         scaled_view_with(&state, &row, target, |recipe, declarations, view| {
             recipe_web::render(recipe, declarations, view, state.parser.converter())
@@ -1952,13 +2023,16 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
-        escape_html(&view.title), escape_html(id), escape_html(id)
+        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
+        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(id), escape_html(id)
     );
     Ok(public_page(&view.title, &content))
 }
 
-fn public_card(row: &RevisionRow) -> String {
+fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
+    let row = &public.revision;
+    let added =
+        book_archive::publication_time(&public.added).unwrap_or_else(|_| public.added.clone());
     let image = row
         .image_ref
         .as_ref()
@@ -1972,17 +2046,25 @@ fn public_card(row: &RevisionRow) -> String {
         .iter()
         .map(|tag| {
             format!(
-                "<a class=\"tag\" href=\"/recipes?tag={}\">{}</a>",
-                query_component(tag),
+                "<a class=\"tag\" data-sort-link href=\"{}\">{}</a>",
+                escape_html(&browse_url(
+                    vec![format!("tag={}", query_component(tag))],
+                    q,
+                    newest
+                )),
                 escape_html(tag)
             )
         })
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "<article class=\"recipe-card\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2></div></a><div class=\"tag-list\">{tags}</div></article>",
+        "<article class=\"recipe-card\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time></p></div></a><div class=\"tag-list\">{tags}</div></article>",
+        public.title_rank,
+        public.added_rank,
         escape_html(&row.recipe_id),
-        escape_html(&row.title)
+        escape_html(&row.title),
+        escape_html(&added),
+        escape_html(added.get(..10).unwrap_or(&added))
     )
 }
 
@@ -1994,10 +2076,33 @@ fn html(body: String) -> Response {
         .into_response()
 }
 
-async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError> {
-    // NOCASE ordering; see list_recipes.
-    sqlx::query_as::<_, RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE"))
-        .fetch_all(&state.pool).await.map_err(internal_error)
+#[derive(FromRow)]
+struct PublicRow {
+    #[sqlx(flatten)]
+    revision: RevisionRow,
+    added: String,
+    #[sqlx(skip)]
+    title_rank: usize,
+    #[sqlx(skip)]
+    added_rank: usize,
+}
+
+async fn public_rows(state: &RecipeService, newest: bool) -> Result<Vec<PublicRow>, ApiError> {
+    let mut rows = sqlx::query_as::<_, PublicRow>(&format!("SELECT {REVISION_COLUMNS}, COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) AS added FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE, p.id"))
+        .fetch_all(&state.pool).await.map_err(internal_error)?;
+    for (rank, row) in rows.iter_mut().enumerate() {
+        row.title_rank = rank;
+    }
+    rows.sort_by_cached_key(|row| {
+        std::cmp::Reverse(chrono::DateTime::parse_from_rfc3339(&row.added).ok())
+    });
+    for (rank, row) in rows.iter_mut().enumerate() {
+        row.added_rank = rank;
+    }
+    if !newest {
+        rows.sort_by_key(|row| row.title_rank);
+    }
+    Ok(rows)
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {

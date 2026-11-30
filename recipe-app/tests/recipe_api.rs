@@ -66,6 +66,158 @@ fn error(result: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn tag_route_retains_sort_and_filters_on_reload() {
+    let app = support::TestApp::start().await;
+    let apple = publish(&app, json!({"title":"Apple soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    let zebra = publish(&app, json!({"title":"Zebra soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    for (recipe, date) in [
+        (&apple, "2020-01-01T00:00:00Z"),
+        (&zebra, "2021-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE recipe_revisions SET created_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["revision"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let page = app
+        .get("/tags/soup?sort=added&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(page.find("Zebra soup").unwrap() < page.find("Apple soup").unwrap());
+    assert!(page.contains("name=\"q\" value=\"soup\""));
+    assert!(page.contains("name=\"quick\" value=\"true\""));
+    assert!(page.contains("name=\"tag\" value=\"soup\""));
+    let page = app
+        .get("/tags/soup?sort=title&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"title\" aria-pressed=\"true\""));
+    assert!(page.find("Apple soup").unwrap() < page.find("Zebra soup").unwrap());
+}
+
+#[tokio::test]
+async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
+    let app = support::TestApp::start().await;
+    let first = publish(
+        &app,
+        json!({"title":"Zebra soup","servings":2,"tags":["soup"],"body":"Add @water{1%l}."}),
+    )
+    .await;
+    let second = publish(
+        &app,
+        json!({"title":"Apple soup","servings":2,"tags":["soup"],"body":"Add @water{1%l}."}),
+    )
+    .await;
+    let third = publish(
+        &app,
+        json!({"title":"Banana bread","servings":2,"tags":["baking"],"body":"Add @flour{1%g}."}),
+    )
+    .await;
+    for (recipe, date) in [
+        (&first, "2020-01-01T00:00:00Z"),
+        (&second, "2021-01-01T00:00:00Z"),
+        (&third, "2021-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE recipe_revisions SET created_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["revision"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let id = first["recipe"]["id"].as_str().unwrap();
+    let draft = tool(
+        &app,
+        "save_draft",
+        json!({"recipe_id":id,"document":{"description":"Edited"}}),
+    )
+    .await;
+    let edited = tool(
+        &app,
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":draft["revision"]}),
+    )
+    .await;
+    let revision = edited["recipe"]["revision"].as_str().unwrap();
+    let page = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("2020-01-01"));
+    assert!(page.contains(&format!("Revision {}", &revision[..12])));
+
+    let deleted = tool(
+        &app,
+        "delete_recipe",
+        json!({"id":id,"base_revision":revision}),
+    )
+    .await;
+    assert!(!app
+        .get("/recipes")
+        .await
+        .text()
+        .await
+        .unwrap()
+        .contains("Zebra soup"));
+    tool(
+        &app,
+        "restore_recipe",
+        json!({"id":id,"base_revision":deleted["revision"]}),
+    )
+    .await;
+    let page = app.get("/recipes").await.text().await.unwrap();
+    assert!(page.find("Apple soup").unwrap() < page.find("Banana bread").unwrap());
+    assert!(page.find("Banana bread").unwrap() < page.find("Zebra soup").unwrap());
+    assert!(page.contains("2020-01-01"));
+    let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
+    assert!(newest.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(newest.find("Apple soup").unwrap() < newest.find("Banana bread").unwrap());
+    assert!(newest.find("Banana bread").unwrap() < newest.find("Zebra soup").unwrap());
+    assert!(newest.contains("tag=soup&amp;sort=added"));
+    let filtered = app
+        .get("/recipes?sort=added&q=soup&tag=soup")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(filtered.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(filtered.contains("href=\"/recipes?sort=added\">Clear filters"));
+    assert!(filtered.find("Apple soup").unwrap() < filtered.find("Zebra soup").unwrap());
+    assert!(!filtered.contains("Banana bread"));
+    let detail = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(detail.contains("2020-01-01"));
+    // Imported nanoseconds and native millisecond timestamps must compare as
+    // instants, rather than by their differently padded text representations.
+    for (recipe, date) in [
+        (&second, "2021-01-01T00:00:00.1Z"),
+        (&third, "2021-01-01T00:00:00.100000001Z"),
+    ] {
+        sqlx::query("UPDATE recipes SET added_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["id"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
+    assert!(newest.find("Banana bread").unwrap() < newest.find("Apple soup").unwrap());
+}
+
+#[tokio::test]
 async fn drafts_are_private_inert_revision_checked_and_publish_atomically() {
     let app = support::TestApp::start().await;
     app.configure_second_token().await;
@@ -1149,10 +1301,11 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(app.get("/tags/soup").await.status().is_success());
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
+    assert!(browse.contains("href=\"/recipes.pdf\">Printable cookbook</a>"));
     for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
         assert!(browse.contains(label));
     }
-    assert!(!browse.contains("name=\"q\""));
+    assert!(browse.contains("type=\"search\" name=\"q\""));
     assert!(browse.contains("href=\"/ingredients\""));
     let matching = app
         .get("/recipes?tag=side%20dish&quick=true")

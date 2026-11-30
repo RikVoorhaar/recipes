@@ -34,6 +34,11 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     let source = support::TestApp::start().await;
     let base = source.url("");
     let seed = publish(&base, json!({"title":"Tomato soup","description":"A warming lunch","servings":2,"tags":["soup"],"source_url":"https://example.org/legacy","references":[{"name":"Grandma’s notebook"},{"name":"Web","url":"https://example.org/web"}],"body":"Cook @tomato{200%g} with @salt{2%g}."})).await;
+    sqlx::query("UPDATE recipe_revisions SET created_at='2020-01-02T00:00:00Z' WHERE id=?")
+        .bind(seed["revision"].as_str().unwrap())
+        .execute(source.pool())
+        .await
+        .unwrap();
     let ingredients = call(&base, "list_ingredients", json!({})).await;
     let tomato = ingredients
         .as_array()
@@ -86,6 +91,11 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         json!({"title":"Retired soup","servings":1,"body":"Heat water."}),
     )
     .await;
+    sqlx::query("UPDATE recipe_revisions SET created_at='2019-01-02T00:00:00Z' WHERE id=?")
+        .bind(old["revision"].as_str().unwrap())
+        .execute(source.pool())
+        .await
+        .unwrap();
     call(
         &base,
         "delete_recipe",
@@ -112,6 +122,11 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         .split_once("\n---\n")
         .unwrap();
     assert!(front.contains("Grandma’s notebook"));
+    let metadata: serde_yaml::Value = serde_yaml::from_str(front).unwrap();
+    assert_eq!(
+        metadata["added_at"].as_str(),
+        Some("2020-01-02T00:00:00.000000000Z")
+    );
     assert!(!body.contains("Grandma’s notebook"));
     book_archive::write_tree(&tree, snapshot).unwrap();
     let db = tmp.path().join("restored.sqlite");
@@ -120,6 +135,18 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         .await
         .unwrap();
     let target = database::connect(&db).await.unwrap();
+    let restored_times: (String, String, i64) = sqlx::query_as("SELECT p.added_at, v.created_at, (SELECT COUNT(*) FROM recipe_revisions WHERE recipe_id=p.id) FROM recipes p JOIN recipe_revisions v ON v.id=p.current_revision_id WHERE p.id=?")
+        .bind(id).fetch_one(&target).await.unwrap();
+    assert_eq!(restored_times.0, "2020-01-02T00:00:00.000000000Z");
+    assert_eq!(
+        restored_times.1,
+        attached["revision_created_at"].as_str().unwrap()
+    );
+    assert_eq!(restored_times.2, 1);
+    let resnapshot = book_snapshot::capture(&target, Arc::new(FileImageStorage::new(&content)))
+        .await
+        .unwrap();
+    assert_eq!(book_archive::read_tree(&tree).unwrap().1, resnapshot.files);
     recipe_app::configure_tokens(&target, &["integration:test-secret".into()])
         .await
         .unwrap();
@@ -148,7 +175,23 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         assert_eq!(a.status(), 200, "{path}");
         assert_eq!(a.status(), b.status(), "{path}");
         let bytes = a.bytes().await.unwrap();
-        assert_eq!(bytes, b.bytes().await.unwrap(), "{path}");
+        let target_bytes = b.bytes().await.unwrap();
+        if path.starts_with(&format!("/recipes/{id}")) && !path.contains(".pdf") {
+            let source_html = String::from_utf8_lossy(&bytes);
+            let target_html = String::from_utf8_lossy(&target_bytes);
+            let normalize_revision = |html: &str| {
+                let (before, rest) = html.split_once(" · Revision ").unwrap();
+                let (_, after) = rest.split_once("</p>").unwrap();
+                format!("{before}</p>{after}")
+            };
+            assert_eq!(
+                normalize_revision(&source_html),
+                normalize_revision(&target_html),
+                "{path}"
+            );
+        } else {
+            assert_eq!(bytes, target_bytes, "{path}");
+        }
         if path.ends_with("?servings=4") && !path.contains(".pdf") {
             assert!(String::from_utf8_lossy(&bytes).contains("400 g"));
         }
@@ -196,6 +239,12 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     )
     .await;
     assert_eq!(undeleted["deleted"], false);
+    let restored_date: String = sqlx::query_scalar("SELECT added_at FROM recipes WHERE id=?")
+        .bind(deleted_id)
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    assert_eq!(restored_date, "2019-01-02T00:00:00.000000000Z");
     assert_eq!(
         client
             .get(format!("{restored}/recipes/{deleted_id}"))

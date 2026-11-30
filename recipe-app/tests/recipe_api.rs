@@ -868,11 +868,21 @@ async fn ingredient_only_method_steps_are_preserved_and_numbered() {
         json!({"title":"Ingredient step","servings":2,"body":"@salt{1%g}\n\n@pepper{2%g}\n\nMix @salt."}),
     ).await;
     let id = created["recipe"]["id"].as_str().unwrap();
-    let html = app.get(&format!("/recipes/{id}")).await.text().await.unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
     assert!(html.contains("href=\"#step-1\""), "{html}");
     assert!(html.contains("href=\"#step-2\""), "{html}");
     assert!(html.contains("href=\"#step-3\""), "{html}");
-    let pdf = app.get(&format!("/recipes/{id}.pdf")).await.bytes().await.unwrap();
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
     let text = pdf_extract::extract_text_from_mem(&pdf).unwrap();
     let (_, method) = text.split_once("Method").unwrap();
     assert!(method.contains("2 g pepper"), "{text}");
@@ -895,10 +905,7 @@ async fn unbreakable_ingredient_word_returns_fit_error() {
     assert_eq!(response.status(), 422);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "print_does_not_fit");
-    assert!(error["message"]
-        .as_str()
-        .unwrap()
-        .contains("ingredient word"));
+    assert!(error["message"].as_str().unwrap().contains("too wide"));
 }
 
 #[tokio::test]

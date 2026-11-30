@@ -49,6 +49,47 @@ const WORD_CHECK: &str = r#"
   }
 }
 "#;
+// Page counts do not detect text extending beyond a column. Measure unbreakable
+// runs at the actual panel sizes, including the space occupied by auto columns.
+const TEXT_CHECK: &str = r#"
+#import sys: inputs
+#set text(font: "Lora")
+#context {
+  let recipe = json.decode(inputs.recipe)
+  let size = inputs.font-size * 1pt
+  let too-wide = false
+  let check(value, width, scale: 1.0, weight: "regular") = {
+    value.split(regex("[ \t\r\n]+")).any(word =>
+      measure(text(size: size * scale, weight: weight, word)).width > width)
+  }
+  if inputs.panel == "left" {
+    too-wide = too-wide or check(recipe.description, 124.5mm)
+    for ingredient in recipe.ingredients {
+      let quantity-width = measure(text(size: size, ingredient.quantity)).width
+      let badges-width = 0pt
+      for number in ingredient.steps {
+        badges-width += measure(text(size: size * 0.9, weight: "bold", str(number))).width + 4pt + 0.5mm
+      }
+      let name-width = 124.5mm - 4mm - quantity-width - badges-width
+      too-wide = too-wide or name-width < 0pt
+      let name = ingredient.name + if ingredient.optional { "\u{a0}(optional)" } else { "" }
+      too-wide = too-wide or check(name, name-width, weight: "semibold")
+      too-wide = too-wide or check(ingredient.quantity, 124.5mm - 4mm - badges-width)
+      too-wide = too-wide or check(ingredient.note, 124.5mm, scale: 0.85)
+    }
+  } else {
+    too-wide = too-wide or check(recipe.notes, 124.5mm)
+    for step in recipe.instructions {
+      let width = if step.number == none { 124.5mm } else { 115.5mm }
+      if step.title != none { too-wide = too-wide or check(step.title, width, weight: "semibold") }
+      // Adjacent fragments can form one unbreakable word.
+      too-wide = too-wide or check(step.parts.map(part => part.text).join(), width, weight: "semibold")
+    }
+  }
+  [x]
+  if too-wide { pagebreak(); [x] }
+}
+"#;
 const LORA: &[u8] = include_bytes!("../assets/Lora.ttf");
 const FIT_SIZES: [u8; 4] = [11, 10, 9, 8];
 const METHOD_SIZES: [u8; 5] = [12, 11, 10, 9, 8];
@@ -59,6 +100,7 @@ pub(super) enum RenderError {
     DoesNotFit { pages: usize, title: Option<String> },
     TitleDoesNotFit { title: Option<String> },
     IngredientWordDoesNotFit { title: Option<String> },
+    TextDoesNotFit { title: Option<String> },
     Compile(String),
 }
 
@@ -72,6 +114,7 @@ impl fmt::Display for RenderError {
             Self::Compile(message) => write!(f, "Recipe PDF compilation failed: {message}"),
             Self::TitleDoesNotFit { .. } => write!(f, "Recipe title does not fit on one line at the minimum font size of 9 pt"),
             Self::IngredientWordDoesNotFit { .. } => write!(f, "An ingredient word is too wide to fit in the method panel at 8 pt"),
+            Self::TextDoesNotFit { .. } => write!(f, "Recipe text is too wide to fit at 8 pt"),
         }
     }
 }
@@ -141,6 +184,9 @@ pub(super) fn render_collection(
                         title: Some(recipe.title.clone()),
                     }
                 }
+                RenderError::TextDoesNotFit { .. } => RenderError::TextDoesNotFit {
+                    title: Some(recipe.title.clone()),
+                },
                 other => other,
             })?;
         combined.pages.extend(document.pages);
@@ -190,6 +236,21 @@ fn render_document(
             .map_err(|error| RenderError::Compile(error.to_string()))?;
         Ok(document.pages.len() == 1)
     };
+    let text_engine = TypstEngine::builder()
+        .main_file(TEXT_CHECK)
+        .fonts([LORA])
+        .build();
+    let text_fits = |panel: &str, size: u8| -> Result<bool, RenderError> {
+        let mut inputs = Dict::new();
+        inputs.insert("recipe".into(), recipe_json.clone().into_value());
+        inputs.insert("font-size".into(), f64::from(size).into_value());
+        inputs.insert("panel".into(), panel.to_owned().into_value());
+        let document: PagedDocument = text_engine
+            .compile_with_input(inputs)
+            .output
+            .map_err(|error| RenderError::Compile(error.to_string()))?;
+        Ok(document.pages.len() == 1)
+    };
     let compile = |panel: &str,
                    left: u8,
                    right: u8,
@@ -209,6 +270,12 @@ fn render_document(
     let mut left_fit = None;
     let mut left_pages = 0;
     for size in FIT_SIZES {
+        if !text_fits("left", size)? {
+            if size == 8 {
+                return Err(RenderError::TextDoesNotFit { title: None });
+            }
+            continue;
+        }
         for height in if image.is_some() {
             &IMAGE_HEIGHTS[..]
         } else {
@@ -240,6 +307,12 @@ fn render_document(
         if !words_fit(size)? {
             if size == 8 {
                 return Err(RenderError::IngredientWordDoesNotFit { title: None });
+            }
+            continue;
+        }
+        if !text_fits("right", size)? {
+            if size == 8 {
+                return Err(RenderError::TextDoesNotFit { title: None });
             }
             continue;
         }
@@ -346,5 +419,28 @@ mod tests {
             render(&recipe, None),
             Err(RenderError::IngredientWordDoesNotFit { .. })
         ));
+    }
+
+    #[test]
+    fn unbreakable_text_in_each_panel_fails_instead_of_overflowing() {
+        for field in 0..7 {
+            let mut recipe = fixture();
+            recipe.gather_ingredients.truncate(1);
+            let word = "W".repeat(300);
+            match field {
+                0 => recipe.description = word,
+                1 => recipe.notes = Some(word),
+                2 => recipe.print_method[0].parts = vec![InstructionPart::Text(word)],
+                3 => recipe.gather_ingredients[0].name = word,
+                4 => recipe.gather_ingredients[0].quantity = word,
+                5 => recipe.gather_ingredients[0].note = word,
+                _ => recipe.print_method[0].title = Some(word),
+            }
+            let result = render(&recipe, None);
+            assert!(
+                matches!(result, Err(RenderError::TextDoesNotFit { .. })),
+                "field {field}: {result:?}"
+            );
+        }
     }
 }

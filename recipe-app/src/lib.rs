@@ -1354,6 +1354,14 @@ fn render_error(error: pdf::RenderError) -> ApiError {
             "recipe_title": title,
             "minimum_font_size_pt": 8,
         })),
+        pdf::RenderError::TextDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe text is too wide to fit at the minimum font size of 8 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_font_size_pt": 8,
+        })),
         pdf::RenderError::Compile(message) => internal_error(message),
     }
 }
@@ -1459,7 +1467,8 @@ async fn validate_recipe(
         Err(
             pdf::RenderError::DoesNotFit { .. }
             | pdf::RenderError::TitleDoesNotFit { .. }
-            | pdf::RenderError::IngredientWordDoesNotFit { .. },
+            | pdf::RenderError::IngredientWordDoesNotFit { .. }
+            | pdf::RenderError::TextDoesNotFit { .. },
         ) => (false, None, "does_not_fit"),
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
     };

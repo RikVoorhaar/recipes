@@ -7,8 +7,10 @@ the right panel has the method and notes. Ingredient badges identify the steps
 where each ingredient is used. Source references and tags remain on the web
 page and are not printed.
 The collection download at `/recipes.pdf` contains all currently published
-recipes in title order, at their original serving counts. The individual
-download uses the serving count selected on the recipe page.
+recipes in title order, at their original serving counts, regardless of browse
+filters. If there are no published recipes, it returns a `not_found` error
+(HTTP 404). The individual download uses the serving count selected on the
+recipe page.
 
 Print single-sided on landscape A4 at actual size, then fold down the center
 with the printed side outward: the left panel becomes the front and the right

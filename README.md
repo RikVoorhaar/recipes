@@ -1,5 +1,8 @@
 # Recipe App
 
+Individual recipes and the full cookbook can be downloaded as PDFs. See
+[recipe printing](docs/recipe-printing.md) for page layout and printer settings.
+
 ## OpenCode quickstart
 
 Connect using the remote MCP endpoint. Modern and older clients are supported;

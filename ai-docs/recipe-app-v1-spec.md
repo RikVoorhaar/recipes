@@ -1,7 +1,8 @@
 # Recipe App — v1 Implementation Spec
 
 Status: historical v1 design; superseded by the current implementation and README.
-This document describes the v1 REST API and is not current guidance.
+This document describes the v1 REST API and is not current guidance. See
+[recipe printing](../docs/recipe-printing.md) for the current print design.
 
 ## 1. Purpose
 

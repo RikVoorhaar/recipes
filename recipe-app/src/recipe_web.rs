@@ -1,9 +1,95 @@
-//! The cooking view: map authored Cooklang amounts to steps without changing
-//! the scaled JSON or print representations.
+//! Shared gathering list and cooking view for scaled Cooklang recipes.
 use crate::{escape_html, format_quantity, method_content, normalize, ScaledRecipe};
 use cooklang::{quantity::Quantity, Content, Converter, Ingredient, Item, Modifiers, Recipe};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
+
+#[derive(Clone, serde::Serialize)]
+pub(super) struct GatherIngredient {
+    pub name: String,
+    pub quantity: String,
+    #[serde(skip)]
+    pub(super) amount_html: String,
+    pub note: String,
+    pub optional: bool,
+    pub steps: Vec<usize>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(super) struct PrintStep {
+    pub number: Option<usize>,
+    pub title: Option<String>,
+    pub parts: Vec<crate::InstructionPart>,
+}
+
+fn join_plain_parts(parts: Vec<crate::InstructionPart>) -> Vec<crate::InstructionPart> {
+    let mut joined = Vec::new();
+    for part in parts {
+        match (joined.last_mut(), part) {
+            (Some(crate::InstructionPart::Text(previous)), crate::InstructionPart::Text(text)) => {
+                previous.push_str(&text);
+            }
+            (_, part) => joined.push(part),
+        }
+    }
+    joined
+}
+
+pub(super) fn print_method(
+    recipe: &Recipe,
+    declarations: &HashMap<usize, String>,
+    instructions: &[Vec<crate::InstructionPart>],
+) -> Vec<PrintStep> {
+    let mut number = 0;
+    method_content(recipe, !declarations.is_empty())
+        .zip(instructions)
+        .map(|((title, content), parts)| {
+            let Content::Step(step) = content else {
+                return PrintStep {
+                    number: None,
+                    title: None,
+                    parts: parts.clone(),
+                };
+            };
+            number += 1;
+            let mut result = Vec::new();
+            for (item, part) in step.items.iter().zip(parts) {
+                if let Item::Ingredient { index } = item {
+                    let ingredient = &recipe.ingredients[*index];
+                    let phrase = ingredient
+                        .quantity
+                        .as_ref()
+                        .map(|q| format!("{} {}", format_quantity(q), part.text()))
+                        .unwrap_or_else(|| part.text().to_owned());
+                    if ingredient.relation.is_intermediate_reference()
+                        || (ingredient.relation.is_regular_reference()
+                            && ingredient.quantity.is_none())
+                    {
+                        result.push(crate::InstructionPart::Text(phrase));
+                    } else {
+                        result.push(crate::InstructionPart::Ingredient(phrase));
+                    }
+                    if let Some(note) = ingredient.note.as_deref().filter(|note| !note.is_empty()) {
+                        result.push(crate::InstructionPart::Text(format!(" ({note})")));
+                    }
+                    if ingredient.modifiers().contains(Modifiers::OPT) {
+                        // Keep the label with the ingredient at a line break.
+                        result.push(crate::InstructionPart::Text(
+                            "\u{00a0}(optional)".to_owned(),
+                        ));
+                    }
+                } else {
+                    result.push(part.clone());
+                }
+            }
+            PrintStep {
+                number: Some(number),
+                title: title.map(str::to_owned),
+                parts: join_plain_parts(result),
+            }
+        })
+        .collect()
+}
 
 #[derive(Default)]
 struct Gather {
@@ -36,10 +122,15 @@ fn gather_key(
     }
     if ingredient.relation.is_regular_reference() {
         let (parent, _) = ingredient.relation.references_to()?;
-        return ingredient.quantity.as_ref().map(|_| {
-            let original = &ingredients[parent];
-            // A note can describe a different preparation, and an optional
-            // portion must not become part of a required total.
+        let original = &ingredients[parent];
+        if ingredient.quantity.is_none() {
+            // A later unmeasured use contributes a step badge, not a new
+            // amount or row. Hidden origins must remain hidden.
+            return (!original.modifiers().contains(Modifiers::HIDDEN)).then_some(parent);
+        }
+        // A note can describe a different preparation, and an optional
+        // portion must not become part of a required total.
+        return Some(
             if ingredient.note == original.note
                 && ingredient.modifiers().contains(Modifiers::OPT)
                     == original.modifiers().contains(Modifiers::OPT)
@@ -48,8 +139,8 @@ fn gather_key(
                 parent
             } else {
                 index
-            }
-        });
+            },
+        );
     }
     if ingredient.quantity.is_none() && ingredient.note.is_none() {
         if let Some(Some(parent)) = declared.get(&normalize(&ingredient.name)) {
@@ -63,12 +154,11 @@ fn gather_key(
     Some(index)
 }
 
-pub(super) fn render(
+pub(super) fn gather(
     recipe: &Recipe,
     declarations: &HashMap<usize, String>,
-    view: &ScaledRecipe,
     converter: &Converter,
-) -> (String, String) {
+) -> Vec<GatherIngredient> {
     let mut declared = HashMap::new();
     for &index in declarations.keys() {
         // Duplicate declarations make an unmeasured mention ambiguous.
@@ -95,7 +185,77 @@ pub(super) fn render(
             }
         }
     }
+    let mut number = 0;
+    for (_, content) in method_content(recipe, !declarations.is_empty()) {
+        let Content::Step(step) = content else {
+            continue;
+        };
+        number += 1;
+        for item in &step.items {
+            if let Item::Ingredient { index } = item {
+                if let Some(row) = keys[*index].and_then(|key| gather.get_mut(&key)) {
+                    if row.steps.last() != Some(&number) {
+                        row.steps.push(number);
+                    }
+                }
+            }
+        }
+    }
+    gather
+        .into_iter()
+        .map(|(key, row)| {
+            let ingredient = &recipe.ingredients[key];
+            let note = ingredient
+                .note
+                .iter()
+                .chain(declarations.get(&key))
+                .map(String::as_str)
+                .filter(|note| !note.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let amount_html = row
+                .amounts
+                .iter()
+                .map(|amount| {
+                    let formatted = format_quantity(amount);
+                    match amount.unit().and_then(|unit| {
+                        formatted
+                            .strip_suffix(&format!(" {unit}"))
+                            .map(|value| (value, unit))
+                    }) {
+                        Some((value, unit)) => format!(
+                            "{} <span class=\"gather-unit\">{}</span>",
+                            escape_html(value),
+                            escape_html(unit)
+                        ),
+                        None => escape_html(&formatted),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            GatherIngredient {
+                name: ingredient.display_name().into_owned(),
+                quantity: row
+                    .amounts
+                    .iter()
+                    .map(format_quantity)
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+                amount_html,
+                note,
+                optional: ingredient.modifiers().contains(Modifiers::OPT),
+                steps: row.steps,
+            }
+        })
+        .collect()
+}
 
+pub(super) fn render(
+    recipe: &Recipe,
+    declarations: &HashMap<usize, String>,
+    view: &ScaledRecipe,
+    _converter: &Converter,
+) -> (String, String) {
     let mut titles = Vec::new();
     let mut method = String::new();
     let mut list_open = false;
@@ -116,13 +276,6 @@ pub(super) fn render(
             }
             continue;
         };
-        // A list with no action does not need a pretend step.
-        if step.items.iter().all(|item| {
-            matches!(item, Item::Ingredient { .. })
-                || matches!(item, Item::Text { value } if value.trim().is_empty())
-        }) {
-            continue;
-        }
         let number = titles.len() + 1;
         titles.push(title);
         if !list_open {
@@ -147,11 +300,6 @@ pub(super) fn render(
             match item {
                 Item::Ingredient { index } => {
                     let ingredient = &recipe.ingredients[*index];
-                    if let Some(row) = keys[*index].and_then(|key| gather.get_mut(&key)) {
-                        if row.steps.last() != Some(&number) {
-                            row.steps.push(number);
-                        }
-                    }
                     let phrase = match &ingredient.quantity {
                         Some(amount) => format!("{} {}", format_quantity(amount), part.text()),
                         None => part.text().to_owned(),
@@ -185,50 +333,22 @@ pub(super) fn render(
     }
 
     let mut ingredients = String::from("<ul class=\"ingredient-list\" role=\"list\">");
-    for (key, row) in gather {
-        let ingredient = &recipe.ingredients[key];
-        let amounts = row
-            .amounts
-            .iter()
-            .map(|amount| {
-                let formatted = format_quantity(amount);
-                match amount.unit() {
-                    Some(unit) => {
-                        let suffix = format!(" {unit}");
-                        match formatted.strip_suffix(&suffix) {
-                            Some(value) => format!(
-                                "{} <span class=\"gather-unit\">{}</span>",
-                                escape_html(value),
-                                escape_html(unit)
-                            ),
-                            None => escape_html(&formatted),
-                        }
-                    }
-                    None => escape_html(&formatted),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" + ");
+    for row in &view.gather_ingredients {
+        let amounts = &row.amount_html;
         let _ = write!(
             ingredients,
             "<li><span class=\"gather-name\">{}</span> <span class=\"gather-amount\">{}</span>",
-            escape_html(&ingredient.display_name()),
+            escape_html(&row.name),
             amounts
         );
-        let notes = ingredient
-            .note
-            .iter()
-            .chain(declarations.get(&key))
-            .map(String::as_str)
-            .filter(|note| !note.is_empty())
-            .chain(
-                ingredient
-                    .modifiers()
-                    .contains(Modifiers::OPT)
-                    .then_some("optional"),
-            )
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let notes = [
+            (!row.note.is_empty()).then_some(row.note.as_str()),
+            row.optional.then_some("optional"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
         if !notes.is_empty() {
             let _ = write!(
                 ingredients,
@@ -263,6 +383,25 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use cooklang::quantity::Number;
+
+    #[test]
+    fn print_plain_fragments_keep_their_exact_text() {
+        use crate::InstructionPart::{Ingredient, Text};
+        let parts = super::join_plain_parts(vec![
+            Text("Add the ".into()),
+            Text("onion".into()),
+            Text(", garlic, ".into()),
+            Text("tomato".into()),
+            Text(", and ".into()),
+            Ingredient("2 g salt".into()),
+            Text(" to ".into()),
+            Text("the pan.".into()),
+        ]);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].text(), "Add the onion, garlic, tomato, and ");
+        assert_eq!(parts[1].text(), "2 g salt");
+        assert_eq!(parts[2].text(), " to the pan.");
+    }
 
     #[test]
     fn decimal_display_rounds_noise_without_erasing_small_amounts() {

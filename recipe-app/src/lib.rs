@@ -1261,17 +1261,45 @@ async fn pdf_workers_are_bounded_and_permits_released() {
         .unwrap()
         .unwrap();
     drop((second, third));
+
+    // Cancelling the request must not release a permit while its blocking
+    // render continues in the background.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let request = tokio::spawn(async move {
+        let permit = pdf_permit().await.unwrap();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = started_tx.send(());
+            let _ = finish_rx.recv();
+        })
+        .await;
+    });
+    started_rx.await.unwrap();
+    request.abort();
+    let other = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    finish_tx.send(()).unwrap();
+    let released = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((other, released));
 }
 
 async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
 ) -> Result<Response, ApiError> {
+    let permit = pdf_permit().await?;
     let image = match &view.image {
         Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
         None => None,
     };
-    let permit = pdf_permit().await?;
     let rendered = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         pdf::render(&view, image.as_deref())
@@ -1449,13 +1477,13 @@ async fn validate_recipe(
         image_ref: request.image_ref,
     };
     let view = scaled_view(state, &row, target)?;
+    let permit = pdf_permit().await?;
     let fit_view = view.clone();
     let fit_image = fit_view
         .image
         .as_ref()
         .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
         .transpose()?;
-    let permit = pdf_permit().await?;
     let fit = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         pdf::render(&fit_view, fit_image.as_deref())

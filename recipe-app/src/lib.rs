@@ -1759,18 +1759,10 @@ struct PublicFilter {
 async fn public_tag(
     State(state): State<RecipeService>,
     Path(tag): Path<String>,
+    Query(mut query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    public_index(
-        State(state),
-        Query(PublicFilter {
-            tag: Some(tag),
-            category: None,
-            quick: false,
-            q: None,
-            sort: None,
-        }),
-    )
-    .await
+    query.tag = Some(tag);
+    public_index(State(state), Query(query)).await
 }
 
 async fn public_recipe(

@@ -29,7 +29,7 @@ test("sorts in place, updates filter links and restores history", () => {
   };
   const input = { value: "title" };
   const links = [{ href: "https://example.test/recipes?tag=soup&q=pie" }, { href: "https://example.test/recipes" }];
-  const location = { href: "https://example.test/recipes?tag=soup&q=pie" };
+  const location = { href: "https://example.test/tags/soup?q=pie&quick=true" };
   const document = {
     querySelector: (selector) => selector === ".sort-form" ? form : selector === ".recipe-grid" ? grid : input,
     querySelectorAll: () => links,
@@ -44,10 +44,10 @@ test("sorts in place, updates filter links and restores history", () => {
   assert.equal(buttons[1].attrs["aria-pressed"], "true");
   assert.equal(buttons[0].attrs["aria-pressed"], "false");
   assert.equal(input.value, "added");
-  assert.match(location.href, /tag=soup&q=pie&sort=added/);
+  assert.equal(location.href, "https://example.test/tags/soup?q=pie&quick=true&sort=added");
   assert.match(links[0].href, /tag=soup&q=pie&sort=added/);
   assert.equal(links[1].href, "/recipes?sort=added");
-  location.href = "https://example.test/recipes?tag=soup&q=pie";
+  location.href = "https://example.test/tags/soup?q=pie&quick=true";
   // Browsers resolve relative link.href values before returning them.
   links.forEach((link) => { link.href = new URL(link.href, location.href).href; });
   listeners.popstate();
@@ -55,4 +55,11 @@ test("sorts in place, updates filter links and restores history", () => {
   assert.equal(buttons[0].attrs["aria-pressed"], "true");
   assert.equal(input.value, "title");
   assert.equal(links[1].href, "/recipes");
+  location.href = "https://example.test/tags/soup?q=pie&quick=true&sort=added";
+  links.forEach((link) => { link.href = new URL(link.href, location.href).href; });
+  listeners.popstate();
+  assert.deepEqual(grid.children, [initial[1], initial[0]]);
+  assert.equal(buttons[1].attrs["aria-pressed"], "true");
+  assert.equal(input.value, "added");
+  assert.match(links[0].href, /tag=soup&q=pie&sort=added/);
 });

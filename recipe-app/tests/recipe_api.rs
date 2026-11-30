@@ -66,6 +66,43 @@ fn error(result: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn tag_route_retains_sort_and_filters_on_reload() {
+    let app = support::TestApp::start().await;
+    let apple = publish(&app, json!({"title":"Apple soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    let zebra = publish(&app, json!({"title":"Zebra soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    for (recipe, date) in [
+        (&apple, "2020-01-01T00:00:00Z"),
+        (&zebra, "2021-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE recipe_revisions SET created_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["revision"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let page = app
+        .get("/tags/soup?sort=added&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(page.find("Zebra soup").unwrap() < page.find("Apple soup").unwrap());
+    assert!(page.contains("name=\"q\" value=\"soup\""));
+    assert!(page.contains("name=\"quick\" value=\"true\""));
+    assert!(page.contains("name=\"tag\" value=\"soup\""));
+    let page = app
+        .get("/tags/soup?sort=title&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"title\" aria-pressed=\"true\""));
+    assert!(page.find("Apple soup").unwrap() < page.find("Zebra soup").unwrap());
+}
+
+#[tokio::test]
 async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
     let app = support::TestApp::start().await;
     let first = publish(

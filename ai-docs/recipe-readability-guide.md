@@ -1,5 +1,8 @@
 # Designing recipes for the returning glance
 
+This design review is historical; its v1 print assumptions and proposals are
+superseded by the [current print design](../docs/recipe-printing.md).
+
 **Summary.** Design the recipe for a cook who has just looked back from the pan. They should be able to find their place, see exactly what to add, and tell when to move on without reconstructing the last paragraph. Keep a complete ingredient list for gathering and measuring; repeat each step's own quantities at the point of use. Add a generated “Used in” index running in the opposite direction. Use numbers and descriptive headings as the main landmarks; let restrained color and weight reinforce them. The best direct evidence concerns integrated ingredient information, not a particular palette: in one cooking experiment mean ingredient lookups per session fell from **4.96 to 1.13**, without a significant difference in total completion time ([Buykx, chapter 6, especially Table 38](https://etheses.whiterose.ac.uk/id/eprint/5158/1/Lucy%20Buykx%20accepted%20thesis.pdf)).
 
 ## Principles to build around

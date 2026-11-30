@@ -1,6 +1,7 @@
 # Recipe App v1 — Staged Implementation Plan
 
 Historical plan: the v1 spec is superseded. This file records the original staged work and is not current implementation guidance.
+See [recipe printing](../docs/recipe-printing.md) for the current print design.
 
 ## Handoff and execution
 

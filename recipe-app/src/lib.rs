@@ -176,6 +176,7 @@ fn app_router(
         .route("/health", get(health))
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
+        .route("/recipes.pdf", get(public_collection_pdf))
         .route("/ingredients", get(public_ingredients))
         .route("/assets/site.css", get(public_stylesheet))
         .route(
@@ -929,6 +930,10 @@ struct ScaledRecipe {
     tags: Vec<String>,
     image: Option<ImageReference>,
     ingredients: Vec<ScaledIngredient>,
+    #[serde(skip)]
+    gather_ingredients: Vec<recipe_web::GatherIngredient>,
+    #[serde(skip)]
+    print_method: Vec<recipe_web::PrintStep>,
     #[serde(serialize_with = "serialize_instruction_text")]
     instructions: Vec<Vec<InstructionPart>>,
     notes: Option<String>,
@@ -1018,44 +1023,45 @@ fn scaled_view_with<T>(
         .collect();
     // Cooklang parses a leading declaration block as a step; omit only one
     // verified against standalone source lines.
-    let instructions = method_content(&recipe, !declaration_notes.is_empty())
-        .map(|(_, content)| match content {
-            cooklang::Content::Step(step) => step
-                .items
-                .iter()
-                .map(|item| match item {
-                    cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
-                    cooklang::Item::Ingredient { index } => {
-                        let ingredient = &recipe.ingredients[*index];
-                        let name = ingredient.display_name().into_owned();
-                        if ingredient.modifiers().is_optional() {
-                            InstructionPart::OptionalIngredient(name)
-                        } else {
-                            InstructionPart::Ingredient(name)
-                        }
-                    }
-                    cooklang::Item::Cookware { index } => {
-                        InstructionPart::Text(recipe.cookware[*index].name.clone())
-                    }
-                    cooklang::Item::Timer { index } => {
-                        let timer = &recipe.timers[*index];
-                        InstructionPart::Text(match (&timer.name, &timer.quantity) {
-                            (Some(name), Some(quantity)) => {
-                                format!("{name} ({})", format_quantity(quantity))
+    let instructions: Vec<Vec<InstructionPart>> =
+        method_content(&recipe, !declaration_notes.is_empty())
+            .map(|(_, content)| match content {
+                cooklang::Content::Step(step) => step
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
+                        cooklang::Item::Ingredient { index } => {
+                            let ingredient = &recipe.ingredients[*index];
+                            let name = ingredient.display_name().into_owned();
+                            if ingredient.modifiers().is_optional() {
+                                InstructionPart::OptionalIngredient(name)
+                            } else {
+                                InstructionPart::Ingredient(name)
                             }
-                            (Some(name), None) => name.clone(),
-                            (None, Some(quantity)) => format_quantity(quantity),
-                            (None, None) => String::new(),
-                        })
-                    }
-                    cooklang::Item::InlineQuantity { index } => {
-                        InstructionPart::Text(format_quantity(&recipe.inline_quantities[*index]))
-                    }
-                })
-                .collect(),
-            cooklang::Content::Text(value) => vec![InstructionPart::Text(value.clone())],
-        })
-        .collect();
+                        }
+                        cooklang::Item::Cookware { index } => {
+                            InstructionPart::Text(recipe.cookware[*index].name.clone())
+                        }
+                        cooklang::Item::Timer { index } => {
+                            let timer = &recipe.timers[*index];
+                            InstructionPart::Text(match (&timer.name, &timer.quantity) {
+                                (Some(name), Some(quantity)) => {
+                                    format!("{name} ({})", format_quantity(quantity))
+                                }
+                                (Some(name), None) => name.clone(),
+                                (None, Some(quantity)) => format_quantity(quantity),
+                                (None, None) => String::new(),
+                            })
+                        }
+                        cooklang::Item::InlineQuantity { index } => InstructionPart::Text(
+                            format_quantity(&recipe.inline_quantities[*index]),
+                        ),
+                    })
+                    .collect(),
+                cooklang::Content::Text(value) => vec![InstructionPart::Text(value.clone())],
+            })
+            .collect();
     let view = ScaledRecipe {
         id: row.recipe_id.clone(),
         title: row.title.clone(),
@@ -1068,6 +1074,12 @@ fn scaled_view_with<T>(
             r#ref: reference,
         }),
         ingredients,
+        gather_ingredients: recipe_web::gather(
+            &recipe,
+            &declaration_notes,
+            state.parser.converter(),
+        ),
+        print_method: recipe_web::print_method(&recipe, &declaration_notes, &instructions),
         instructions,
         notes: row.notes.clone(),
         source_url: row.source_url.clone(),
@@ -1222,18 +1234,79 @@ fn format_quantity_number(number: &cooklang::quantity::Number) -> String {
     }
 }
 
+async fn pdf_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    static PDF_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PDF_WORKERS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(internal_error)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pdf_workers_are_bounded_and_permits_released() {
+    let first = pdf_permit().await.unwrap();
+    let second = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    drop(first);
+    let third = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((second, third));
+
+    // Cancelling the request must not release a permit while its blocking
+    // render continues in the background.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let request = tokio::spawn(async move {
+        let permit = pdf_permit().await.unwrap();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = started_tx.send(());
+            let _ = finish_rx.recv();
+        })
+        .await;
+    });
+    started_rx.await.unwrap();
+    request.abort();
+    let other = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    finish_tx.send(()).unwrap();
+    let released = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((other, released));
+}
+
 async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
 ) -> Result<Response, ApiError> {
+    let permit = pdf_permit().await?;
     let image = match &view.image {
         Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
         None => None,
     };
-    let rendered = tokio::task::spawn_blocking(move || pdf::render(&view, image.as_deref()))
-        .await
-        .map_err(internal_error)?
-        .map_err(render_error)?;
+    let rendered = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&view, image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(render_error)?;
     let mut response = rendered.bytes.into_response();
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
@@ -1246,16 +1319,76 @@ async fn render_pdf_response(
     Ok(response)
 }
 
+async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
+    let permit = pdf_permit().await?;
+    let mut recipes = Vec::new();
+    for row in public_rows(&state).await? {
+        let view = scaled_view(&state, &row, row.servings as u32)?;
+        let image = view
+            .image
+            .as_ref()
+            .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
+            .transpose()?;
+        recipes.push((view, image));
+    }
+    if recipes.is_empty() {
+        return Err(ApiError::new("not_found", "No recipes to print"));
+    }
+    let bytes = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render_collection(&recipes)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(render_error)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/pdf"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"recipes.pdf\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 fn render_error(error: pdf::RenderError) -> ApiError {
     match error {
-        pdf::RenderError::DoesNotFit { pages } => ApiError::new(
+        pdf::RenderError::DoesNotFit { pages, title } => ApiError::new(
             "print_does_not_fit",
-            "Recipe does not fit on one A4 page at font sizes from 11 pt down to 8 pt",
+            "Recipe does not fit on one landscape A4 page at the minimum font size of 8 pt",
         )
         .with_details(serde_json::json!({
             "page_count_at_minimum_font_size": pages,
+            "recipe_title": title,
             "minimum_font_size_pt": 8,
-            "maximum_font_size_pt": 11
+            "maximum_font_size_pt": 12
+        })),
+        pdf::RenderError::TitleDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe title does not fit on one line at the minimum font size of 9 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_title_font_size_pt": 9,
+        })),
+        pdf::RenderError::IngredientWordDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "An ingredient word is too wide to fit in the method panel at 8 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_font_size_pt": 8,
+        })),
+        pdf::RenderError::TextDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe text is too wide to fit at the minimum font size of 8 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_font_size_pt": 8,
         })),
         pdf::RenderError::Compile(message) => internal_error(message),
     }
@@ -1344,18 +1477,27 @@ async fn validate_recipe(
         image_ref: request.image_ref,
     };
     let view = scaled_view(state, &row, target)?;
+    let permit = pdf_permit().await?;
     let fit_view = view.clone();
     let fit_image = fit_view
         .image
         .as_ref()
         .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
         .transpose()?;
-    let fit = tokio::task::spawn_blocking(move || pdf::render(&fit_view, fit_image.as_deref()))
-        .await
-        .map_err(internal_error)?;
+    let fit = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&fit_view, fit_image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?;
     let (fits, font_size_pt, status) = match fit {
         Ok(rendered) => (true, Some(rendered.font_size_pt), "fits"),
-        Err(pdf::RenderError::DoesNotFit { .. }) => (false, None, "does_not_fit"),
+        Err(
+            pdf::RenderError::DoesNotFit { .. }
+            | pdf::RenderError::TitleDoesNotFit { .. }
+            | pdf::RenderError::IngredientWordDoesNotFit { .. }
+            | pdf::RenderError::TextDoesNotFit { .. },
+        ) => (false, None, "does_not_fit"),
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
     };
     Ok(serde_json::json!({
@@ -1593,7 +1735,7 @@ async fn public_index(
         }
         category_filters.push_str("</nav>");
     }
-    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><section class=\"browse-panel\" aria-label=\"Browse recipes\"><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" href=\"{}\"{}>Quick</a> {clear}</div></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section>", if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" });
+    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><p><a class=\"button button-secondary\" href=\"/recipes.pdf\">Printable cookbook</a></p><section class=\"browse-panel\" aria-label=\"Browse recipes\"><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" href=\"{}\"{}>Quick</a> {clear}</div></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section>", if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" });
     Ok(public_page("Rik’s Cookbook", &content))
 }
 

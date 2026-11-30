@@ -43,13 +43,13 @@ pub(super) fn print_method(
     let mut number = 0;
     method_content(recipe, !declarations.is_empty())
         .zip(instructions)
-        .filter_map(|((title, content), parts)| {
+        .map(|((title, content), parts)| {
             let Content::Step(step) = content else {
-                return Some(PrintStep {
+                return PrintStep {
                     number: None,
                     title: None,
                     parts: parts.clone(),
-                });
+                };
             };
             number += 1;
             let mut result = Vec::new();
@@ -82,11 +82,11 @@ pub(super) fn print_method(
                     result.push(part.clone());
                 }
             }
-            Some(PrintStep {
+            PrintStep {
                 number: Some(number),
                 title: title.map(str::to_owned),
                 parts: join_plain_parts(result),
-            })
+            }
         })
         .collect()
 }

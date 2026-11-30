@@ -1234,6 +1234,35 @@ fn format_quantity_number(number: &cooklang::quantity::Number) -> String {
     }
 }
 
+async fn pdf_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    static PDF_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PDF_WORKERS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(internal_error)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pdf_workers_are_bounded_and_permits_released() {
+    let first = pdf_permit().await.unwrap();
+    let second = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    drop(first);
+    let third = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((second, third));
+}
+
 async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
@@ -1242,10 +1271,14 @@ async fn render_pdf_response(
         Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
         None => None,
     };
-    let rendered = tokio::task::spawn_blocking(move || pdf::render(&view, image.as_deref()))
-        .await
-        .map_err(internal_error)?
-        .map_err(render_error)?;
+    let permit = pdf_permit().await?;
+    let rendered = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&view, image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(render_error)?;
     let mut response = rendered.bytes.into_response();
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
@@ -1259,6 +1292,7 @@ async fn render_pdf_response(
 }
 
 async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
+    let permit = pdf_permit().await?;
     let mut recipes = Vec::new();
     for row in public_rows(&state).await? {
         let view = scaled_view(&state, &row, row.servings as u32)?;
@@ -1272,10 +1306,13 @@ async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Res
     if recipes.is_empty() {
         return Err(ApiError::new("not_found", "No recipes to print"));
     }
-    let bytes = tokio::task::spawn_blocking(move || pdf::render_collection(&recipes))
-        .await
-        .map_err(internal_error)?
-        .map_err(render_error)?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render_collection(&recipes)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(render_error)?;
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "application/pdf"),
@@ -1410,9 +1447,13 @@ async fn validate_recipe(
         .as_ref()
         .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
         .transpose()?;
-    let fit = tokio::task::spawn_blocking(move || pdf::render(&fit_view, fit_image.as_deref()))
-        .await
-        .map_err(internal_error)?;
+    let permit = pdf_permit().await?;
+    let fit = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&fit_view, fit_image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?;
     let (fits, font_size_pt, status) = match fit {
         Ok(rendered) => (true, Some(rendered.font_size_pt), "fits"),
         Err(

@@ -139,7 +139,8 @@ pub(super) fn render(
         };
         let _ = write!(
             method,
-            "<li id=\"step-{number}\" tabindex=\"-1\"><h3 class=\"{heading_class}\"><span class=\"step-number\" aria-hidden=\"true\">{number}</span><span class=\"sr-only\">Step {number}</span>{}</h3><p>",
+            "<li id=\"step-{number}\" tabindex=\"-1\" class=\"step-color-{}\"><h3 class=\"{heading_class}\"><span class=\"step-number\" aria-hidden=\"true\">{number}</span><span class=\"sr-only\">Step {number}</span>{}</h3><p>",
+            (number - 1) % 8 + 1,
             title.map(|title| format!("<span class=\"sr-only\">: </span>{}", escape_html(title))).unwrap_or_default()
         );
         for (item, part) in step.items.iter().zip(parts) {
@@ -189,14 +190,30 @@ pub(super) fn render(
         let amounts = row
             .amounts
             .iter()
-            .map(format_quantity)
+            .map(|amount| {
+                let formatted = format_quantity(amount);
+                match amount.unit() {
+                    Some(unit) => {
+                        let suffix = format!(" {unit}");
+                        match formatted.strip_suffix(&suffix) {
+                            Some(value) => format!(
+                                "{} <span class=\"gather-unit\">{}</span>",
+                                escape_html(value),
+                                escape_html(unit)
+                            ),
+                            None => escape_html(&formatted),
+                        }
+                    }
+                    None => escape_html(&formatted),
+                }
+            })
             .collect::<Vec<_>>()
             .join(" + ");
         let _ = write!(
             ingredients,
             "<li><span class=\"gather-name\">{}</span> <span class=\"gather-amount\">{}</span>",
             escape_html(&ingredient.display_name()),
-            escape_html(&amounts)
+            amounts
         );
         let notes = ingredient
             .note
@@ -219,11 +236,11 @@ pub(super) fn render(
                 escape_html(&notes)
             );
         }
-        if titles.len() > 1 && !row.steps.is_empty() {
-            ingredients.push_str(" <span class=\"ingredient-uses\">Used in ");
+        ingredients.push_str(" <span class=\"gather-steps\" aria-label=\"Used in steps\">");
+        if !row.steps.is_empty() {
             for (index, number) in row.steps.iter().enumerate() {
                 if index > 0 {
-                    ingredients.push_str(", ");
+                    ingredients.push(' ');
                 }
                 let label = match titles[*number - 1] {
                     Some(title) => format!("Step {number}: {title}"),
@@ -231,14 +248,40 @@ pub(super) fn render(
                 };
                 let _ = write!(
                     ingredients,
-                    "<a href=\"#step-{number}\" aria-label=\"{}\">Step {number}</a>",
-                    escape_html(&label)
+                    "<a href=\"#step-{number}\" aria-label=\"{}\" class=\"step-color-{}\">{number}</a>",
+                    escape_html(&label), (number - 1) % 8 + 1
                 );
             }
-            ingredients.push_str("</span>");
         }
+        ingredients.push_str("</span>");
         ingredients.push_str("</li>");
     }
     ingredients.push_str("</ul>");
     (ingredients, method)
+}
+
+#[cfg(test)]
+mod tests {
+    use cooklang::quantity::Number;
+
+    #[test]
+    fn decimal_display_rounds_noise_without_erasing_small_amounts() {
+        assert_eq!(
+            crate::format_quantity_number(&Number::Regular(7.50000000001)),
+            "7.5"
+        );
+        assert_eq!(
+            crate::format_quantity_number(&Number::Regular(0.00001)),
+            "0.00001"
+        );
+        assert_eq!(
+            crate::format_quantity_number(&Number::Fraction {
+                whole: 2,
+                num: 1,
+                den: 3,
+                err: 0.0,
+            }),
+            "2.3333"
+        );
+    }
 }

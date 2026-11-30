@@ -42,6 +42,8 @@ struct Recipe {
     #[diesel(sql_type = Text)]
     tags: String,
     #[diesel(sql_type = Nullable<Text>)]
+    defining_ingredients: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
     source_url: Option<String>,
     #[diesel(sql_type = Text)]
     reference_json: String,
@@ -120,6 +122,8 @@ struct FrontMatter<'a> {
     description: &'a str,
     servings: i64,
     tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defining_ingredients: Option<Vec<crate::DefiningIngredient>>,
     source_url: &'a Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     references: Vec<RecipeReference>,
@@ -205,7 +209,7 @@ fn capture_rows(
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
              v.created_at AS updated_at, COALESCE(r.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id)) AS added_at, v.author_label AS author, v.title, v.description, \
-             v.servings, v.tags, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
+             v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
              FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
              AND v.recipe_id=r.id ORDER BY r.id",
         )
@@ -325,6 +329,7 @@ fn capture_rows(
                 description: &recipe.description,
                 servings: recipe.servings,
                 tags: serde_json::from_str(&recipe.tags)?,
+                defining_ingredients: recipe.defining_ingredients.as_deref().map(serde_json::from_str).transpose()?,
                 source_url: &recipe.source_url,
                 references: decode_references(&recipe.reference_json)?,
                 notes: &recipe.notes,

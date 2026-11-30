@@ -5,6 +5,45 @@ use sqlx::{
 };
 use tempfile::TempDir;
 
+#[tokio::test]
+async fn upgrade_populated_main_schema_keeps_defining_ingredients_and_revision_history() {
+    let temp = TempDir::new().unwrap();
+    let migrations = temp.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("0011_") {
+            continue;
+        }
+        std::fs::copy(entry.path(), migrations.join(entry.file_name())).unwrap();
+    }
+    let db = temp.path().join("main.sqlite");
+    let pool = database::connect(&db).await.unwrap();
+    sqlx::migrate::Migrator::new(migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_existing','rev_current',0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,defining_ingredients) VALUES ('rev_first','rcp_existing','2020-01-01T00:00:00Z','cook','Soup','',1,'[]','water',NULL), ('rev_current','rcp_existing','2021-01-01T00:00:00Z','cook','Soup','',1,'[]','water','[]')")
+        .execute(&pool).await.unwrap();
+    database::migrate(&pool).await.unwrap();
+    let (added, defining, history): (Option<String>, Option<String>, i64) = sqlx::query_as("SELECT p.added_at, v.defining_ingredients, (SELECT count(*) FROM recipe_revisions WHERE recipe_id=p.id) FROM recipes p JOIN recipe_revisions v ON v.id=p.current_revision_id WHERE p.id='rcp_existing'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(added, None);
+    assert_eq!(defining.as_deref(), Some("[]"));
+    assert_eq!(history, 2);
+    let original: String = sqlx::query_scalar(
+        "SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id='rcp_existing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(original, "2020-01-01T00:00:00Z");
+}
+
 async fn apply_stage_two_schema(connection: &mut SqliteConnection) {
     let migrations = [
         (

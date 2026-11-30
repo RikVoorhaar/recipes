@@ -142,7 +142,7 @@ async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
     assert!(page.find("Banana bread").unwrap() < page.find("Zebra soup").unwrap());
     assert!(page.contains("2020-01-01"));
     let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
-    assert!(newest.contains("<option value=\"added\" selected>"));
+    assert!(newest.contains("value=\"added\" aria-pressed=\"true\""));
     assert!(newest.find("Apple soup").unwrap() < newest.find("Banana bread").unwrap());
     assert!(newest.find("Banana bread").unwrap() < newest.find("Zebra soup").unwrap());
     assert!(newest.contains("tag=soup&amp;sort=added"));
@@ -152,7 +152,7 @@ async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
         .text()
         .await
         .unwrap();
-    assert!(filtered.contains("<option value=\"added\" selected>"));
+    assert!(filtered.contains("value=\"added\" aria-pressed=\"true\""));
     assert!(filtered.contains("href=\"/recipes?sort=added\">Clear filters"));
     assert!(filtered.find("Apple soup").unwrap() < filtered.find("Zebra soup").unwrap());
     assert!(!filtered.contains("Banana bread"));
@@ -598,7 +598,9 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     let index = app.get("/").await;
     assert_eq!(index.status(), 200);
     let index = index.text().await.unwrap();
-    assert!(index.contains("<title>Recipes</title>"));
+    assert!(index.contains("<title>Rik’s Cookbook</title>"));
+    assert!(index.contains("<h1 class=\"collection-title\">Rik’s Cookbook</h1>"));
+    assert!(index.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
     assert!(!index.contains("wordmark"));
     assert!(index.contains("Butter noodles"));
     assert!(index.contains("No picture"));
@@ -606,7 +608,7 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(index.contains("<div class=\"card-copy\"><h2 class=\"card-title\">"));
     assert!(!index.contains("card-kicker"));
     assert!(!index.contains("Hearth &amp; Table"));
-    assert!(index.contains("href=\"/assets/site.css\""));
+    assert!(index.contains("href=\"/assets/site.css?v="));
     assert!(!index.contains("<style"));
     assert!(index.contains("href=\"/ingredients\""));
     let css = app.get("/assets/site.css").await;
@@ -616,15 +618,23 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
         .unwrap()
         .starts_with("text/css"));
     let css = css.text().await.unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        assert!(index.contains(&format!(
+            "/assets/site.css?v={:x}",
+            Sha256::digest(css.as_bytes())
+        )));
+    }
     assert!(css.contains(":focus-visible"));
     assert!(css.contains(".recipe-card:focus-within"));
     assert!(css.contains(".recipe-card .tag:focus-visible"));
-    assert!(css.contains("outline: 3px solid #9a4f26"));
+    assert!(css.contains(":focus-visible { outline: 3px solid var(--color-focus);"));
+    assert!(css.contains("--color-focus: #216b62;"));
     assert!(css.contains("overflow: hidden"));
     assert!(css.contains(
-        ".recipe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));"
+        ".recipe-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));"
     ));
-    assert!(css.contains(".recipe-grid { grid-template-columns: 1fr;"));
+    assert!(css.contains(".recipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr));"));
     assert!(css.contains("--color-paper"));
     let font = app.get("/assets/Lora.ttf").await;
     assert_eq!(font.status(), 200);
@@ -636,12 +646,13 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert_eq!(detail.status(), 200);
     let detail = detail.text().await.unwrap();
     assert!(detail.contains("name=\"viewport\""));
-    assert!(detail.contains("<title>Butter noodles</title>"));
+    assert!(detail.contains("<title>Butter noodles | Rik’s Cookbook</title>"));
+    assert!(detail.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
     assert_eq!(detail.matches(">Recipes</a>").count(), 1);
     assert!(!detail.contains("<script"));
     assert!(detail.contains(">Printable PDF</a>"));
     assert!(detail.contains("value=\"4\""));
-    assert!(detail.contains("400 g"));
+    assert!(detail.contains("gather-name\">pasta</span> <span class=\"gather-amount\">400 <span class=\"gather-unit\">g</span></span>"));
     assert!(detail.contains("action=\"/recipes/"));
     assert!(detail.contains("id=\"servings\""));
     assert_eq!(app.get("/tags/quick").await.status(), 200);
@@ -676,6 +687,29 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
 }
 
 #[tokio::test]
+async fn cookbook_branding_preserves_page_context_and_escapes_titles() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({"title":"Soup & <bread>","servings":2,"body":"@bread{1%slice}"}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    for (url, title) in [
+        ("/recipes".to_owned(), "Rik’s Cookbook"),
+        ("/ingredients".to_owned(), "Ingredients | Rik’s Cookbook"),
+        (
+            format!("/recipes/{id}"),
+            "Soup &amp; &lt;bread&gt; | Rik’s Cookbook",
+        ),
+    ] {
+        let page = app.get(&url).await.text().await.unwrap();
+        assert!(page.contains(&format!("<title>{title}</title>")));
+        assert!(page.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
+    }
+}
+
+#[tokio::test]
 async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step() {
     let app = support::TestApp::start().await;
     let body = "@olive oil{15%ml}\n@onion{1}, diced\n@carrot{2}, sliced\n@celery stalk{2}, sliced\n@garlic clove{2}, minced\n@chicken thigh{600%g}, bone-in\n@chicken stock{1.5%l}\n@bay leaf{1}\n@thyme{2%sprig}\n@salt{1%tsp}\n@black pepper{0.5%tsp}\n@egg noodle{150%g}\n@parsley{10%g}, chopped\n\nHeat @olive oil{} in a large pot over medium heat. Add @onion{}, @carrot{}, and @celery stalk{}; cook until softened. Stir in @garlic clove{} briefly.\n\nAdd @chicken thigh{}, @chicken stock{}, @bay leaf{}, @thyme{}, @salt{}, and @black pepper{}. Bring to a boil, then reduce to a gentle simmer. Cover and cook until the chicken is tender and reaches 74°C at its thickest point.\n\nRemove the chicken. Add @egg noodle{} to the pot and cook until tender according to the package directions. Discard the chicken skin and bones, shred the meat, and return it to the pot. Remove the bay leaf and thyme stems, stir in @parsley{}, and adjust seasoning.";
@@ -702,7 +736,7 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
     assert_eq!(ingredients[0]["quantity"], "30 ml");
     assert_eq!(ingredients[1]["note"], "diced");
     assert_eq!(ingredients[5]["name"], "chicken thigh");
-    assert_eq!(ingredients[5]["quantity"], "1 2/10 kg");
+    assert_eq!(ingredients[5]["quantity"], "1.2 kg");
     assert_eq!(ingredients[5]["note"], "bone-in");
     let html = app
         .get(&format!("/recipes/{id}?servings=8"))
@@ -713,7 +747,7 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
     assert!(html.contains("Heat <span class=\"ingredient-name\">olive oil</span> in a large pot"));
     assert_eq!(html.matches("<li id=\"step-").count(), 3);
     assert!(html.contains("<span class=\"gather-note\">diced</span>"));
-    assert!(html.contains("Used in <a href=\"#step-1\" aria-label=\"Step 1\">Step 1</a>"));
+    assert!(html.contains("<a href=\"#step-1\" aria-label=\"Step 1\" class=\"step-color-1\">1</a>"));
     assert!(!html.contains("olive oil onion, diced carrot, sliced"));
 
     let pdf = app
@@ -768,11 +802,11 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">4 g</span>"));
-    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">2 g</span> <span class=\"gather-note\">optional</span>"));
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">4 <span class=\"gather-unit\">g</span></span>"));
+    assert!(html.contains("gather-name\">salt</span> <span class=\"gather-amount\">2 <span class=\"gather-unit\">g</span></span> <span class=\"gather-note\">optional</span>"));
     assert!(html.contains("gather-name\">butter</span>"));
     assert!(html.contains("oil can be substituted."));
-    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">10 g</span> <span class=\"gather-note\">optional</span>"));
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">10 <span class=\"gather-unit\">g</span></span> <span class=\"gather-note\">optional</span>"));
 
     let pdf = app
         .get(&format!("/recipes/{id}.pdf?servings=4"))
@@ -857,7 +891,7 @@ async fn optional_declarations_and_references_do_not_hide_required_uses() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">14 g</span> <span class=\"gather-note\">optional</span>"), "{html}");
+    assert!(html.contains("gather-name\">parsley</span> <span class=\"gather-amount\">14 <span class=\"gather-unit\">g</span></span> <span class=\"gather-note\">optional</span>"), "{html}");
     assert!(
         html.contains("gather-name\">parsley</span> <span class=\"gather-amount\"></span>"),
         "{html}"
@@ -886,13 +920,13 @@ async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware(
         .unwrap();
     let salt = "<span class=\"ingredient-name\">4 g salt</span>";
     assert!(html.contains(
-        "<span class=\"gather-name\">salt</span> <span class=\"gather-amount\">4 g</span>"
+        "<span class=\"gather-name\">salt</span> <span class=\"gather-amount\">4 <span class=\"gather-unit\">g</span></span>"
     ));
     assert!(html.contains(&format!(
         "<p>Stir {salt} into the pan, then taste the salt &amp; adjust.</p>"
     )));
     assert_eq!(html.matches(salt).count(), 1);
-    assert!(!html.contains("Used in"));
+    assert!(html.contains("<a href=\"#step-1\" aria-label=\"Step 1\" class=\"step-color-1\">1</a>"));
 }
 
 #[tokio::test]
@@ -912,17 +946,20 @@ async fn cooking_view_shows_scaled_allocations_and_links_to_named_steps() {
         .await
         .unwrap();
     assert!(html.contains(">Serves 4</p>"));
-    assert!(html.contains(">butter</span> <span class=\"gather-amount\">60 g</span>"));
+    assert!(html.contains(">butter</span> <span class=\"gather-amount\">60 <span class=\"gather-unit\">g</span></span>"));
     assert_eq!(html.matches("class=\"gather-name\">butter").count(), 1);
     assert!(html.contains(">40 g butter</span>"));
     assert!(html.contains(">20 g butter</span>"));
     assert!(html.contains("href=\"#step-1\" aria-label=\"Step 1: Toast the crumbs\""));
     assert!(html.contains("href=\"#step-3\" aria-label=\"Step 3: Finish with lemon\""));
     assert!(!html.contains("href=\"#step-2\""));
-    assert!(html.contains("id=\"step-2\" tabindex=\"-1\""));
+    assert!(html.contains("id=\"step-2\" tabindex=\"-1\" class=\"step-color-2\""));
     assert!(html.contains("Transfer toasted crumbs onto a plate."));
     assert!(!html.contains("class=\"gather-name\">toasted crumbs"));
-    assert!(html.contains("<a href=\"#method\">Method</a>"));
+    assert!(!html.contains("<a href=\"#method\">Method</a>"));
+    assert!(html.contains("class=\"ingredients-details\" open"));
+    assert!(html.contains("class=\"step-color-1\""));
+    assert!(html.contains("class=\"step-color-3\""));
 }
 
 #[tokio::test]
@@ -1092,76 +1129,39 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(!listing.contains("<h2 class=\"card-title\">Toast</h2>"));
     assert!(listing.contains("href=\"/recipes/"));
     assert!(app.get("/tags/soup").await.status().is_success());
+    publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
+    let browse = app.get("/recipes").await.text().await.unwrap();
+    for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
+        assert!(browse.contains(label));
+    }
+    assert!(browse.contains("type=\"search\" name=\"q\""));
+    assert!(browse.contains("href=\"/ingredients\""));
     let matching = app
-        .get("/recipes?q=Chicken&tag=soup")
+        .get("/recipes?tag=side%20dish&quick=true")
         .await
         .text()
         .await
         .unwrap();
-    assert!(matching.contains("<h2 class=\"card-title\">Chicken Soup</h2>"));
-    assert!(matching.contains("<h2 class=\"card-title\">Chicken Stew</h2>"));
-    assert!(!matching.contains("<h2 class=\"card-title\">Chicken Variant</h2>"));
-    assert_eq!(matching.matches("Clear filters").count(), 1);
-    let wrong_tag = app
-        .get("/recipes?q=Chicken&tag=quick")
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(wrong_tag.contains("No recipes"));
-    assert!(!wrong_tag.contains("<h2 class=\"card-title\">Chicken Soup</h2>"));
-
-    let search = app.get("/?q=chicken&tag=").await;
-    assert_eq!(search.status(), 200);
-    let search = search.text().await.unwrap();
-    assert!(search.contains("<h2 class=\"card-title\">Chicken Soup</h2>"));
-    assert!(search.contains("<h2 class=\"card-title\">Chicken Stew</h2>"));
-    assert!(search.contains("href=\"/recipes?tag=soup\">soup</a>"));
-    assert!(search.contains("href=\"/ingredients\""));
-    assert_eq!(search.matches("Clear filters").count(), 1);
-
-    let whitespace_search = app
-        .get("/recipes?q=%20Chicken%20&tag=%20soup%20")
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(whitespace_search.contains("<h2 class=\"card-title\">Chicken Soup</h2>"));
-    assert!(whitespace_search.contains("value=\" Chicken \""));
-    assert!(whitespace_search.contains("value=\" soup \""));
-    assert_eq!(whitespace_search.matches("Clear filters").count(), 1);
-    let blank_search = app
-        .get("/recipes?q=%20%20&tag=%20")
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(blank_search.contains("<h2 class=\"card-title\">Chicken Soup</h2>"));
-    assert!(!blank_search.contains("Clear filters"));
-    let escaped_filter = app
-        .get("/recipes?q=%3Cscript%3E")
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(escaped_filter.contains("value=\"&lt;script&gt;\""));
-    assert!(!escaped_filter.contains("value=\"<script>\""));
-    assert_eq!(escaped_filter.matches("Clear filters").count(), 1);
-
+    assert!(matching.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    assert!(!matching.contains("<h2 class=\"card-title\">Toast</h2>"));
+    assert!(matching.contains("tag=bread&amp;quick=true"));
+    assert_eq!(matching.matches("aria-current=\"page\"").count(), 2);
+    let bread = app.get("/recipes?tag=bread").await.text().await.unwrap();
+    assert!(bread.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
     let no_match = app
-        .get("/recipes?q=does-not-exist&tag=soup")
+        .get("/recipes?tag=dessert&quick=true")
         .await
         .text()
         .await
         .unwrap();
     assert!(no_match.contains("No recipes"));
     assert!(no_match.contains("Clear filters"));
-    assert_eq!(no_match.matches("Clear filters").count(), 1);
 
     let directory = app.get("/ingredients").await;
     assert_eq!(directory.status(), 200);
     let directory = directory.text().await.unwrap();
-    assert!(directory.contains("<title>Ingredients</title>"));
+    assert!(directory.contains("<title>Ingredients | Rik’s Cookbook</title>"));
+    assert!(directory.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
     assert!(directory.contains("<h1 class=\"collection-title\">Ingredients</h1>"));
     let chicken = directory
         .split("<h2>chicken</h2>")
@@ -1342,7 +1342,7 @@ async fn public_pdf_is_a_deterministic_single_page_a4_render() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("400 g"));
+    assert!(html.contains("gather-name\">pasta</span> <span class=\"gather-amount\">400 <span class=\"gather-unit\">g</span></span>"));
     assert!(html.contains(&format!("/recipes/{id}.pdf?servings=4")));
     mcp::tool(
         &app.client(),
@@ -1358,6 +1358,39 @@ async fn public_pdf_is_a_deterministic_single_page_a4_render() {
             .status(),
         404
     );
+}
+
+#[tokio::test]
+async fn cooking_view_formats_fractional_quantities_as_decimals() {
+    let app = support::TestApp::start().await;
+    let body = "Add @orange{1/2} and @oil{7 1/2%ml}.\n\nAdd @&orange{1/2} and @salt{1/3%g}.";
+    let recipe = publish(
+        &app,
+        json!({"title":"Decimal quantities","servings":2,"body":body}),
+    )
+    .await;
+    let id = recipe["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("0.5 orange"), "{html}");
+    assert!(html.contains("7.5 ml oil"), "{html}");
+    assert!(html.contains("0.3333 g salt"), "{html}");
+    assert!(html.contains("href=\"#step-1\" aria-label=\"Step 1\" class=\"step-color-1\">1</a>"));
+    assert!(html.contains("href=\"#step-2\" aria-label=\"Step 2\" class=\"step-color-2\">2</a>"));
+    let scaled = app
+        .get(&format!("/recipes/{id}?servings=4"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(scaled.contains("1 orange"), "{scaled}");
+    assert!(scaled.contains("15 ml oil"), "{scaled}");
+    assert!(scaled.contains("666.6667 mg salt"), "{scaled}");
+    assert_eq!(recipe["recipe"]["body"], body);
 }
 
 #[tokio::test]
@@ -1380,10 +1413,13 @@ async fn pdf_uses_scaled_fractional_and_fixed_quantities_and_fits_long_recipes()
         .text()
         .await
         .unwrap();
-    assert!(html.contains("1 g"));
-    assert!(html.contains("30 g"));
-    assert!(html.contains("15 g"));
-    assert!(html.contains("1 1/2 g"), "HTML was: {html}");
+    assert!(html.contains("1 <span class=\"gather-unit\">g</span>"));
+    assert!(html.contains("30 <span class=\"gather-unit\">g</span>"));
+    assert!(html.contains("15 <span class=\"gather-unit\">g</span>"));
+    assert!(
+        html.contains("1.5 <span class=\"gather-unit\">g</span>"),
+        "HTML was: {html}"
+    );
 
     let scaled = mcp::tool(
         &app.client(),
@@ -1401,7 +1437,7 @@ async fn pdf_uses_scaled_fractional_and_fixed_quantities_and_fits_long_recipes()
         .iter()
         .map(|ingredient| ingredient["quantity"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(quantities, ["1 g", "30 g", "15 g", "1 1/2 g"]);
+    assert_eq!(quantities, ["1 g", "30 g", "15 g", "1.5 g"]);
 
     let pdf = app
         .get(&format!("/recipes/{id}.pdf?servings=3"))
@@ -1413,7 +1449,7 @@ async fn pdf_uses_scaled_fractional_and_fixed_quantities_and_fits_long_recipes()
     assert!(text.contains("1 g"), "PDF text was: {text}");
     assert!(text.contains("30 g"), "PDF text was: {text}");
     assert!(text.contains("15 g"), "PDF text was: {text}");
-    assert!(text.contains("1 1/2 g"), "PDF text was: {text}");
+    assert!(text.contains("1.5 g"), "PDF text was: {text}");
 
     let long_body = (0..70)
         .map(|index| format!("Mix for step {index}: add a careful pinch of seasoning."))

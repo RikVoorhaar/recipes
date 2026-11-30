@@ -351,6 +351,8 @@ struct Recipe {
     description: String,
     servings: i64,
     tags: Vec<String>,
+    #[serde(default)]
+    defining_ingredients: Option<Vec<crate::DefiningIngredient>>,
     source_url: Option<String>,
     #[serde(default)]
     references: Vec<crate::RecipeReference>,
@@ -475,6 +477,8 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
             _ => return Err(invalid("image and image_ref must occur together")),
         }
         let revision = format!("rev_{}", uuid::Uuid::new_v4().simple());
+        crate::validate_defining_ingredients(recipe.defining_ingredients.as_deref(), body)
+            .map_err(|_| invalid("invalid defining ingredients"))?;
         let words = ingredient_names(body);
         for link in &recipe.ingredient_links {
             if words.get(link.ordinal) != Some(&link.wording) {
@@ -531,6 +535,12 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                     ))
                     .execute(conn)?;
                 let tags = serde_json::to_string(&recipe.tags).map_err(crate::internal_error)?;
+                let defining = recipe
+                    .defining_ingredients
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(crate::internal_error)?;
                 let references =
                     serde_json::to_string(&recipe.references).map_err(crate::internal_error)?;
                 diesel::insert_into(recipe_revisions::table)
@@ -543,6 +553,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                         recipe_revisions::description.eq(&recipe.description),
                         recipe_revisions::servings.eq(recipe.servings),
                         recipe_revisions::tags.eq(tags),
+                        recipe_revisions::defining_ingredients.eq(defining),
                         recipe_revisions::source_url.eq(&recipe.source_url),
                         recipe_revisions::reference_json.eq(references),
                         recipe_revisions::notes.eq(&recipe.notes),

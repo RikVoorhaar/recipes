@@ -181,6 +181,10 @@ fn app_router(
         .route("/assets/site.css", get(public_stylesheet))
         .route("/assets/recipe-sort.js", get(public_recipe_sort))
         .route(
+            "/assets/prototype-selection.js",
+            get(public_prototype_selection),
+        )
+        .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
         )
@@ -1320,11 +1324,24 @@ async fn render_pdf_response(
     Ok(response)
 }
 
-async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
+#[derive(Deserialize, Default)]
+struct PrototypePdfSelection {
+    selected: Option<String>,
+}
+
+async fn public_collection_pdf(
+    State(state): State<RecipeService>,
+    Query(selection): Query<PrototypePdfSelection>,
+) -> Result<Response, ApiError> {
     let permit = pdf_permit().await?;
     let mut recipes = Vec::new();
     for public in public_rows(&state, false).await? {
         let row = public.revision;
+        if let Some(selected) = &selection.selected {
+            if !selected.split(',').any(|id| id == row.recipe_id) {
+                continue;
+            }
+        }
         let view = scaled_view(&state, &row, row.servings as u32)?;
         let image = view
             .image
@@ -1556,6 +1573,7 @@ const PUBLIC_CSS: &str = concat!(
 );
 const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
 const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
+const PROTOTYPE_SELECTION_JS: &str = include_str!("../assets/prototype-selection.js");
 
 fn asset_version(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -1586,6 +1604,16 @@ async fn public_recipe_sort() -> impl IntoResponse {
             "text/javascript; charset=utf-8",
         )],
         RECIPE_SORT_JS,
+    )
+}
+
+async fn public_prototype_selection() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        PROTOTYPE_SELECTION_JS,
     )
 }
 
@@ -1804,6 +1832,10 @@ async fn public_index(
         }
     );
     let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><p><a class=\"button button-secondary\" href=\"/recipes.pdf\">Printable cookbook</a></p><section class=\"browse-panel\" aria-label=\"Browse recipes\"><form class=\"recipe-search\" action=\"/recipes\" method=\"get\">{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><button class=\"button\" type=\"submit\">Search</button></form><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>Quick</a> {clear}</div><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><span>Sort by</span><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section><script src=\"/assets/recipe-sort.js?v={}\" defer></script>", if newest { "added" } else { "title" }, escape_html(q), if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" }, escape_html(q), if newest { "" } else { " is-active" }, !newest, if newest { " is-active" } else { "" }, newest, asset_version(RECIPE_SORT_JS));
+    let content = format!(
+        "{content}<script src=\"/assets/prototype-selection.js?v={}\" defer></script>",
+        asset_version(PROTOTYPE_SELECTION_JS)
+    );
     Ok(public_page("Rik’s Cookbook", &content))
 }
 

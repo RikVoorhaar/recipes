@@ -51,12 +51,6 @@ pub(super) fn print_method(
                     parts: parts.clone(),
                 });
             };
-            if step.items.iter().all(|item| {
-                matches!(item, Item::Ingredient { .. })
-                    || matches!(item, Item::Text { value } if value.trim().is_empty())
-            }) {
-                return None;
-            }
             number += 1;
             let mut result = Vec::new();
             for (item, part) in step.items.iter().zip(parts) {
@@ -196,12 +190,6 @@ pub(super) fn gather(
         let Content::Step(step) = content else {
             continue;
         };
-        if step.items.iter().all(|item| {
-            matches!(item, Item::Ingredient { .. })
-                || matches!(item, Item::Text { value } if value.trim().is_empty())
-        }) {
-            continue;
-        }
         number += 1;
         for item in &step.items {
             if let Item::Ingredient { index } = item {
@@ -288,13 +276,6 @@ pub(super) fn render(
             }
             continue;
         };
-        // A list with no action does not need a pretend step.
-        if step.items.iter().all(|item| {
-            matches!(item, Item::Ingredient { .. })
-                || matches!(item, Item::Text { value } if value.trim().is_empty())
-        }) {
-            continue;
-        }
         let number = titles.len() + 1;
         titles.push(title);
         if !list_open {

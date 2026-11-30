@@ -861,6 +861,26 @@ async fn print_gathering_tracks_unmeasured_references_and_spaces_highlights() {
 }
 
 #[tokio::test]
+async fn ingredient_only_method_steps_are_preserved_and_numbered() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({"title":"Ingredient step","servings":2,"body":"@salt{1%g}\n\n@pepper{2%g}\n\nMix @salt."}),
+    ).await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app.get(&format!("/recipes/{id}")).await.text().await.unwrap();
+    assert!(html.contains("href=\"#step-1\""), "{html}");
+    assert!(html.contains("href=\"#step-2\""), "{html}");
+    assert!(html.contains("href=\"#step-3\""), "{html}");
+    let pdf = app.get(&format!("/recipes/{id}.pdf")).await.bytes().await.unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf).unwrap();
+    let (_, method) = text.split_once("Method").unwrap();
+    assert!(method.contains("2 g pepper"), "{text}");
+    assert!(method.contains("1 g salt"), "{text}");
+    assert!(method.contains("Mix salt"), "{text}");
+}
+
+#[tokio::test]
 async fn unbreakable_ingredient_word_returns_fit_error() {
     let app = support::TestApp::start().await;
     let word = "W".repeat(300);

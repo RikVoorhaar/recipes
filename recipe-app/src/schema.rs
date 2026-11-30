@@ -120,6 +120,7 @@ diesel::table! {
         id -> Text,
         current_revision_id -> Text,
         deleted -> Integer,
+        added_at -> Nullable<Text>,
     }
 }
 

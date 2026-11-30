@@ -1396,7 +1396,8 @@ async fn public_index(
     State(state): State<RecipeService>,
     Query(query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let rows = public_rows(&state).await?;
+    let newest = query.sort.as_deref() == Some("added");
+    let rows = public_rows(&state, newest).await?;
     let filter = query.q.as_deref().unwrap_or("").trim().to_lowercase();
     let tag = query
         .tag
@@ -1407,15 +1408,15 @@ async fn public_index(
     let cards = rows
         .into_iter()
         .filter(|row| {
-            row.title.to_lowercase().contains(&filter)
+            row.revision.title.to_lowercase().contains(&filter)
                 && tag.as_ref().is_none_or(|tag| {
-                    serde_json::from_str::<Vec<String>>(&row.tags)
+                    serde_json::from_str::<Vec<String>>(&row.revision.tags)
                         .unwrap_or_default()
                         .iter()
                         .any(|item| normalize(item) == *tag)
                 })
         })
-        .map(|row| public_card(&row))
+        .map(|row| public_card(&row, newest))
         .collect::<String>();
     let empty = if cards.is_empty() {
         "<p class=\"empty-notice\">No recipes match these filters.</p>"
@@ -1431,11 +1432,15 @@ async fn public_index(
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
     {
-        "<a class=\"text-link\" href=\"/recipes\">Clear filters</a>"
+        if newest {
+            "<a class=\"text-link\" href=\"/recipes?sort=added\">Clear filters</a>"
+        } else {
+            "<a class=\"text-link\" href=\"/recipes\">Clear filters</a>"
+        }
     } else {
         ""
     };
-    let content = format!("<h1 class=\"collection-title\">Recipes</h1><section class=\"browse-panel\" aria-label=\"Search recipes\"><form class=\"search-form\" action=\"/recipes\" method=\"get\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><label>Tag <input name=\"tag\" value=\"{}\" placeholder=\"e.g. soup\"></label><button class=\"button\" type=\"submit\">Search</button>{clear}</form></section>{}<section class=\"recipe-grid\" aria-label=\"Recipes\">{}</section>", escape_html(query.q.as_deref().unwrap_or("")), escape_html(query.tag.as_deref().unwrap_or("")), empty, cards);
+    let content = format!("<h1 class=\"collection-title\">Recipes</h1><section class=\"browse-panel\" aria-label=\"Search recipes\"><form class=\"search-form\" action=\"/recipes\" method=\"get\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><label>Tag <input name=\"tag\" value=\"{}\" placeholder=\"e.g. soup\"></label><label>Sort by <select name=\"sort\"><option value=\"title\"{}>Alphabetical</option><option value=\"added\"{}>Date added (newest first)</option></select></label><button class=\"button\" type=\"submit\">Search</button>{clear}</form></section>{}<section class=\"recipe-grid\" aria-label=\"Recipes\">{}</section>", escape_html(query.q.as_deref().unwrap_or("")), escape_html(query.tag.as_deref().unwrap_or("")), if newest { "" } else { " selected" }, if newest { " selected" } else { "" }, empty, cards);
     Ok(public_page("Recipes", &content))
 }
 
@@ -1514,6 +1519,7 @@ async fn public_ingredients(
 struct PublicFilter {
     q: Option<String>,
     tag: Option<String>,
+    sort: Option<String>,
 }
 
 async fn public_tag(
@@ -1525,6 +1531,7 @@ async fn public_tag(
         Query(PublicFilter {
             q: None,
             tag: Some(tag),
+            sort: None,
         }),
     )
     .await
@@ -1547,6 +1554,13 @@ async fn public_recipe(
         let view = scaled_view(&state, &row, target)?;
         return render_pdf_response(&state, view).await;
     }
+    let added: String =
+        sqlx::query_scalar("SELECT COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) FROM recipes p WHERE p.id=?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let added = book_archive::publication_time(&added).unwrap_or(added);
     let (view, (ingredients, instructions)) =
         scaled_view_with(&state, &row, target, |recipe, declarations, view| {
             recipe_web::render(recipe, declarations, view, state.parser.converter())
@@ -1643,13 +1657,16 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><nav class=\"recipe-jumps\" aria-label=\"Recipe sections\"><a href=\"#ingredients\">Ingredients</a>{method_link}</nav></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><div class=\"control-row\"><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update servings</button></div></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><h2 id=\"ingredients\" tabindex=\"-1\">Ingredients</h2>{ingredients}</section>{method}</div>{notes}{source}<div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></article>",
-        escape_html(&view.title), escape_html(id), escape_html(id)
+        "<article class=\"recipe-detail\"><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><nav class=\"recipe-jumps\" aria-label=\"Recipe sections\"><a href=\"#ingredients\">Ingredients</a>{method_link}</nav></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><div class=\"control-row\"><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update servings</button></div></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><h2 id=\"ingredients\" tabindex=\"-1\">Ingredients</h2>{ingredients}</section>{method}</div>{notes}{source}<div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></article>",
+        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(id), escape_html(id)
     );
     Ok(public_page(&view.title, &content))
 }
 
-fn public_card(row: &RevisionRow) -> String {
+fn public_card(public: &PublicRow, newest: bool) -> String {
+    let row = &public.revision;
+    let added =
+        book_archive::publication_time(&public.added).unwrap_or_else(|_| public.added.clone());
     let image = row
         .image_ref
         .as_ref()
@@ -1663,17 +1680,20 @@ fn public_card(row: &RevisionRow) -> String {
         .iter()
         .map(|tag| {
             format!(
-                "<a class=\"tag\" href=\"/recipes?tag={}\">{}</a>",
+                "<a class=\"tag\" href=\"/recipes?tag={}{}\">{}</a>",
                 query_component(tag),
+                if newest { "&amp;sort=added" } else { "" },
                 escape_html(tag)
             )
         })
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "<article class=\"recipe-card\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2></div></a><div class=\"tag-list\">{tags}</div></article>",
+        "<article class=\"recipe-card\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time></p></div></a><div class=\"tag-list\">{tags}</div></article>",
         escape_html(&row.recipe_id),
-        escape_html(&row.title)
+        escape_html(&row.title),
+        escape_html(&added),
+        escape_html(added.get(..10).unwrap_or(&added))
     )
 }
 
@@ -1685,10 +1705,22 @@ fn html(body: String) -> Response {
         .into_response()
 }
 
-async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError> {
-    // NOCASE ordering; see list_recipes.
-    sqlx::query_as::<_, RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE"))
-        .fetch_all(&state.pool).await.map_err(internal_error)
+#[derive(FromRow)]
+struct PublicRow {
+    #[sqlx(flatten)]
+    revision: RevisionRow,
+    added: String,
+}
+
+async fn public_rows(state: &RecipeService, newest: bool) -> Result<Vec<PublicRow>, ApiError> {
+    let mut rows = sqlx::query_as::<_, PublicRow>(&format!("SELECT {REVISION_COLUMNS}, COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) AS added FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE, p.id"))
+        .fetch_all(&state.pool).await.map_err(internal_error)?;
+    if newest {
+        rows.sort_by_cached_key(|row| {
+            std::cmp::Reverse(chrono::DateTime::parse_from_rfc3339(&row.added).ok())
+        });
+    }
+    Ok(rows)
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {

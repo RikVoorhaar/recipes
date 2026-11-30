@@ -179,6 +179,15 @@ async fn current_sqlx_database_reopens_without_changing_data_or_migration_histor
     .await
     .unwrap();
     assert_eq!(references, vec!["[]", "[]"]);
+    let added: Option<String> =
+        sqlx::query_scalar("SELECT added_at FROM recipes WHERE id='recipe'")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+    assert_eq!(added, None);
+    let derived: String = sqlx::query_scalar("SELECT COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) FROM recipes p WHERE p.id='recipe'")
+        .fetch_one(&reopened).await.unwrap();
+    assert_eq!(derived, "earlier");
     let applied: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version=9 AND success=1")
             .fetch_one(&reopened)

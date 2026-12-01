@@ -1335,6 +1335,7 @@ async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
 ) -> Result<Response, ApiError> {
+    let disposition = single_pdf_disposition(&view.title);
     let permit = pdf_permit().await?;
     let image = match &view.image {
         Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
@@ -1352,11 +1353,108 @@ async fn render_pdf_response(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/pdf"),
     );
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"recipe.pdf\""),
-    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_DISPOSITION, disposition);
     Ok(response)
+}
+
+fn single_pdf_disposition(title: &str) -> HeaderValue {
+    // Keep filenames safe on common filesystems, and never put user input
+    // directly into a quoted HTTP header value.
+    let mut name = String::new();
+    for ch in title.chars() {
+        let ch = if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            '_'
+        } else {
+            ch
+        };
+        if name.len() + ch.len_utf8() > 120 {
+            break;
+        }
+        name.push(ch);
+    }
+    let name = name.trim().trim_matches('.').trim();
+    let name = if name.is_empty() { "recipe" } else { name };
+    // Windows treats these device names as reserved even with an extension.
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    let name = if reserved {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    };
+    let fallback: String = name
+        .chars()
+        .map(|ch| if ch.is_ascii() && ch != '%' { ch } else { '_' })
+        .collect();
+    let filename = format!("{name}.pdf");
+    let mut encoded = String::new();
+    for byte in filename.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}.pdf\"; filename*=UTF-8''{encoded}"
+    ))
+    .expect("sanitized PDF filename is a valid header")
+}
+
+fn collection_pdf_disposition(recipes: &[RevisionRow]) -> HeaderValue {
+    if recipes.len() == 1 {
+        return single_pdf_disposition(&recipes[0].title);
+    }
+    // Leave room for the count suffix, even for unusually long titles.
+    let mut title = String::new();
+    for ch in recipes[0].title.chars().flat_map(char::to_lowercase) {
+        let ch = if ch.is_whitespace() { '-' } else { ch };
+        if title.len() + ch.len_utf8() > 80 {
+            break;
+        }
+        title.push(ch);
+    }
+    single_pdf_disposition(&format!(
+        "{}-and-{}-more",
+        title.trim_matches('-'),
+        recipes.len() - 1
+    ))
+}
+
+#[test]
+fn single_pdf_filenames_are_safe_and_support_unicode() {
+    assert_eq!(
+        single_pdf_disposition("Crème brûlée").to_str().unwrap(),
+        "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf"
+    );
+    assert_eq!(
+        single_pdf_disposition("../a\\b\"\r\n%2F").to_str().unwrap(),
+        "attachment; filename=\"_a_b____2F.pdf\"; filename*=UTF-8''_a_b___%252F.pdf"
+    );
+    assert_eq!(
+        single_pdf_disposition("...").to_str().unwrap(),
+        "attachment; filename=\"recipe.pdf\"; filename*=UTF-8''recipe.pdf"
+    );
+    assert!(single_pdf_disposition("CON")
+        .to_str()
+        .unwrap()
+        .contains("\"_CON.pdf\""));
+    assert!(
+        single_pdf_disposition(&"é".repeat(200))
+            .to_str()
+            .unwrap()
+            .len()
+            < 600
+    );
 }
 
 #[derive(Deserialize, Default)]
@@ -1424,6 +1522,7 @@ async fn collection_pdf(
         return Err(ApiError::new("not_found", "No recipes to print"));
     }
     let selected = selection.selected.is_some();
+    let disposition = collection_pdf_disposition(&recipes);
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         if selected {
@@ -1455,17 +1554,15 @@ async fn collection_pdf(
     })
     .await
     .map_err(internal_error)??;
-    Ok((
-        [
-            (axum::http::header::CONTENT_TYPE, "application/pdf"),
-            (
-                axum::http::header::CONTENT_DISPOSITION,
-                "attachment; filename=\"recipes.pdf\"",
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_DISPOSITION, disposition);
+    Ok(response)
 }
 
 fn pdf_input(

@@ -1506,6 +1506,30 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
 }
 
 #[tokio::test]
+async fn unicode_pdf_filename_is_shared_by_individual_and_selection() {
+    let app = support::TestApp::start().await;
+    let recipe = publish(
+        &app,
+        json!({"title":"Crème brûlée","servings":2,"body":"Cook @cream{1}."}),
+    )
+    .await;
+    let id = recipe["recipe"]["id"].as_str().unwrap();
+    let individual = app.get(&format!("/recipes/{id}.pdf")).await;
+    assert_eq!(individual.status(), 200);
+    let expected = "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf";
+    assert_eq!(individual.headers()["content-disposition"], expected);
+    let selected = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), 200);
+    assert_eq!(selected.headers()["content-disposition"], expected);
+}
+
+#[tokio::test]
 async fn selected_pdfs_are_stitched_in_title_order() {
     let app = support::TestApp::start().await;
     let zebra = publish(
@@ -1528,6 +1552,23 @@ async fn selected_pdfs_are_stitched_in_title_order() {
         zebra["recipe"]["id"].as_str().unwrap(),
         apple["recipe"]["id"].as_str().unwrap()
     );
+    let apple_id = apple["recipe"]["id"].as_str().unwrap();
+    let individual = app.get(&format!("/recipes/{apple_id}.pdf")).await;
+    assert_eq!(
+        individual.headers()["content-disposition"],
+        "attachment; filename=\"Apple pie.pdf\"; filename*=UTF-8''Apple%20pie.pdf"
+    );
+    let one = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", apple_id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        one.headers()["content-disposition"],
+        individual.headers()["content-disposition"]
+    );
     for _ in 0..2 {
         let response = app
             .client()
@@ -1537,6 +1578,10 @@ async fn selected_pdfs_are_stitched_in_title_order() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"apple-pie-and-1-more.pdf\"; filename*=UTF-8''apple-pie-and-1-more.pdf"
+        );
         let bytes = response.bytes().await.unwrap();
         let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();
         assert_eq!(pages.len(), 2);
@@ -1553,6 +1598,15 @@ async fn selected_pdfs_are_stitched_in_title_order() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"Zebra soup.pdf\"; filename*=UTF-8''Zebra%20soup.pdf"
+    );
+    let collection = app.get("/recipes.pdf").await;
+    assert_eq!(
+        collection.headers()["content-disposition"],
+        "attachment; filename=\"apple-pie-and-2-more.pdf\"; filename*=UTF-8''apple-pie-and-2-more.pdf"
+    );
 }
 
 #[tokio::test]

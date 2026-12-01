@@ -11,6 +11,9 @@ recipes in title order, at their original serving counts, regardless of browse
 filters. If there are no published recipes, it returns a `not_found` error
 (HTTP 404). The individual download uses the serving count selected on the
 recipe page.
+Download filenames use the recipe title for a single recipe. For multiple
+recipes they use the first title in print order and the number of remaining
+recipes, for example `apple-pie-and-2-more.pdf`.
 
 Selection mode caches each original-serving recipe PDF under
 `APP__CONTENT_DIR/.cache/recipe-pdf/`. The directory and filenames are hashes of

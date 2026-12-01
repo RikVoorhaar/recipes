@@ -102,6 +102,7 @@ const IMAGE_HEIGHTS: [u8; 6] = [60, 54, 48, 42, 36, 30];
 
 #[derive(Debug)]
 pub(super) enum RenderError {
+    CollectionTooLarge,
     DoesNotFit { pages: usize, title: Option<String> },
     TitleDoesNotFit { title: Option<String> },
     IngredientWordDoesNotFit { title: Option<String> },
@@ -112,6 +113,7 @@ pub(super) enum RenderError {
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CollectionTooLarge => write!(f, "Selected recipe PDFs exceed the export size limit"),
             Self::DoesNotFit { pages, .. } => write!(
                 f,
                 "Recipe does not fit on one landscape A4 page at the minimum font size of 8 pt ({pages} pages)"
@@ -273,7 +275,7 @@ impl PdfCache {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::PdfCache;
+    use super::{PdfCache, RenderError};
     use lopdf::{dictionary, Document, Object};
 
     fn sample_pdf() -> Vec<u8> {
@@ -329,10 +331,64 @@ mod cache_tests {
         std::fs::write(path, bytes).unwrap();
         assert!(cache.get("revision-1").is_none());
     }
+
+    #[test]
+    fn stitched_pdf_enforces_aggregate_input_and_output_limits() {
+        assert!(super::add_stitch_input_size(super::MAX_STITCH_INPUT_BYTES, 1).is_err());
+        assert!(super::add_stitch_input_size(usize::MAX, 1).is_err());
+        let large_page = std::sync::Arc::new(vec![0; 1024 * 1024]);
+        assert!(matches!(
+            super::stitch(&vec![large_page; 65]),
+            Err(RenderError::CollectionTooLarge)
+        ));
+        let pdf = std::sync::Arc::new(sample_pdf());
+        assert!(matches!(
+            super::stitch_with_limit(&[pdf.clone()], 10),
+            Err(RenderError::CollectionTooLarge)
+        ));
+        assert!(super::stitch_with_limit(&[pdf], 4096).is_ok());
+    }
+}
+
+pub(super) const MAX_STITCH_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STITCH_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+pub(super) fn add_stitch_input_size(total: usize, next: usize) -> Result<usize, RenderError> {
+    total
+        .checked_add(next)
+        .filter(|size| *size <= MAX_STITCH_INPUT_BYTES)
+        .ok_or(RenderError::CollectionTooLarge)
+}
+
+struct LimitedPdfOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for LimitedPdfOutput {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(std::io::Error::other("PDF output size limit exceeded"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) fn stitch(pdfs: &[Arc<Vec<u8>>]) -> Result<Vec<u8>, RenderError> {
+    stitch_with_limit(pdfs, MAX_STITCH_OUTPUT_BYTES)
+}
+
+fn stitch_with_limit(pdfs: &[Arc<Vec<u8>>], output_limit: usize) -> Result<Vec<u8>, RenderError> {
     use lopdf::{dictionary, Document, Object};
+    pdfs.iter()
+        .try_fold(0, |total, bytes| add_stitch_input_size(total, bytes.len()))?;
     let fail = |error: lopdf::Error| RenderError::Compile(error.to_string());
     let mut output = Document::with_version("1.7");
     let root_pages = output.new_object_id();
@@ -375,11 +431,19 @@ pub(super) fn stitch(pdfs: &[Arc<Vec<u8>>]) -> Result<Vec<u8>, RenderError> {
     );
     let catalog = output.add_object(dictionary! { "Type" => "Catalog", "Pages" => root_pages });
     output.trailer.set("Root", catalog);
-    let mut bytes = Vec::new();
-    output
-        .save_to(&mut bytes)
-        .map_err(|error| RenderError::Compile(error.to_string()))?;
-    Ok(bytes)
+    let mut output_bytes = LimitedPdfOutput {
+        bytes: Vec::new(),
+        limit: output_limit,
+        exceeded: false,
+    };
+    if let Err(error) = output.save_to(&mut output_bytes) {
+        return Err(if output_bytes.exceeded {
+            RenderError::CollectionTooLarge
+        } else {
+            RenderError::Compile(error.to_string())
+        });
+    }
+    Ok(output_bytes.bytes)
 }
 
 #[derive(Serialize)]

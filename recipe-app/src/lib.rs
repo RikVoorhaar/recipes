@@ -51,8 +51,10 @@ pub(crate) struct RecipeService {
     token_activity: Arc<TokenActivity>,
     prototype_pdf_cache: Arc<pdf::PdfCache>,
     prototype_pdf_warming: Arc<tokio::sync::Semaphore>,
+    prototype_pdf_pending: Arc<Mutex<Option<String>>>,
     prototype_pdf_warmed_revision_set: Arc<Mutex<Option<String>>>,
     prototype_pdf_retry_after: Arc<Mutex<Option<(String, Instant)>>>,
+    prototype_pdf_unrenderable: Arc<Mutex<HashSet<String>>>,
 }
 
 struct TokenActivity {
@@ -82,8 +84,10 @@ impl RecipeService {
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
             prototype_pdf_warming: Arc::new(tokio::sync::Semaphore::new(1)),
+            prototype_pdf_pending: Arc::new(Mutex::new(None)),
             prototype_pdf_warmed_revision_set: Arc::new(Mutex::new(None)),
             prototype_pdf_retry_after: Arc::new(Mutex::new(None)),
+            prototype_pdf_unrenderable: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1427,8 +1431,9 @@ async fn collection_pdf(
         let _permit = permit;
         if selected {
             let mut pages = Vec::new();
+            let mut input_size = 0;
             for row in recipes {
-                pages.push(match state.prototype_pdf_cache.get(&row.id) {
+                let page = match state.prototype_pdf_cache.get(&row.id) {
                     Some(bytes) => bytes,
                     None => {
                         let (view, image) = prototype_pdf_input(&state, &row)?;
@@ -1437,7 +1442,10 @@ async fn collection_pdf(
                             .render(&row.id, &view, image.as_deref())
                             .map_err(render_error)?
                     }
-                });
+                };
+                input_size =
+                    pdf::add_stitch_input_size(input_size, page.len()).map_err(render_error)?;
+                pages.push(page);
             }
             pdf::stitch(&pages).map_err(render_error)
         } else {
@@ -1487,81 +1495,131 @@ async fn prototype_warm_cached_pdf(state: &RecipeService, revision: &str) -> Opt
 
 // A single background worker shares the foreground PDF render budget.
 fn prototype_warm_pdfs(state: RecipeService, revision_set: String) {
+    let mut pending = state.prototype_pdf_pending.lock().unwrap();
+    let Ok(warming) = state.prototype_pdf_warming.clone().try_acquire_owned() else {
+        *pending = Some(revision_set);
+        return;
+    };
+    if !prototype_should_warm(&state, &revision_set) {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    tokio::spawn(async move {
+        let mut revision_set = revision_set;
+        loop {
+            prototype_warm_pass(&state, revision_set.clone()).await;
+            // Hold the pending lock while releasing the permit, so a request
+            // cannot be lost between the last check and the worker exiting.
+            let mut pending = state.prototype_pdf_pending.lock().unwrap();
+            match pending.take() {
+                Some(next) if next != revision_set && prototype_should_warm(&state, &next) => {
+                    revision_set = next;
+                }
+                _ => {
+                    drop(warming);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn prototype_should_warm(state: &RecipeService, revision_set: &str) -> bool {
     if state
         .prototype_pdf_warmed_revision_set
         .lock()
         .unwrap()
         .as_ref()
-        == Some(&revision_set)
+        .is_some_and(|set| set == revision_set)
     {
-        return;
+        return false;
     }
     if state
         .prototype_pdf_retry_after
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|(set, until)| set == &revision_set && Instant::now() < *until)
+        .is_some_and(|(set, until)| set == revision_set && Instant::now() < *until)
     {
-        return;
+        return false;
     }
-    let Ok(warming) = state.prototype_pdf_warming.clone().try_acquire_owned() else {
+    true
+}
+
+async fn prototype_warm_pass(state: &RecipeService, revision_set: String) {
+    let Ok(rows) = public_rows(&state, false).await else {
+        *state.prototype_pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
         return;
     };
-    tokio::spawn(async move {
-        let _warming = warming;
-        let Ok(rows) = public_rows(&state, false).await else {
-            *state.prototype_pdf_retry_after.lock().unwrap() =
-                Some((revision_set, Instant::now() + Duration::from_secs(30)));
-            return;
-        };
-        let mut complete = true;
-        for public in rows {
-            let row = public.revision;
-            if let Some(stored) = prototype_warm_cached_pdf(&state, &row.id).await {
-                complete &= stored;
-                continue;
+    let current_revisions: HashSet<_> = rows.iter().map(|row| row.revision.id.as_str()).collect();
+    state
+        .prototype_pdf_unrenderable
+        .lock()
+        .unwrap()
+        .retain(|revision| current_revisions.contains(revision.as_str()));
+    let mut complete = true;
+    for public in rows {
+        let row = public.revision;
+        if state
+            .prototype_pdf_unrenderable
+            .lock()
+            .unwrap()
+            .contains(&row.id)
+        {
+            continue;
+        }
+        if let Some(stored) = prototype_warm_cached_pdf(&state, &row.id).await {
+            complete &= stored;
+            continue;
+        }
+        let permit = loop {
+            if let Some(permit) = background_pdf_permit(pdf_workers()) {
+                break permit;
             }
-            let permit = loop {
-                if let Some(permit) = background_pdf_permit(pdf_workers()) {
-                    break permit;
-                }
-                // Do not join the semaphore's FIFO queue: a two-permit waiter
-                // would hold up foreground requests when only one slot is free.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            };
-            let state = state.clone();
-            let success = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                // Check again after waiting for a worker: an export may have
-                // filled the entry while this task was queued.
-                if let Some(stored) = state.prototype_pdf_cache.warm_cached(&row.id) {
-                    return stored;
-                }
-                if let Ok((view, image)) = prototype_pdf_input(&state, &row) {
-                    return match state
-                        .prototype_pdf_cache
-                        .warm(&row.id, &view, image.as_deref())
-                    {
-                        Ok(stored) => stored,
-                        Err(pdf::RenderError::Compile(_)) => false,
-                        // Fit failures are deterministic for an immutable revision.
-                        Err(_) => true,
-                    };
-                }
-                false
-            })
-            .await;
-            complete &= matches!(success, Ok(true));
-        }
-        if complete {
-            *state.prototype_pdf_warmed_revision_set.lock().unwrap() = Some(revision_set);
-            *state.prototype_pdf_retry_after.lock().unwrap() = None;
-        } else {
-            *state.prototype_pdf_retry_after.lock().unwrap() =
-                Some((revision_set, Instant::now() + Duration::from_secs(30)));
-        }
-    });
+            // Do not join the semaphore's FIFO queue: a two-permit waiter
+            // would hold up foreground requests when only one slot is free.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let state = state.clone();
+        let success = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            // Check again after waiting for a worker: an export may have
+            // filled the entry while this task was queued.
+            if let Some(stored) = state.prototype_pdf_cache.warm_cached(&row.id) {
+                return stored;
+            }
+            if let Ok((view, image)) = prototype_pdf_input(&state, &row) {
+                return match state
+                    .prototype_pdf_cache
+                    .warm(&row.id, &view, image.as_deref())
+                {
+                    Ok(stored) => stored,
+                    Err(pdf::RenderError::Compile(_)) => false,
+                    // Fit failures are deterministic for an immutable revision.
+                    Err(_) => {
+                        state
+                            .prototype_pdf_unrenderable
+                            .lock()
+                            .unwrap()
+                            .insert(row.id);
+                        true
+                    }
+                };
+            }
+            false
+        })
+        .await;
+        complete &= matches!(success, Ok(true));
+    }
+    if complete {
+        *state.prototype_pdf_warmed_revision_set.lock().unwrap() = Some(revision_set);
+        *state.prototype_pdf_retry_after.lock().unwrap() = None;
+    } else {
+        *state.prototype_pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
+    }
 }
 
 #[cfg(test)]
@@ -1601,6 +1659,90 @@ mod warming_tests {
         assert!(background_pdf_permit(&workers).is_none());
         drop(foreground);
         assert!(background_pdf_permit(&workers).is_some());
+    }
+
+    #[tokio::test]
+    async fn warming_processes_latest_request_when_worker_is_busy() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev_one',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES('rev_one','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','Cook water.',0)")
+            .execute(&pool).await.unwrap();
+        let state = RecipeService::new(
+            pool.clone(),
+            Arc::new(FileImageStorage::new(dir.path())),
+            None,
+        );
+        let foreground = pdf_permit().await.unwrap();
+        prototype_warm_pdfs(state.clone(), "old".into());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_abcdef1234','rev_two',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES('rev_two','rcp_abcdef1234','2026-01-01','cook','Pie','',2,'[]','Bake.',0)")
+            .execute(&pool).await.unwrap();
+        prototype_warm_pdfs(state.clone(), "intermediate".into());
+        prototype_warm_pdfs(state.clone(), "latest".into());
+        drop(foreground);
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                state.prototype_pdf_warming.acquire(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        assert_eq!(
+            state
+                .prototype_pdf_warmed_revision_set
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("latest")
+        );
+        assert!(state.prototype_pdf_cache.get("rev_two").is_some());
+    }
+
+    #[tokio::test]
+    async fn permanent_fit_failure_is_not_retried_with_transient_failure() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev_fit',0),('rcp_abcdef1234','rev_image',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev_fit','rcp_1234567890','2026-01-01','cook',?,'',2,'[]','Cook.',0,NULL),('rev_image','rcp_abcdef1234','2026-01-01','cook','Soup','',2,'[]','Cook.',0,'img_missing')")
+            .bind("W".repeat(1000)).execute(&pool).await.unwrap();
+        let state = RecipeService::new(
+            pool.clone(),
+            Arc::new(FileImageStorage::new(dir.path())),
+            None,
+        );
+        prototype_warm_pdfs(state.clone(), "set".into());
+        drop(state.prototype_pdf_warming.acquire().await.unwrap());
+        assert!(state
+            .prototype_pdf_unrenderable
+            .lock()
+            .unwrap()
+            .contains("rev_fit"));
+        assert!(state.prototype_pdf_retry_after.lock().unwrap().is_some());
+        // Change the fixture in place to detect an erroneous second render.
+        sqlx::query("UPDATE recipe_revisions SET title='Now fits' WHERE id='rev_fit'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        *state.prototype_pdf_retry_after.lock().unwrap() = None;
+        prototype_warm_pdfs(state.clone(), "set".into());
+        drop(state.prototype_pdf_warming.acquire().await.unwrap());
+        assert!(state.prototype_pdf_cache.get("rev_fit").is_none());
+        assert!(state.prototype_pdf_retry_after.lock().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1697,6 +1839,13 @@ mod warming_tests {
         prototype_warm_pdfs(render_retry.clone(), "set".into());
         drop(render_retry.prototype_pdf_warming.acquire().await.unwrap());
         assert!(render_retry.prototype_pdf_cache.get("rev_one").is_none());
+        // Production revisions are immutable; the fixture above deliberately
+        // edited one in place, so clear its remembered failure for this check.
+        render_retry
+            .prototype_pdf_unrenderable
+            .lock()
+            .unwrap()
+            .remove("rev_one");
         prototype_warm_pdfs(render_retry.clone(), "new-set".into());
         drop(render_retry.prototype_pdf_warming.acquire().await.unwrap());
         assert_eq!(
@@ -1746,6 +1895,10 @@ mod warming_tests {
 
 fn render_error(error: pdf::RenderError) -> ApiError {
     match error {
+        pdf::RenderError::CollectionTooLarge => ApiError::new(
+            "print_does_not_fit",
+            "Selected recipe PDFs exceed the export size limit; select fewer recipes",
+        ),
         pdf::RenderError::DoesNotFit { pages, title } => ApiError::new(
             "print_does_not_fit",
             "Recipe does not fit on one landscape A4 page at the minimum font size of 8 pt",
@@ -1889,6 +2042,9 @@ async fn validate_recipe(
             | pdf::RenderError::TextDoesNotFit { .. },
         ) => (false, None, "does_not_fit"),
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
+        Err(pdf::RenderError::CollectionTooLarge) => {
+            return Err(render_error(pdf::RenderError::CollectionTooLarge))
+        }
     };
     Ok(serde_json::json!({
         "ingredients": view.ingredients,

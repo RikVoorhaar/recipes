@@ -28,7 +28,9 @@ permit, warming waits and retries without joining the foreground permit queue.
 A failed disk write still leaves the rendered PDF in memory; warming retries
 persistence on a later visit. Other transient warming failures are retried on
 a later visit after a 30-second cooldown; permanent recipe fit errors are not
-retried until the published revision set changes.
+retried for the same immutable revision while the app is running.
+Selected exports accept up to 64 MiB of input PDFs and produce at most 128 MiB
+of stitched output. Exports exceeding either limit ask for fewer recipes.
 Release builds use their embedded `RELEASE_VERSION` (the release tag), not the
 commit hash. Local builds without it use the Cargo package version, currently
 `0.1.0`, so the cache normally survives rebuilds and branch changes. While

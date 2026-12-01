@@ -21,8 +21,14 @@ disposable and need not be backed up. Older release directories are not removed
 automatically; operators may delete the cache directory when reclaiming space.
 On a cache miss, an export renders the requested recipe immediately and stores
 the result. Background population and export preparation use blocking workers,
-not the async request threads. Foreground renders have two permits, while cache
-warming has its own single worker and does not occupy those permits.
+not the async request threads. All PDF renders share two permits. At most one
+background worker runs, and it starts a render only when both permits are free,
+leaving one available to foreground requests. If foreground work occupies a
+permit, warming waits and retries without joining the foreground permit queue.
+A failed disk write still leaves the rendered PDF in memory; warming retries
+persistence on a later visit. Other transient warming failures are retried on
+a later visit after a 30-second cooldown; permanent recipe fit errors are not
+retried until the published revision set changes.
 Release builds use their embedded `RELEASE_VERSION` (the release tag), not the
 commit hash. Local builds without it use the Cargo package version, currently
 `0.1.0`, so the cache normally survives rebuilds and branch changes. While

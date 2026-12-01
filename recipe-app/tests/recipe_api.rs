@@ -1513,12 +1513,22 @@ async fn prototype_selected_pdfs_are_stitched_in_title_order() {
         assert!(pages[0].contains("Apple pie"));
         assert!(pages[1].contains("Zebra soup"));
     }
+    let mut many = vec![zebra["recipe"]["id"].as_str().unwrap().to_owned()];
+    many.extend((0..1000).map(|i| format!("rcp_missing_{i}")));
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", many.join(","))])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
 }
 
 #[tokio::test]
 async fn selected_pdf_rejects_invalid_and_oversized_selections() {
     let app = support::TestApp::start().await;
-    for selected in ["rcp_one,,rcp_two".to_owned(), "x".repeat(65_537)] {
+    for selected in ["rcp_one,,rcp_two".to_owned(), "x".repeat(1_048_577)] {
         let response = app
             .client()
             .post(app.url("/recipes.pdf"))

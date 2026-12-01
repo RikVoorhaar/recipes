@@ -132,8 +132,13 @@ pub(super) struct RenderedPdf {
 
 // Disposable, versioned cache. Cache keys are hashes, never untrusted path parts.
 pub(super) struct PdfCache {
-    memory: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    memory: Mutex<HashMap<String, CachedPdf>>,
     directory: Option<PathBuf>,
+}
+
+struct CachedPdf {
+    bytes: Arc<Vec<u8>>,
+    persisted: bool,
 }
 
 const CACHE_CHECKSUM_MARKER: &[u8] = b"\n% recipe-pdf-sha256:";
@@ -155,8 +160,8 @@ impl PdfCache {
     }
 
     pub fn get(&self, revision: &str) -> Option<Arc<Vec<u8>>> {
-        if let Some(bytes) = self.memory.lock().unwrap().get(revision).cloned() {
-            return Some(bytes);
+        if let Some(entry) = self.memory.lock().unwrap().get(revision) {
+            return Some(entry.bytes.clone());
         }
         let cached = std::fs::read(self.path(revision)?).ok()?;
         let suffix_len = CACHE_CHECKSUM_MARKER.len() + 64 + 1;
@@ -174,15 +179,43 @@ impl PdfCache {
         if document.get_pages().len() != 1 {
             return None;
         }
-        Some(self.remember(revision, Arc::new(bytes.to_vec())))
+        Some(self.remember(revision, Arc::new(bytes.to_vec()), true))
     }
 
-    fn remember(&self, revision: &str, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    fn remember(&self, revision: &str, bytes: Arc<Vec<u8>>, persisted: bool) -> Arc<Vec<u8>> {
         let mut cache = self.memory.lock().unwrap();
-        if cache.len() >= 256 {
+        if cache.len() >= 256 && !cache.contains_key(revision) {
             cache.clear();
         }
-        cache.entry(revision.to_owned()).or_insert(bytes).clone()
+        let entry = cache
+            .entry(revision.to_owned())
+            .or_insert(CachedPdf { bytes, persisted });
+        entry.persisted |= persisted;
+        entry.bytes.clone()
+    }
+
+    // A memory hit can still require a retry of a failed disk write.
+    pub fn warm_cached(&self, revision: &str) -> Option<bool> {
+        let bytes = self.get(revision)?;
+        if self
+            .memory
+            .lock()
+            .unwrap()
+            .get(revision)
+            .is_some_and(|entry| entry.persisted)
+        {
+            return Some(true);
+        }
+        match self.store(revision, &bytes) {
+            Ok(()) => {
+                self.remember(revision, bytes, true);
+                Some(true)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not persist recipe PDF cache");
+                Some(false)
+            }
+        }
     }
 
     fn store(&self, revision: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -226,14 +259,15 @@ impl PdfCache {
         image: Option<&[u8]>,
     ) -> Result<(Arc<Vec<u8>>, bool), RenderError> {
         if let Some(pdf) = self.get(revision) {
-            return Ok((pdf, true));
+            let stored = self.warm_cached(revision).unwrap_or(false);
+            return Ok((pdf, stored));
         }
         let bytes = Arc::new(render(recipe, image)?.bytes);
         if let Err(error) = self.store(revision, &bytes) {
             tracing::warn!(%error, "could not persist recipe PDF cache");
-            return Ok((bytes, false));
+            return Ok((self.remember(revision, bytes, false), false));
         }
-        Ok((self.remember(revision, bytes), true))
+        Ok((self.remember(revision, bytes, true), true))
     }
 }
 

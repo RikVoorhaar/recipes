@@ -12,6 +12,19 @@ filters. If there are no published recipes, it returns a `not_found` error
 (HTTP 404). The individual download uses the serving count selected on the
 recipe page.
 
+The selection-mode prototype caches each original-serving recipe PDF under
+`APP__CONTENT_DIR/.cache/recipe-pdf/`. The directory and filenames are hashes of
+the release version and immutable recipe revision. The cache survives restarts;
+new releases and revisions use different entries. Missing or damaged entries are
+regenerated, and an unwritable cache does not prevent rendering. The files are
+disposable and need not be backed up. Older release directories are not removed
+automatically; operators may delete the cache directory when reclaiming space.
+On a cache miss, an export renders the requested recipe immediately and stores
+the result. Background population and export preparation use blocking workers,
+not the async request threads, and share bounded PDF-rendering permits.
+For local builds without `RELEASE_VERSION`, the Cargo package version is used,
+so clear the cache after changing PDF rendering code without changing that version.
+
 Print single-sided on landscape A4 at actual size, then fold down the center
 with the printed side outward: the left panel becomes the front and the right
 panel the back. The 14 mm outer side margins, 13 mm top and bottom margins,

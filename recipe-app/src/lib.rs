@@ -67,6 +67,10 @@ impl RecipeService {
         Self {
             pool,
             parser: Arc::new(CooklangParser::extended()),
+            prototype_pdf_cache: Arc::new(pdf::PdfCache::new(
+                images.derived_cache_dir(),
+                option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            )),
             images,
             cover_generator,
             mcp_allowed_origins: Arc::new(Vec::new()),
@@ -75,7 +79,6 @@ impl RecipeService {
                 last_attempt: Mutex::new(HashMap::new()),
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
-            prototype_pdf_cache: Arc::new(pdf::PdfCache::default()),
             prototype_pdf_warming: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -1338,59 +1341,48 @@ async fn public_collection_pdf(
     Query(selection): Query<PrototypePdfSelection>,
 ) -> Result<Response, ApiError> {
     let permit = pdf_permit().await?;
-    let mut recipes = Vec::new();
-    for public in public_rows(&state, false).await? {
-        let row = public.revision;
-        if let Some(selected) = &selection.selected {
-            if !selected.split(',').any(|id| id == row.recipe_id) {
-                continue;
-            }
-        }
-        let revision = row.id.clone();
-        if selection.selected.is_some() {
-            if let Some(cached) = state.prototype_pdf_cache.get(&revision) {
-                recipes.push((revision, None, Some(cached)));
-                continue;
-            }
-        }
-        let view = scaled_view(&state, &row, row.servings as u32)?;
-        let image = view
-            .image
-            .as_ref()
-            .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
-            .transpose()?;
-        recipes.push((revision, Some((view, image)), None));
-    }
+    let recipes: Vec<_> = public_rows(&state, false)
+        .await?
+        .into_iter()
+        .map(|public| public.revision)
+        .filter(|row| {
+            selection
+                .selected
+                .as_ref()
+                .is_none_or(|selected| selected.split(',').any(|id| id == row.recipe_id))
+        })
+        .collect();
     if recipes.is_empty() {
         return Err(ApiError::new("not_found", "No recipes to print"));
     }
-    let cache = state.prototype_pdf_cache.clone();
     let selected = selection.selected.is_some();
-    let bytes = tokio::task::spawn_blocking(move || {
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         if selected {
             let mut pages = Vec::new();
-            for (revision, input, cached) in recipes {
-                pages.push(match cached {
+            for row in recipes {
+                pages.push(match state.prototype_pdf_cache.get(&row.id) {
                     Some(bytes) => bytes,
                     None => {
-                        let (view, image) = input.expect("uncached recipe has input");
-                        cache.render(&revision, &view, image.as_deref())?
+                        let (view, image) = prototype_pdf_input(&state, &row)?;
+                        state
+                            .prototype_pdf_cache
+                            .render(&row.id, &view, image.as_deref())
+                            .map_err(render_error)?
                     }
                 });
             }
-            pdf::stitch(&pages)
+            pdf::stitch(&pages).map_err(render_error)
         } else {
-            let recipes: Vec<_> = recipes
-                .into_iter()
-                .map(|(_, input, _)| input.expect("collection has input"))
-                .collect();
-            pdf::render_collection(&recipes)
+            let recipes = recipes
+                .iter()
+                .map(|row| prototype_pdf_input(&state, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            pdf::render_collection(&recipes).map_err(render_error)
         }
     })
     .await
-    .map_err(internal_error)?
-    .map_err(render_error)?;
+    .map_err(internal_error)??;
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "application/pdf"),
@@ -1402,6 +1394,28 @@ async fn public_collection_pdf(
         bytes,
     )
         .into_response())
+}
+
+fn prototype_pdf_input(
+    state: &RecipeService,
+    row: &RevisionRow,
+) -> Result<(ScaledRecipe, Option<Vec<u8>>), ApiError> {
+    let view = scaled_view(state, row, row.servings as u32)?;
+    let image = view
+        .image
+        .as_ref()
+        .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
+        .transpose()?;
+    Ok((view, image))
+}
+
+async fn prototype_cached_pdf(state: &RecipeService, revision: &str) -> Option<Arc<Vec<u8>>> {
+    let cache = state.prototype_pdf_cache.clone();
+    let revision = revision.to_owned();
+    tokio::task::spawn_blocking(move || cache.get(&revision))
+        .await
+        .ok()
+        .flatten()
 }
 
 // Warm default-serving PDFs in the background when the cookbook is opened.
@@ -1417,27 +1431,25 @@ fn prototype_warm_pdfs(state: RecipeService) {
         };
         for public in rows {
             let row = public.revision;
-            if state.prototype_pdf_cache.get(&row.id).is_some() {
+            if prototype_cached_pdf(&state, &row.id).await.is_some() {
                 continue;
             }
             let Ok(permit) = pdf_permit().await else {
                 return;
             };
-            let Ok(view) = scaled_view(&state, &row, row.servings as u32) else {
-                continue;
-            };
-            let image = match &view.image {
-                Some(image) => match state.images.get(&image.r#ref) {
-                    Ok(bytes) => Some(bytes),
-                    Err(_) => continue,
-                },
-                None => None,
-            };
-            let cache = state.prototype_pdf_cache.clone();
-            let revision = row.id;
+            let state = state.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                cache.render(&revision, &view, image.as_deref())
+                // Check again after waiting for a worker: an export may have
+                // filled the entry while this task was queued.
+                if state.prototype_pdf_cache.get(&row.id).is_some() {
+                    return;
+                }
+                if let Ok((view, image)) = prototype_pdf_input(&state, &row) {
+                    let _ = state
+                        .prototype_pdf_cache
+                        .render(&row.id, &view, image.as_deref());
+                }
             })
             .await;
         }

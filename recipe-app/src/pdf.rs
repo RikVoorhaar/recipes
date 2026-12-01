@@ -3,8 +3,11 @@ use crate::{
     ScaledRecipe,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use typst::{
     foundations::{Dict, IntoValue},
@@ -127,14 +130,59 @@ pub(super) struct RenderedPdf {
     pub font_size_pt: u8,
 }
 
-// Prototype cache: entries are scoped to immutable recipe revisions and live only
-// for the lifetime of the server. A restart also invalidates template/font changes.
-#[derive(Default)]
-pub(super) struct PdfCache(Mutex<HashMap<String, Arc<Vec<u8>>>>);
+// Disposable, versioned cache. Cache keys are hashes, never untrusted path parts.
+pub(super) struct PdfCache {
+    memory: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    directory: Option<PathBuf>,
+}
 
 impl PdfCache {
+    pub fn new(root: Option<PathBuf>, version: &str) -> Self {
+        let version_key = format!("{:x}", Sha256::digest(version.as_bytes()));
+        Self {
+            memory: Mutex::new(HashMap::new()),
+            directory: root.map(|root| root.join("recipe-pdf").join(version_key)),
+        }
+    }
+
+    fn path(&self, revision: &str) -> Option<PathBuf> {
+        let key = format!("{:x}", Sha256::digest(revision.as_bytes()));
+        self.directory
+            .as_ref()
+            .map(|directory| directory.join(format!("{key}.pdf")))
+    }
+
     pub fn get(&self, revision: &str) -> Option<Arc<Vec<u8>>> {
-        self.0.lock().unwrap().get(revision).cloned()
+        if let Some(bytes) = self.memory.lock().unwrap().get(revision).cloned() {
+            return Some(bytes);
+        }
+        let bytes = std::fs::read(self.path(revision)?).ok()?;
+        // A partial or damaged cache file is a miss, never a broken download.
+        let document = lopdf::Document::load_mem(&bytes).ok()?;
+        if document.get_pages().len() != 1 {
+            return None;
+        }
+        Some(self.remember(revision, Arc::new(bytes)))
+    }
+
+    fn remember(&self, revision: &str, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        let mut cache = self.memory.lock().unwrap();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.entry(revision.to_owned()).or_insert(bytes).clone()
+    }
+
+    fn store(&self, revision: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let Some(path) = self.path(revision) else {
+            return Ok(());
+        };
+        let directory = path.parent().expect("cache path has a parent");
+        std::fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(bytes)?;
+        temporary.persist(path).map_err(|error| error.error)?;
+        Ok(())
     }
 
     pub fn render(
@@ -147,11 +195,57 @@ impl PdfCache {
             return Ok(pdf);
         }
         let bytes = Arc::new(render(recipe, image)?.bytes);
-        let mut cache = self.0.lock().unwrap();
-        if cache.len() >= 256 {
-            cache.clear();
+        if let Err(error) = self.store(revision, &bytes) {
+            tracing::warn!(%error, "could not persist recipe PDF cache");
         }
-        Ok(cache.entry(revision.to_owned()).or_insert(bytes).clone())
+        Ok(self.remember(revision, bytes))
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::PdfCache;
+    use lopdf::{dictionary, Document, Object};
+
+    fn sample_pdf() -> Vec<u8> {
+        let mut document = Document::with_version("1.7");
+        let pages = document.new_object_id();
+        let page = document.add_object(dictionary! { "Type" => "Page", "Parent" => pages });
+        document.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+            }),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn cache_survives_restart_and_is_scoped_to_version_and_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = sample_pdf();
+        let first = PdfCache::new(Some(root.path().to_path_buf()), "v1.2.3");
+        first.store("revision-1", &bytes).unwrap();
+        let restarted = PdfCache::new(Some(root.path().to_path_buf()), "v1.2.3");
+        assert_eq!(restarted.get("revision-1").unwrap().as_slice(), bytes);
+        assert!(restarted.get("revision-2").is_none());
+        let upgraded = PdfCache::new(Some(root.path().to_path_buf()), "v1.2.4");
+        assert!(upgraded.get("revision-1").is_none());
+        assert!(first.path("../untrusted").unwrap().starts_with(root.path()));
+    }
+
+    #[test]
+    fn corrupt_cache_file_is_a_miss() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(Some(root.path().to_path_buf()), "v1.2.3");
+        cache.store("revision-1", b"broken").unwrap();
+        assert!(cache.get("revision-1").is_none());
+        cache.store("revision-1", &sample_pdf()).unwrap();
+        assert!(cache.get("revision-1").is_some());
     }
 }
 

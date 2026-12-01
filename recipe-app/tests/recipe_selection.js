@@ -8,7 +8,7 @@ const path = require("node:path");
 test("export posts to a hidden frame without opening a tab or navigating the cookbook", () => {
   const handlers = {};
   const elements = {};
-  for (const name of ["toggle", "all", "none", "export"]) {
+  for (const name of ["toggle", "all", "none", "export", "print", "prepared"]) {
     elements[name] = { addEventListener: (_, fn) => { handlers[name] = fn; }, setAttribute() {} };
   }
   const count = {}, status = {}, menu = {};
@@ -17,6 +17,7 @@ test("export posts to a hidden frame without opening a tab or navigating the coo
       return {
         "[data-select-all]": elements.all,
         "[data-select-none]": elements.none, "[data-export]": elements.export,
+        "[data-print]": elements.print, "[data-print-prepared]": elements.prepared,
         "[data-selection-count]": count, "[data-export-status]": status,
         ".recipe-selection-menu": menu,
       }[selector];
@@ -43,7 +44,7 @@ test("export posts to a hidden frame without opening a tab or navigating the coo
       remove() {},
     },
   };
-  const window = { location: { href: "https://example.test/recipes" }, open() { assert.fail("must not open a tab"); } };
+  const window = { location: { href: "https://example.test/recipes" }, addEventListener() {}, open() { assert.fail("must not open a tab"); } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/recipe-selection.js"), "utf8"),
     { document, window, URL, Date });
   handlers.toggle();
@@ -65,4 +66,83 @@ test("export posts to a hidden frame without opening a tab or navigating the coo
   assert.equal(frame.removed, true);
   handlers.none();
   assert.equal(count.textContent, "0 selected");
+});
+
+function printFixture(fetch) {
+  const handlers = {}, elements = {};
+  for (const name of ["toggle", "all", "none", "export", "print", "prepared"]) {
+    elements[name] = { addEventListener: (_, fn) => { handlers[name] = fn; }, setAttribute() {} };
+  }
+  const status = {}, count = {};
+  const controls = { querySelector: selector => ({
+    "[data-select-all]": elements.all, "[data-select-none]": elements.none,
+    "[data-export]": elements.export, "[data-print]": elements.print,
+    "[data-print-prepared]": elements.prepared, "[data-selection-count]": count,
+    "[data-export-status]": status, ".recipe-selection-menu": {},
+  })[selector] };
+  const link = { href: "https://example.test/recipes/a", dataset: {}, setAttribute() {}, removeAttribute() {}, addEventListener() {} };
+  const card = { querySelector: () => link, classList: { toggle() {} }, addEventListener() {} };
+  const frames = [], revoked = [];
+  const document = {
+    querySelectorAll: () => [card],
+    querySelector: selector => selector === ".browse-panel" || selector === ".sort-form"
+      ? { append() {} } : { classList: { toggle() {} } },
+    body: { append() {} },
+    createElement: tag => tag === "section" ? controls : tag === "button" ? elements.toggle : (() => {
+      const frame = {
+        style: {}, addEventListener(_, fn) { this.load = fn; },
+        contentWindow: { focus() {}, print() { frame.prints++; } },
+        prints: 0, remove() { this.removed = true; },
+      };
+      frames.push(frame);
+      return frame;
+    })(),
+  };
+  class BlobURL extends URL {}
+  BlobURL.createObjectURL = () => "blob:pdf";
+  BlobURL.revokeObjectURL = url => revoked.push(url);
+  const window = { addEventListener(event, fn) { handlers[event] = fn; }, open() { assert.fail("must not open a tab"); } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/recipe-selection.js"), "utf8"),
+    { document, window, URL: BlobURL, URLSearchParams, fetch });
+  handlers.toggle();
+  handlers.all();
+  return { handlers, elements, status, frames, revoked };
+}
+
+test("print prepares selected PDF, attempts printing and allows retry and cleanup", async () => {
+  let request;
+  const fixture = printFixture(async (url, options) => {
+    request = { url, options };
+    return { ok: true, headers: { get: () => "application/pdf" }, blob: async () => ({ size: 10 }) };
+  });
+  await fixture.handlers.print();
+  assert.equal(request.url, "/recipes.pdf");
+  assert.equal(request.options.method, "POST");
+  assert.equal(request.options.body.get("selected"), "a");
+  assert.equal(fixture.frames[0].src, "blob:pdf");
+  fixture.frames[0].load();
+  assert.equal(fixture.frames[0].prints, 1);
+  assert.equal(fixture.elements.prepared.hidden, false);
+  fixture.handlers.prepared();
+  assert.equal(fixture.frames[0].prints, 2);
+  assert.match(fixture.status.textContent, /If the print dialog did not open/);
+  fixture.handlers.none();
+  assert.equal(fixture.frames[0].removed, true);
+  assert.deepEqual(fixture.revoked, ["blob:pdf"]);
+  assert.equal(fixture.elements.prepared.hidden, true);
+});
+
+test("print errors and stale responses do not create a prepared PDF", async () => {
+  const bad = printFixture(async () => ({ ok: false, headers: { get: () => "text/html" } }));
+  await bad.handlers.print();
+  assert.match(bad.status.textContent, /Could not prepare/);
+  assert.equal(bad.frames.length, 0);
+
+  let resolve;
+  const stale = printFixture(() => new Promise(r => { resolve = r; }));
+  const pending = stale.handlers.print();
+  stale.handlers.none();
+  resolve({ ok: true, headers: { get: () => "application/pdf" }, blob: async () => ({ size: 10 }) });
+  await pending;
+  assert.equal(stale.frames.length, 0);
 });

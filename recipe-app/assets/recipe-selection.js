@@ -9,6 +9,8 @@ controls.innerHTML = `
     <button type="button" class="browse-filter" data-select-all>Select all</button>
     <button type="button" class="browse-filter" data-select-none>Select none</button>
     <button type="button" class="browse-filter" data-export disabled>Export selected to PDF</button>
+    <button type="button" class="browse-filter" data-print disabled>Print selected</button>
+    <button type="button" class="browse-filter" data-print-prepared hidden>Print prepared PDF</button>
     <span data-export-status role="status"></span>
   </div>`;
 panel.append(controls);
@@ -22,10 +24,36 @@ document.querySelector(".sort-form").append(toggle);
 const menu = controls.querySelector(".recipe-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
 const exportButton = controls.querySelector("[data-export]");
+const printButton = controls.querySelector("[data-print]");
+const printPrepared = controls.querySelector("[data-print-prepared]");
 const exportStatus = controls.querySelector("[data-export-status]");
 const selected = new Set();
 let active = false;
 let downloadNumber = 0;
+let printGeneration = 0;
+let printFrame;
+let printUrl;
+
+function clearPreparedPrint() {
+  printGeneration++;
+  if (printFrame) printFrame.remove();
+  if (printUrl) URL.revokeObjectURL(printUrl);
+  printFrame = undefined;
+  printUrl = undefined;
+  printPrepared.hidden = true;
+  exportStatus.textContent = "";
+}
+
+function printPreparedPdf() {
+  if (!printFrame) return;
+  try {
+    printFrame.contentWindow.focus();
+    printFrame.contentWindow.print();
+    exportStatus.textContent = "If the print dialog did not open, try Print prepared PDF or export the PDF instead. Inline PDF printing depends on your browser.";
+  } catch {
+    exportStatus.textContent = "Could not open the print dialog. Try Print prepared PDF or export the PDF instead; inline PDF printing depends on your browser.";
+  }
+}
 
 function update() {
   for (const card of cards) {
@@ -42,6 +70,7 @@ function update() {
   }
   count.textContent = `${selected.size} selected`;
   exportButton.disabled = selected.size === 0;
+  printButton.disabled = selected.size === 0;
 }
 
 for (const card of cards) {
@@ -53,6 +82,7 @@ for (const card of cards) {
     const id = link.dataset.recipeId;
     if (selected.has(id)) selected.delete(id);
     else selected.add(id);
+    clearPreparedPrint();
     update();
   }
   card.addEventListener("click", select);
@@ -63,6 +93,7 @@ for (const card of cards) {
 toggle.addEventListener("click", () => {
   active = !active;
   selected.clear();
+  clearPreparedPrint();
   toggle.textContent = active ? "Done selecting" : "Select recipes";
   toggle.setAttribute("aria-pressed", String(active));
   menu.hidden = !active;
@@ -70,13 +101,52 @@ toggle.addEventListener("click", () => {
   update();
 });
 controls.querySelector("[data-select-all]").addEventListener("click", () => {
+  clearPreparedPrint();
   for (const card of cards) selected.add(card.querySelector(".card-link").dataset.recipeId);
   update();
 });
 controls.querySelector("[data-select-none]").addEventListener("click", () => {
   selected.clear();
+  clearPreparedPrint();
   update();
 });
+printPrepared.addEventListener("click", printPreparedPdf);
+printButton.addEventListener("click", async () => {
+  clearPreparedPrint();
+  const generation = printGeneration;
+  exportStatus.textContent = "Preparing PDF for printing.";
+  try {
+    const response = await fetch("/recipes.pdf", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ selected: [...selected].join(",") }),
+    });
+    if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/pdf")) {
+      throw new Error("Invalid PDF response");
+    }
+    const blob = await response.blob();
+    if (generation !== printGeneration) return;
+    if (!blob.size) throw new Error("Empty PDF");
+    printUrl = URL.createObjectURL(blob);
+    printFrame = document.createElement("iframe");
+    printFrame.title = "Prepared recipe PDF for printing";
+    printFrame.style.cssText = "position:fixed;width:1px;height:1px;left:-10000px;top:0;border:0";
+    printFrame.addEventListener("load", () => {
+      if (generation !== printGeneration) return;
+      printPrepared.hidden = false;
+      printPreparedPdf();
+    }, { once: true });
+    printFrame.src = printUrl;
+    document.body.append(printFrame);
+    exportStatus.textContent = "PDF prepared. Waiting for the browser to load it; if printing is unavailable, export the PDF instead.";
+  } catch {
+    if (generation === printGeneration) {
+      clearPreparedPrint();
+      exportStatus.textContent = "Could not prepare the PDF for printing. Please try again or export the PDF instead.";
+    }
+  }
+});
+window.addEventListener("pagehide", clearPreparedPrint);
 exportButton.addEventListener("click", () => {
   const target = `recipe-pdf-${++downloadNumber}`;
   const frame = document.createElement("iframe");

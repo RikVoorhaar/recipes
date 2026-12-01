@@ -22,8 +22,20 @@ automatically; operators may delete the cache directory when reclaiming space.
 On a cache miss, an export renders the requested recipe immediately and stores
 the result. Background population and export preparation use blocking workers,
 not the async request threads, and share bounded PDF-rendering permits.
-For local builds without `RELEASE_VERSION`, the Cargo package version is used,
-so clear the cache after changing PDF rendering code without changing that version.
+Release builds use their embedded `RELEASE_VERSION` (the release tag), not the
+commit hash. Local builds without it use the Cargo package version, currently
+`0.1.0`, so the cache normally survives rebuilds and branch changes. While
+developing PDF rendering, stop the app and clear all version namespaces with:
+
+```sh
+make clear-pdf-cache
+```
+
+This runs `cargo run -p recipe-app -- clear-pdf-cache`. It uses the configured
+`APP__CONTENT_DIR`, is safe to repeat, and does
+not touch recipes or images. Stop and restart the app because it also holds PDFs
+in memory and a running background render could repopulate the disk cache. Set
+`APP_CONFIG_FILE` and `APP__CONTENT_DIR` as usual if using a nondefault preview.
 
 Print single-sided on landscape A4 at actual size, then fold down the center
 with the printed side outward: the left panel becomes the front and the right

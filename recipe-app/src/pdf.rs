@@ -3,7 +3,9 @@ use crate::{
     ScaledRecipe,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use typst::{
     foundations::{Dict, IntoValue},
     layout::PagedDocument,
@@ -123,6 +125,85 @@ impl fmt::Display for RenderError {
 pub(super) struct RenderedPdf {
     pub bytes: Vec<u8>,
     pub font_size_pt: u8,
+}
+
+// Prototype cache: entries are scoped to immutable recipe revisions and live only
+// for the lifetime of the server. A restart also invalidates template/font changes.
+#[derive(Default)]
+pub(super) struct PdfCache(Mutex<HashMap<String, Arc<Vec<u8>>>>);
+
+impl PdfCache {
+    pub fn get(&self, revision: &str) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().unwrap().get(revision).cloned()
+    }
+
+    pub fn render(
+        &self,
+        revision: &str,
+        recipe: &ScaledRecipe,
+        image: Option<&[u8]>,
+    ) -> Result<Arc<Vec<u8>>, RenderError> {
+        if let Some(pdf) = self.get(revision) {
+            return Ok(pdf);
+        }
+        let bytes = Arc::new(render(recipe, image)?.bytes);
+        let mut cache = self.0.lock().unwrap();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        Ok(cache.entry(revision.to_owned()).or_insert(bytes).clone())
+    }
+}
+
+pub(super) fn stitch(pdfs: &[Arc<Vec<u8>>]) -> Result<Vec<u8>, RenderError> {
+    use lopdf::{dictionary, Document, Object};
+    let fail = |error: lopdf::Error| RenderError::Compile(error.to_string());
+    let mut output = Document::with_version("1.7");
+    let root_pages = output.new_object_id();
+    let mut kids = Vec::new();
+    let mut count = 0usize;
+    for bytes in pdfs {
+        let mut source = Document::load_mem(bytes).map_err(fail)?;
+        source.renumber_objects_with(output.max_id + 1);
+        output.max_id = source.max_id;
+        count += source.get_pages().len();
+        let catalog = source
+            .trailer
+            .get(b"Root")
+            .map_err(fail)?
+            .as_reference()
+            .map_err(fail)?;
+        let pages = source
+            .get_dictionary(catalog)
+            .map_err(fail)?
+            .get(b"Pages")
+            .map_err(fail)?
+            .as_reference()
+            .map_err(fail)?;
+        source
+            .get_object_mut(pages)
+            .map_err(fail)?
+            .as_dict_mut()
+            .map_err(fail)?
+            .set("Parent", Object::Reference(root_pages));
+        kids.push(Object::Reference(pages));
+        output.objects.extend(source.objects);
+    }
+    output.objects.insert(
+        root_pages,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => count as i64,
+        }),
+    );
+    let catalog = output.add_object(dictionary! { "Type" => "Catalog", "Pages" => root_pages });
+    output.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    output
+        .save_to(&mut bytes)
+        .map_err(|error| RenderError::Compile(error.to_string()))?;
+    Ok(bytes)
 }
 
 #[derive(Serialize)]

@@ -49,6 +49,8 @@ pub(crate) struct RecipeService {
     mcp_allowed_origins: Arc<Vec<String>>,
     public_base_url: Option<reqwest::Url>,
     token_activity: Arc<TokenActivity>,
+    prototype_pdf_cache: Arc<pdf::PdfCache>,
+    prototype_pdf_warming: Arc<tokio::sync::Semaphore>,
 }
 
 struct TokenActivity {
@@ -73,6 +75,8 @@ impl RecipeService {
                 last_attempt: Mutex::new(HashMap::new()),
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
+            prototype_pdf_cache: Arc::new(pdf::PdfCache::default()),
+            prototype_pdf_warming: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -1342,20 +1346,47 @@ async fn public_collection_pdf(
                 continue;
             }
         }
+        let revision = row.id.clone();
+        if selection.selected.is_some() {
+            if let Some(cached) = state.prototype_pdf_cache.get(&revision) {
+                recipes.push((revision, None, Some(cached)));
+                continue;
+            }
+        }
         let view = scaled_view(&state, &row, row.servings as u32)?;
         let image = view
             .image
             .as_ref()
             .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
             .transpose()?;
-        recipes.push((view, image));
+        recipes.push((revision, Some((view, image)), None));
     }
     if recipes.is_empty() {
         return Err(ApiError::new("not_found", "No recipes to print"));
     }
+    let cache = state.prototype_pdf_cache.clone();
+    let selected = selection.selected.is_some();
     let bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        pdf::render_collection(&recipes)
+        if selected {
+            let mut pages = Vec::new();
+            for (revision, input, cached) in recipes {
+                pages.push(match cached {
+                    Some(bytes) => bytes,
+                    None => {
+                        let (view, image) = input.expect("uncached recipe has input");
+                        cache.render(&revision, &view, image.as_deref())?
+                    }
+                });
+            }
+            pdf::stitch(&pages)
+        } else {
+            let recipes: Vec<_> = recipes
+                .into_iter()
+                .map(|(_, input, _)| input.expect("collection has input"))
+                .collect();
+            pdf::render_collection(&recipes)
+        }
     })
     .await
     .map_err(internal_error)?
@@ -1371,6 +1402,46 @@ async fn public_collection_pdf(
         bytes,
     )
         .into_response())
+}
+
+// Warm default-serving PDFs in the background when the cookbook is opened.
+// One recipe at a time shares the same bounded render permits as requests.
+fn prototype_warm_pdfs(state: RecipeService) {
+    let Ok(warming) = state.prototype_pdf_warming.clone().try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _warming = warming;
+        let Ok(rows) = public_rows(&state, false).await else {
+            return;
+        };
+        for public in rows {
+            let row = public.revision;
+            if state.prototype_pdf_cache.get(&row.id).is_some() {
+                continue;
+            }
+            let Ok(permit) = pdf_permit().await else {
+                return;
+            };
+            let Ok(view) = scaled_view(&state, &row, row.servings as u32) else {
+                continue;
+            };
+            let image = match &view.image {
+                Some(image) => match state.images.get(&image.r#ref) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let cache = state.prototype_pdf_cache.clone();
+            let revision = row.id;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                cache.render(&revision, &view, image.as_deref())
+            })
+            .await;
+        }
+    });
 }
 
 fn render_error(error: pdf::RenderError) -> ApiError {
@@ -1654,6 +1725,7 @@ async fn public_index(
     State(state): State<RecipeService>,
     Query(query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
+    prototype_warm_pdfs(state.clone());
     let newest = query.sort.as_deref() == Some("added");
     let rows = public_rows(&state, newest).await?;
     let q = query.q.as_deref().unwrap_or("").trim();

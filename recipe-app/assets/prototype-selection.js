@@ -10,6 +10,7 @@ controls.innerHTML = `
     <button type="button" class="browse-filter" data-select-all>Select all</button>
     <button type="button" class="browse-filter" data-select-none>Select none</button>
     <button type="button" class="button" data-export disabled>Export selected to PDF</button>
+    <span data-export-status role="status"></span>
   </div>`;
 panel.append(controls);
 
@@ -17,8 +18,10 @@ const toggle = controls.querySelector("[data-selection-toggle]");
 const menu = controls.querySelector(".prototype-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
 const exportButton = controls.querySelector("[data-export]");
+const exportStatus = controls.querySelector("[data-export-status]");
 const selected = new Set();
 let active = false;
+let exporting = false;
 
 function update() {
   for (const card of cards) {
@@ -34,7 +37,7 @@ function update() {
     }
   }
   count.textContent = `${selected.size} selected`;
-  exportButton.disabled = selected.size === 0;
+  exportButton.disabled = selected.size === 0 || exporting;
 }
 
 for (const card of cards) {
@@ -70,7 +73,26 @@ controls.querySelector("[data-select-none]").addEventListener("click", () => {
   selected.clear();
   update();
 });
-exportButton.addEventListener("click", () => {
+exportButton.addEventListener("click", async () => {
   const query = new URLSearchParams({ selected: [...selected].join(",") });
-  window.location.href = `/recipes.pdf?${query}`;
+  exporting = true;
+  exportStatus.textContent = "Preparing PDF… You can keep using this page.";
+  update();
+  try {
+    const response = await fetch(`/recipes.pdf?${query}`);
+    if (!response.ok) throw new Error("Could not prepare PDF");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "recipes.pdf";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    exportStatus.textContent = "PDF downloaded.";
+  } catch (error) {
+    exportStatus.textContent = "Could not prepare PDF. Please try again.";
+  } finally {
+    exporting = false;
+    update();
+  }
 });

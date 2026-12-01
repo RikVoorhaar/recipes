@@ -1476,6 +1476,40 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
 }
 
 #[tokio::test]
+async fn prototype_selected_pdfs_are_stitched_in_title_order() {
+    let app = support::TestApp::start().await;
+    let zebra = publish(
+        &app,
+        json!({"title":"Zebra soup","servings":2,"body":"Cook @carrot{1}."}),
+    )
+    .await;
+    let apple = publish(
+        &app,
+        json!({"title":"Apple pie","servings":2,"body":"Bake @apple{1}."}),
+    )
+    .await;
+    publish(
+        &app,
+        json!({"title":"Excluded","servings":2,"body":"Cook @water{1}."}),
+    )
+    .await;
+    let url = format!(
+        "/recipes.pdf?selected={},{}",
+        zebra["recipe"]["id"].as_str().unwrap(),
+        apple["recipe"]["id"].as_str().unwrap()
+    );
+    for _ in 0..2 {
+        let response = app.get(&url).await;
+        assert_eq!(response.status(), 200);
+        let bytes = response.bytes().await.unwrap();
+        let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("Apple pie"));
+        assert!(pages[1].contains("Zebra soup"));
+    }
+}
+
+#[tokio::test]
 async fn collection_pdf_contains_current_recipes_in_title_order() {
     let app = support::TestApp::start().await;
     assert_eq!(app.get("/recipes.pdf").await.status(), 404);

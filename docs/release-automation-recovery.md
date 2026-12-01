@@ -154,3 +154,9 @@ release, and again after deployment to verify format 2. A rollback to an
 app that exports format 1 after the Git book has upgraded will refuse to
 overwrite its format-2 backup, by design. Preserve that backup; use a
 format-2-capable release to resume automated backup and deploy.
+
+The same rule applies to format 3: update the trusted host helper to one that
+accepts format 3 before deploying a format-3 exporter. Once the remote book is
+format 3, older exporters cannot overwrite it. An already installed older
+helper continues to reject format 3 until an operator explicitly updates it;
+merging this change alone does not repair the host.

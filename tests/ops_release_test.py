@@ -174,7 +174,7 @@ class ReleaseOperations(unittest.TestCase):
             data = {"format_version": 3, "app_version": "private", "exported_at": "now",
                     "recipes": 0, "ingredients": 0, "files": {}}
             with patch.object(ops, "ROOT", root):
-                for version, files, reason in [(3, {}, "unsupported-version"), (2, [], "invalid-files-type")]:
+                for version, files, reason in [(4, {}, "unsupported-version"), (3, [], "invalid-files-type")]:
                     data.update(format_version=version, files=files)
                     (root / "manifest.json").write_text(json.dumps(data))
                     with self.assertRaisesRegex(ValueError, "unsupported manifest"):
@@ -269,15 +269,18 @@ class ReleaseOperations(unittest.TestCase):
             root = Path(tmp)
             data = {"format_version": 1, "app_version": "1", "exported_at": "now", "recipes": 0, "ingredients": 0}
             (root / "ingredients.yaml").write_text("content")
-            for version in (1, 2):
+            for version in (1, 2, 3):
                 data["format_version"] = version
+                data["files"] = {"ingredients.yaml": hashlib.sha256(b"content").hexdigest()}
+                (root / "manifest.json").write_text(json.dumps(data))
+                self.assertEqual(ops.manifest(root)["format_version"], version)
                 for name, digest in [("../secret", "0" * 64), ("ingredients.yaml", "0" * 64)]:
                     with self.subTest(version=version, name=name):
                         data["files"] = {name: digest}
                         (root / "manifest.json").write_text(json.dumps(data))
                         with self.assertRaises(ValueError):
                             ops.manifest(root)
-            for version in (0, 3, True, 2.0, "2"):
+            for version in (0, 4, True, 2.0, "2"):
                 with self.subTest(invalid_version=repr(version)):
                     data.update(format_version=version, files={})
                     (root / "manifest.json").write_text(json.dumps(data))
@@ -425,7 +428,7 @@ class ReleaseOperations(unittest.TestCase):
                 state["timestamp"] = "two"
                 ops.main(["backup"])
                 self.assertEqual(head(), first)
-                state["format_version"] = 2
+                state["format_version"] = 3
                 ops.main(["backup"])
                 upgrade = head()
                 self.assertNotEqual(upgrade, first)
@@ -445,7 +448,7 @@ class ReleaseOperations(unittest.TestCase):
             self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:unrelated"]), b"keep")
             self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:book/current/ingredients.yaml"]), b"ingredients: [changed]\n")
             manifest = subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:book/current/manifest.json"])
-            self.assertEqual(json.loads(manifest)["format_version"], 2)
+            self.assertEqual(json.loads(manifest)["format_version"], 3)
 
 
 if __name__ == "__main__":

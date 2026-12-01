@@ -188,7 +188,7 @@ def manifest(directory):
     if set(value) != {"format_version", "app_version", "exported_at", "recipes", "ingredients", "files"}:
         raise ValueError("invalid manifest")
     version = value["format_version"]
-    if type(version) is not int or version not in (1, 2) or not isinstance(value["files"], dict):
+    if type(version) is not int or version not in (1, 2, 3) or not isinstance(value["files"], dict):
         raise ValueError("unsupported manifest")
     for name, expected in value["files"].items():
         if not isinstance(name, str) or not MANAGED.fullmatch(name):
@@ -218,7 +218,7 @@ def backup_manifest(directory, source):
             try:
                 value = json.loads((directory / "manifest.json").read_text())
                 version = value.get("format_version")
-                category = "unsupported-version" if type(version) is not int or version not in (1, 2) else "invalid-files-type"
+                category = "unsupported-version" if type(version) is not int or version not in (1, 2, 3) else "invalid-files-type"
             except (OSError, ValueError, AttributeError):
                 category = "invalid-manifest"
         else:

@@ -5,10 +5,13 @@ The index is deliberately independent of the app's manifest format. An existing
 unindexed tree is not adopted automatically: it may contain unrelated files.
 """
 import json
+import os
 from pathlib import Path, PurePosixPath
+import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 
 INDEX = ".backup-files.json"
 MAX_FILES = 10000
@@ -66,6 +69,10 @@ def read_archive(path):
             files[name] = data
     if "manifest.json" not in files:
         fail("archive is missing manifest.json")
+    for name in files:
+        parts = name.split("/")
+        if any("/".join(parts[:i]) in files for i in range(1, len(parts))):
+            fail("archive file is an ancestor of another file")
     return files
 
 
@@ -82,25 +89,12 @@ def safe_path(root, name):
     return path
 
 
-def normalized_manifest(data):
-    try:
-        value = json.loads(data)
-        if not isinstance(value, dict):
-            return data
-        value.pop("exported_at", None)
-        value.pop("app_version", None)
-        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    except (ValueError, UnicodeDecodeError):
-        return data
-
-
-def apply(repo, archive):
-    files = read_archive(archive)
-    repo = Path(repo)
-    current = safe_path(repo, "book/current")
+def apply_tree(current, files):
     index = safe_path(current, INDEX)
     old = set()
     if index.exists():
+        if not index.is_file() or index.stat().st_size > 4 * 1024 * 1024:
+            fail("invalid ownership index")
         value = json.loads(index.read_text())
         if not isinstance(value, list) or len(value) > MAX_FILES:
             fail("invalid ownership index")
@@ -114,13 +108,6 @@ def apply(repo, archive):
             fail("archive would overwrite an unowned checkout file")
         if target.exists() and not target.is_file():
             fail("checkout target is not a regular file")
-    # Preserve the old manifest byte-for-byte when only volatile metadata
-    # changed. No format version, checksum list or file naming is interpreted.
-    manifest = safe_path(current, "manifest.json")
-    if "manifest.json" in old and manifest.is_file():
-        previous = manifest.read_bytes()
-        if normalized_manifest(previous) == normalized_manifest(files["manifest.json"]):
-            files["manifest.json"] = previous
     for name in old - files.keys():
         target = safe_path(current, name)
         if target.exists():
@@ -131,6 +118,46 @@ def apply(repo, archive):
         target.write_bytes(data)
     current.mkdir(parents=True, exist_ok=True)
     index.write_text(json.dumps(sorted(files), indent=2) + "\n")
+
+
+def apply(repo, archive):
+    files = read_archive(archive)
+    repo = Path(repo)
+    current = safe_path(repo, "book/current")
+    if current.exists() and not current.is_dir():
+        fail("backup destination is not a directory")
+    # Build and validate the entire replacement away from the checkout.
+    # Reject symlinks and special files even in unrelated content.
+    with tempfile.TemporaryDirectory(prefix=".backup-stage-", dir=repo) as temporary:
+        stage = Path(temporary)
+        candidate = stage / "current"
+        previous = stage / "previous"
+        if current.exists():
+            for base, directories, filenames in os.walk(current, followlinks=False):
+                for name in directories + filenames:
+                    path = Path(base) / name
+                    mode = path.lstat().st_mode
+                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        fail("unsafe checkout path")
+            shutil.copytree(current, candidate)
+        else:
+            candidate.mkdir()
+        apply_tree(candidate, files)
+        book = current.parent
+        book_created = not book.exists()
+        book.mkdir(exist_ok=True)
+        moved = False
+        try:
+            if current.exists():
+                current.rename(previous)
+                moved = True
+            candidate.rename(current)
+        except OSError:
+            if moved:
+                previous.rename(current)
+            if book_created:
+                book.rmdir()
+            raise
 
 
 if __name__ == "__main__":

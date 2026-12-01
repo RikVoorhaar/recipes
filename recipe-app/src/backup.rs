@@ -9,12 +9,47 @@ use axum::{
 use http_body::{Frame, SizeHint};
 use sha2::{Digest, Sha256};
 use std::{
+    io::{self, Write},
     pin::Pin,
     task::{Context, Poll},
 };
 use subtle::ConstantTimeEq;
 
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+struct LimitedImages(std::sync::Arc<dyn crate::storage::ImageStorage>);
+
+impl crate::storage::ImageStorage for LimitedImages {
+    fn get(&self, key: &str) -> io::Result<Vec<u8>> {
+        self.0.get_limited(key, MAX_IMAGE_BYTES)
+    }
+    fn put(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("read-only storage"))
+    }
+    fn exists(&self, _: &str) -> io::Result<bool> {
+        Err(io::Error::other("read-only storage"))
+    }
+    fn delete(&self, _: &str) -> io::Result<()> {
+        Err(io::Error::other("read-only storage"))
+    }
+}
+
+struct LimitedWriter(Vec<u8>);
+
+impl Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_ARCHIVE_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("backup archive too large"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 struct GuardedBody {
     bytes: Bytes,
@@ -65,7 +100,11 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
     };
     // The spawned task keeps the permit if a client disconnects mid-export.
     let task = tokio::spawn(async move {
-        let snapshot = book_snapshot::capture(&state.pool, state.images).await?;
+        let snapshot = book_snapshot::capture(
+            &state.pool,
+            std::sync::Arc::new(LimitedImages(state.images)),
+        )
+        .await?;
         if snapshot
             .files
             .values()
@@ -78,10 +117,10 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
             move || -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
                 let dir = tempfile::tempdir()?;
                 let tree = dir.path().join("book");
-                book_archive::write_tree(&tree, snapshot)?;
-                let mut archive = tar::Builder::new(Vec::new());
+                book_archive::write_backup_tree(&tree, snapshot)?;
+                let mut archive = tar::Builder::new(LimitedWriter(Vec::new()));
                 archive.append_dir_all(".", tree)?;
-                Ok(archive.into_inner()?)
+                Ok(archive.into_inner()?.0)
             },
         )
         .await??;

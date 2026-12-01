@@ -137,7 +137,13 @@ pub fn read_tree(root: &Path) -> Result<(Manifest, BTreeMap<String, Vec<u8>>)> {
 /// Update only paths named by the previous manifest or the new snapshot.
 /// Existing unowned files are never overwritten or removed.
 pub fn write_tree(root: &Path, snapshot: Snapshot) -> Result<()> {
-    write_tree_with_hook(root, snapshot, || Ok(()))
+    write_tree_with_hook(root, snapshot, false, || Ok(()))
+}
+
+/// Produce a stable manifest for automated snapshots. Empty metadata means
+/// that exporter version and wall-clock export time were not recorded.
+pub fn write_backup_tree(root: &Path, snapshot: Snapshot) -> Result<()> {
+    write_tree_with_hook(root, snapshot, true, || Ok(()))
 }
 
 // The hook runs after each filesystem mutation, allowing fault injection at
@@ -145,6 +151,7 @@ pub fn write_tree(root: &Path, snapshot: Snapshot) -> Result<()> {
 fn write_tree_with_hook(
     root: &Path,
     snapshot: Snapshot,
+    stable: bool,
     mut after_mutation: impl FnMut() -> io::Result<()>,
 ) -> Result<()> {
     safe_path(root)?;
@@ -171,8 +178,16 @@ fn write_tree_with_hook(
     }
     let manifest = Manifest {
         format_version: 2,
-        app_version: env!("CARGO_PKG_VERSION").into(),
-        exported_at: chrono::Utc::now().to_rfc3339(),
+        app_version: if stable {
+            String::new()
+        } else {
+            env!("CARGO_PKG_VERSION").into()
+        },
+        exported_at: if stable {
+            String::new()
+        } else {
+            chrono::Utc::now().to_rfc3339()
+        },
         recipes: snapshot.recipes,
         ingredients: snapshot.ingredients,
         files: snapshot
@@ -606,7 +621,7 @@ mod publication_tests {
             let original_manifest = fs::read(root.join("manifest.json")).unwrap();
             let original = read_tree(&root).unwrap().1;
             let mut mutations = 0;
-            let result = write_tree_with_hook(&root, snapshot("new", b"new"), || {
+            let result = write_tree_with_hook(&root, snapshot("new", b"new"), false, || {
                 mutations += 1;
                 if mutations == fail_after {
                     Err(io::Error::other("injected publication failure"))
@@ -634,7 +649,7 @@ mod publication_tests {
         let root = temp.path().join("book");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("unrelated"), b"keep").unwrap();
-        let result = write_tree_with_hook(&root, snapshot("new", b"new"), || {
+        let result = write_tree_with_hook(&root, snapshot("new", b"new"), false, || {
             Err(io::Error::other("injected publication failure"))
         });
         assert!(result.is_err());
@@ -650,7 +665,7 @@ mod publication_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("book");
         write_tree(&root, snapshot("old", b"old")).unwrap();
-        let result = write_tree_with_hook(&root, snapshot("new", b"new"), || {
+        let result = write_tree_with_hook(&root, snapshot("new", b"new"), false, || {
             let path = root.join("ingredients.yaml");
             fs::remove_file(&path)?;
             fs::create_dir(&path)?;

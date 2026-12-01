@@ -1,9 +1,11 @@
 import importlib.util
 import io
+import hashlib
 import json
 from pathlib import Path
 import tarfile
 import tempfile
+import subprocess
 import unittest
 
 spec = importlib.util.spec_from_file_location("apply_book", "scripts/apply_book_archive.py")
@@ -47,7 +49,7 @@ class ArchiveTest(unittest.TestCase):
         self.write(original)
         current = self.repo / "book/current"
         (current / "unrelated").write_text("keep")
-        self.write([("./manifest.json", manifest("two")), ("./recipes/a", b"one")])
+        self.write(original)
         self.assertEqual((current / "manifest.json").read_bytes(), manifest("one"))
         self.write([("./manifest.json", manifest("three", 99)), ("./new-format", b"two")])
         self.assertFalse((current / "recipes/a").exists())
@@ -63,12 +65,24 @@ class ArchiveTest(unittest.TestCase):
             [("./link", None)],
             [(".backup-files.json", b"x")],
             [(".git/config", b"x")],
+            [("parent", b"x"), ("parent/child", b"y")],
         ]:
             with self.subTest(entries=entries):
                 archive(self.tar, entries)
                 with self.assertRaises(ValueError):
                     module.apply(self.repo, self.tar)
         self.assertFalse((self.root / "escape").exists())
+
+    def test_application_failure_does_not_change_checkout(self):
+        self.write([("manifest.json", manifest("one")), ("keep", b"old")])
+        current = self.repo / "book/current"
+        (current / "unowned").write_bytes(b"untouched")
+        before = {p.relative_to(current): p.read_bytes() for p in current.rglob("*") if p.is_file()}
+        archive(self.tar, [("manifest.json", manifest("two")), ("unowned", b"overwrite")])
+        with self.assertRaises(ValueError):
+            module.apply(self.repo, self.tar)
+        after = {p.relative_to(current): p.read_bytes() for p in current.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
 
     def test_reject_unowned_and_symlink(self):
         current = self.repo / "book/current"
@@ -92,6 +106,31 @@ class ArchiveTest(unittest.TestCase):
                 module.apply(self.repo, self.tar)
         finally:
             module.MAX_BYTES = old
+
+    def test_one_time_migration_checks_hashes_and_preserves_unrelated(self):
+        current = self.repo / "book/current"
+        current.mkdir(parents=True)
+        (current / "old").write_bytes(b"old")
+        (current / "unrelated").write_bytes(b"keep")
+        legacy = {"format_version": 3, "files": {"old": hashlib.sha256(b"old").hexdigest()}}
+        (current / "manifest.json").write_text(json.dumps(legacy))
+        command = ["python3", "scripts/migrate_backup_index.py", str(self.repo)]
+        subprocess.run(command, check=True, capture_output=True)
+        self.assertEqual(json.loads((current / module.INDEX).read_text()), ["manifest.json", "old"])
+        self.write([("manifest.json", manifest("next")), ("new", b"new")])
+        self.assertFalse((current / "old").exists())
+        self.assertEqual((current / "unrelated").read_bytes(), b"keep")
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_one_time_migration_rejects_bad_hash_without_writing_index(self):
+        current = self.repo / "book/current"
+        current.mkdir(parents=True)
+        (current / "old").write_bytes(b"old")
+        (current / "manifest.json").write_text(json.dumps({"files": {"old": "0" * 64}}))
+        result = subprocess.run(["python3", "scripts/migrate_backup_index.py", str(self.repo)], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((current / module.INDEX).exists())
+        self.assertEqual((current / "old").read_bytes(), b"old")
 
 
 if __name__ == "__main__":

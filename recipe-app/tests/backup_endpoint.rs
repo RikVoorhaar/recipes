@@ -75,6 +75,10 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
     std::fs::create_dir(&extract).unwrap();
     tar::Archive::new(bytes.as_ref()).unpack(&extract).unwrap();
     let (_, files) = recipe_app::book_archive::read_tree(&extract).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(extract.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["exported_at"], "");
+    assert_eq!(manifest["app_version"], "");
     assert_eq!(files["images/soup--rcp_12345678.jpg"], b"public-image");
     let mut recipe = String::new();
     std::fs::File::open(extract.join("recipes/soup--rcp_12345678.cook"))

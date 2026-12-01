@@ -16,9 +16,15 @@ endpoint token through the restricted SSH interface.
 
 ## Required cutover sequence
 
-1. Stop/serialize automated releases and scheduled backups. Run the existing
-   host backup against the running old app and independently verify the
-   resulting private `recipes-data` commit and readable files. If the legacy
+1. Stop/serialize automated releases, scheduled backups, and recipe writes.
+   Run the final existing host backup against the running old app:
+
+   ```sh
+   sudo /usr/local/libexec/recipes-ops backup
+   ```
+
+   Independently verify the resulting private `recipes-data` commit and
+   readable files. Keep writes and automation stopped through bootstrap. If the legacy
    helper cannot back up the running format, stop and repair that first; do not
    treat an endpoint that does not yet exist as a backup.
 2. Provision a dedicated random `APP__BACKUP_TOKEN` in the server Compose
@@ -31,14 +37,36 @@ endpoint token through the restricted SSH interface.
    endpoint-capable image only after the verified legacy backup. The
    replacement, its exact install commands, and its failure and rollback
    behavior are not implemented yet; do not perform this step from this draft.
-4. Initialize ownership of the existing `book/current` files without adopting
-   unrelated files. The new importer refuses an existing unindexed tree rather
-   than assuming every file is managed. A verified migration procedure for
-   the legacy manifest is still required.
+4. With all book writes and automation stopped, initialize ownership in a
+   fresh private-data checkout. The migration verifies every checksum in the
+   existing legacy manifest, and indexes only those files and the manifest;
+   unrelated files are not adopted. From a trusted checkout of this repository:
+
+   ```sh
+   git clone --branch main --single-branch git@github.com:RikVoorhaar/recipes-data.git /secure/recipes-data-cutover
+   python3 scripts/migrate_backup_index.py /secure/recipes-data-cutover
+   git -C /secure/recipes-data-cutover status --short
+   git diff --no-index /dev/null /secure/recipes-data-cutover/book/current/.backup-files.json
+   ```
+
+   The last command prints the index and normally exits with status 1 because
+   the files differ. Verify it names exactly the manifest and the legacy
+   manifest's verified files. Then commit and push without force:
+
+   ```sh
+   git -C /secure/recipes-data-cutover add -- book/current/.backup-files.json
+   git -C /secure/recipes-data-cutover -c user.name='recipes backup' -c user.email='recipes-backup@localhost' commit -m 'Record backup ownership'
+   git -C /secure/recipes-data-cutover push origin HEAD:refs/heads/main
+   ```
+
+   A failed verification or push means stop; do not overwrite or delete any
+   files. The checked-out data and command output are private.
 5. Test backup and deployment together, including no-change, push conflict,
    failed backup and rollback, then enable production automation. Scheduled
    and manual backups must share a lock covering the entire pre-release
-   backup–deploy interval. A first installation without a running old app
+   backup–deploy interval. Do not resume writes between the final verified
+   legacy backup in step 1 and bootstrap.
+   A first installation without a running old app
    requires explicit provisioning, not a silently skipped backup.
 
 ## Isolated test
@@ -52,5 +80,6 @@ monitor, and is not a production backup. Use an isolated branch with an empty
 
 The extractor enforces path, member-type, duplicate, count and expanded-size
 limits and maintains an explicit ownership index. It does not inspect export
-format versions. It compares manifest metadata without `exported_at` and
-`app_version` to avoid committing purely volatile changes.
+format versions or manifest metadata. The endpoint deliberately leaves the
+manifest's exporter-version and export-time fields empty for stable snapshots;
+the normal CLI export still records both.

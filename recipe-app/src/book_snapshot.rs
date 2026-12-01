@@ -167,6 +167,16 @@ fn slug(title: &str) -> String {
 }
 
 fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -> Result<()> {
+    const MAX_FILES: usize = 10_000;
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    if files.len() >= MAX_FILES
+        || files
+            .values()
+            .try_fold(bytes.len(), |sum, item| sum.checked_add(item.len()))
+            .is_none_or(|sum| sum > MAX_BYTES)
+    {
+        return Err(invalid("book snapshot exceeds resource limit"));
+    }
     if files.insert(path, bytes).is_some() {
         return Err(invalid("export filename collision"));
     }

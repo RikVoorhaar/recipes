@@ -26,6 +26,9 @@ const exportStatus = controls.querySelector("[data-export-status]");
 const selected = new Set();
 let active = false;
 let downloadNumber = 0;
+// Attachment downloads have no reliable completion event. Keep the browsing
+// context alive for slow exports, but don't accumulate frames indefinitely.
+const downloadFrameLifetime = 30 * 60 * 1000;
 function update() {
   for (const card of cards) {
     const link = card.querySelector(".card-link");
@@ -81,18 +84,42 @@ controls.querySelector("[data-select-none]").addEventListener("click", () => {
   update();
 });
 exportButton.addEventListener("click", () => {
-  const target = `recipe-pdf-${++downloadNumber}`;
+  const number = ++downloadNumber;
+  const target = `recipe-pdf-${number}`;
   const frame = document.createElement("iframe");
   frame.name = target;
   frame.hidden = true;
   frame.title = "Recipe PDF download";
+  const cleanup = () => {
+    clearTimeout(cleanupTimer);
+    frame.remove();
+  };
   frame.addEventListener("load", () => {
     // Attachments do not navigate the frame; a response page indicates an error.
-    if (frame.contentWindow.location.pathname === "/recipes.pdf") {
-      exportStatus.textContent = "Could not prepare the PDF. Please try again.";
-      frame.remove();
+    try {
+      if (frame.contentWindow.location.pathname !== "/recipes.pdf") return;
+      let message = "Could not prepare the PDF. Please try again.";
+      try {
+        const error = JSON.parse(frame.contentDocument.body.textContent);
+        if (["print_does_not_fit", "invalid_request", "not_found"].includes(error.code)
+            && typeof error.message === "string" && error.message.trim()) {
+          const title = error.details?.recipe_title;
+          message = typeof title === "string" && title.trim()
+            ? `${error.message} (${title})`
+            : error.message;
+        }
+      } catch {
+        // A non-JSON error page should not be displayed verbatim.
+      }
+      if (number === downloadNumber) exportStatus.textContent = message;
+      cleanup();
+    } catch {
+      // An inaccessible response cannot safely provide error details.
+      if (number === downloadNumber) exportStatus.textContent = "Could not prepare the PDF. Please try again.";
+      cleanup();
     }
   });
+  const cleanupTimer = setTimeout(cleanup, downloadFrameLifetime);
   document.body.append(frame);
   const form = document.createElement("form");
   form.method = "post";

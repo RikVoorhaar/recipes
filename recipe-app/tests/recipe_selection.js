@@ -145,32 +145,48 @@ test("print errors and stale responses do not create a prepared PDF", async () =
   });
   const pending = stale.handlers.print();
   stale.handlers.none();
-  assert.equal(signal.aborted, true);
+  assert.equal(signal.aborted, false);
   resolve({ ok: true, headers: { get: () => "application/pdf" }, blob: async () => { blobRead = true; return { size: 10 }; } });
   await pending;
   assert.equal(blobRead, false);
   assert.equal(stale.frames.length, 0);
 });
 
-test("repeated print and page exit abort in-flight requests, including body reads", async () => {
+test("repeated print and selection changes wait for the in-flight request", async () => {
   const requests = [];
   const fixture = printFixture((url, options) => new Promise(resolve => requests.push({ signal: options.signal, resolve })));
   const first = fixture.handlers.print();
-  const second = fixture.handlers.print();
-  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(fixture.elements.print.disabled, true);
+  await fixture.handlers.print();
+  fixture.handlers.none();
+  fixture.handlers.all();
+  assert.equal(fixture.elements.print.disabled, true);
+  assert.match(fixture.status.textContent, /Waiting for the previous/);
+  await fixture.handlers.print();
+  assert.equal(requests.length, 1);
+  let cancelled = false;
+  requests[0].resolve({ body: { cancel: async () => { cancelled = true; } } });
+  await first;
+  assert.equal(cancelled, true);
+  assert.equal(fixture.elements.print.disabled, false);
+  assert.match(fixture.status.textContent, /finished/);
+});
+
+test("page exit aborts an in-flight body read and cleans up", async () => {
+  const requests = [];
+  const fixture = printFixture((url, options) => new Promise(resolve => requests.push({ signal: options.signal, resolve })));
+  const pending = fixture.handlers.print();
   let finishBlob;
   let blobStarted;
   const started = new Promise(resolve => { blobStarted = resolve; });
-  requests[1].resolve({
+  requests[0].resolve({
     ok: true, headers: { get: () => "application/pdf" },
     blob: () => new Promise(resolve => { finishBlob = resolve; blobStarted(); }),
   });
   await started;
   fixture.handlers.pagehide();
-  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(requests[0].signal.aborted, true);
   finishBlob({ size: 10 });
-  requests[0].resolve({ ok: true, headers: { get: () => "application/pdf" }, blob: () => assert.fail("stale response body read") });
-  await Promise.all([first, second]);
+  await pending;
   assert.equal(fixture.frames.length, 0);
-  assert.equal(fixture.status.textContent, "");
 });

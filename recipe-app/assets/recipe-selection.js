@@ -37,14 +37,12 @@ let printRequest;
 
 function clearPreparedPrint() {
   printGeneration++;
-  if (printRequest) printRequest.abort();
-  printRequest = undefined;
   if (printFrame) printFrame.remove();
   if (printUrl) URL.revokeObjectURL(printUrl);
   printFrame = undefined;
   printUrl = undefined;
   printPrepared.hidden = true;
-  exportStatus.textContent = "";
+  exportStatus.textContent = printRequest ? "Waiting for the previous PDF preparation to finish." : "";
 }
 
 function printPreparedPdf() {
@@ -73,7 +71,7 @@ function update() {
   }
   count.textContent = `${selected.size} selected`;
   exportButton.disabled = selected.size === 0;
-  printButton.disabled = selected.size === 0;
+  printButton.disabled = selected.size === 0 || !!printRequest;
 }
 
 for (const card of cards) {
@@ -115,10 +113,12 @@ controls.querySelector("[data-select-none]").addEventListener("click", () => {
 });
 printPrepared.addEventListener("click", printPreparedPdf);
 printButton.addEventListener("click", async () => {
+  if (printRequest || selected.size === 0) return;
   clearPreparedPrint();
   const generation = printGeneration;
   const controller = new AbortController();
   printRequest = controller;
+  update();
   exportStatus.textContent = "Preparing PDF for printing.";
   try {
     const response = await fetch("/recipes.pdf", {
@@ -127,13 +127,15 @@ printButton.addEventListener("click", async () => {
       body: new URLSearchParams({ selected: [...selected].join(",") }),
       signal: controller.signal,
     });
-    if (generation !== printGeneration) return;
+    if (generation !== printGeneration) {
+      if (response.body) await response.body.cancel();
+      return;
+    }
     if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/pdf")) {
       throw new Error("Invalid PDF response");
     }
     const blob = await response.blob();
     if (generation !== printGeneration) return;
-    printRequest = undefined;
     if (!blob.size) throw new Error("Empty PDF");
     printUrl = URL.createObjectURL(blob);
     printFrame = document.createElement("iframe");
@@ -152,9 +154,18 @@ printButton.addEventListener("click", async () => {
       clearPreparedPrint();
       exportStatus.textContent = "Could not prepare the PDF for printing. Please try again or export the PDF instead.";
     }
+  } finally {
+    printRequest = undefined;
+    update();
+    if (generation !== printGeneration && exportStatus.textContent === "Waiting for the previous PDF preparation to finish.") {
+      exportStatus.textContent = "Previous PDF preparation finished. You can print the current selection.";
+    }
   }
 });
-window.addEventListener("pagehide", clearPreparedPrint);
+window.addEventListener("pagehide", () => {
+  clearPreparedPrint();
+  if (printRequest) printRequest.abort();
+});
 exportButton.addEventListener("click", () => {
   const target = `recipe-pdf-${++downloadNumber}`;
   const frame = document.createElement("iframe");

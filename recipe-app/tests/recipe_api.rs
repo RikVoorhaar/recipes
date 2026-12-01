@@ -66,6 +66,158 @@ fn error(result: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn tag_route_retains_sort_and_filters_on_reload() {
+    let app = support::TestApp::start().await;
+    let apple = publish(&app, json!({"title":"Apple soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    let zebra = publish(&app, json!({"title":"Zebra soup","servings":1,"tags":["soup","quick"],"body":"Heat @water{1%l}."})).await;
+    for (recipe, date) in [
+        (&apple, "2020-01-01T00:00:00Z"),
+        (&zebra, "2021-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE recipe_revisions SET created_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["revision"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let page = app
+        .get("/tags/soup?sort=added&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(page.find("Zebra soup").unwrap() < page.find("Apple soup").unwrap());
+    assert!(page.contains("name=\"q\" value=\"soup\""));
+    assert!(page.contains("name=\"quick\" value=\"true\""));
+    assert!(page.contains("name=\"tag\" value=\"soup\""));
+    let page = app
+        .get("/tags/soup?sort=title&q=soup&quick=true")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("value=\"title\" aria-pressed=\"true\""));
+    assert!(page.find("Apple soup").unwrap() < page.find("Zebra soup").unwrap());
+}
+
+#[tokio::test]
+async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
+    let app = support::TestApp::start().await;
+    let first = publish(
+        &app,
+        json!({"title":"Zebra soup","servings":2,"tags":["soup"],"body":"Add @water{1%l}."}),
+    )
+    .await;
+    let second = publish(
+        &app,
+        json!({"title":"Apple soup","servings":2,"tags":["soup"],"body":"Add @water{1%l}."}),
+    )
+    .await;
+    let third = publish(
+        &app,
+        json!({"title":"Banana bread","servings":2,"tags":["baking"],"body":"Add @flour{1%g}."}),
+    )
+    .await;
+    for (recipe, date) in [
+        (&first, "2020-01-01T00:00:00Z"),
+        (&second, "2021-01-01T00:00:00Z"),
+        (&third, "2021-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("UPDATE recipe_revisions SET created_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["revision"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let id = first["recipe"]["id"].as_str().unwrap();
+    let draft = tool(
+        &app,
+        "save_draft",
+        json!({"recipe_id":id,"document":{"description":"Edited"}}),
+    )
+    .await;
+    let edited = tool(
+        &app,
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":draft["revision"]}),
+    )
+    .await;
+    let revision = edited["recipe"]["revision"].as_str().unwrap();
+    let page = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("2020-01-01"));
+    assert!(page.contains(&format!("Revision {}", &revision[..12])));
+
+    let deleted = tool(
+        &app,
+        "delete_recipe",
+        json!({"id":id,"base_revision":revision}),
+    )
+    .await;
+    assert!(!app
+        .get("/recipes")
+        .await
+        .text()
+        .await
+        .unwrap()
+        .contains("Zebra soup"));
+    tool(
+        &app,
+        "restore_recipe",
+        json!({"id":id,"base_revision":deleted["revision"]}),
+    )
+    .await;
+    let page = app.get("/recipes").await.text().await.unwrap();
+    assert!(page.find("Apple soup").unwrap() < page.find("Banana bread").unwrap());
+    assert!(page.find("Banana bread").unwrap() < page.find("Zebra soup").unwrap());
+    assert!(page.contains("2020-01-01"));
+    let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
+    assert!(newest.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(newest.find("Apple soup").unwrap() < newest.find("Banana bread").unwrap());
+    assert!(newest.find("Banana bread").unwrap() < newest.find("Zebra soup").unwrap());
+    assert!(newest.contains("tag=soup&amp;sort=added"));
+    let filtered = app
+        .get("/recipes?sort=added&q=soup&tag=soup")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(filtered.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(filtered.contains("href=\"/recipes?sort=added\">Clear filters"));
+    assert!(filtered.find("Apple soup").unwrap() < filtered.find("Zebra soup").unwrap());
+    assert!(!filtered.contains("Banana bread"));
+    let detail = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(detail.contains("2020-01-01"));
+    // Imported nanoseconds and native millisecond timestamps must compare as
+    // instants, rather than by their differently padded text representations.
+    for (recipe, date) in [
+        (&second, "2021-01-01T00:00:00.1Z"),
+        (&third, "2021-01-01T00:00:00.100000001Z"),
+    ] {
+        sqlx::query("UPDATE recipes SET added_at=? WHERE id=?")
+            .bind(date)
+            .bind(recipe["recipe"]["id"].as_str().unwrap())
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
+    let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
+    assert!(newest.find("Banana bread").unwrap() < newest.find("Apple soup").unwrap());
+}
+
+#[tokio::test]
 async fn drafts_are_private_inert_revision_checked_and_publish_atomically() {
     let app = support::TestApp::start().await;
     app.configure_second_token().await;
@@ -493,7 +645,7 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(index.contains("<div class=\"card-copy\"><h2 class=\"card-title\">"));
     assert!(!index.contains("card-kicker"));
     assert!(!index.contains("Hearth &amp; Table"));
-    assert!(index.contains("href=\"/assets/site.css\""));
+    assert!(index.contains("href=\"/assets/site.css?v="));
     assert!(!index.contains("<style"));
     assert!(index.contains("href=\"/ingredients\""));
     let css = app.get("/assets/site.css").await;
@@ -503,6 +655,13 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
         .unwrap()
         .starts_with("text/css"));
     let css = css.text().await.unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        assert!(index.contains(&format!(
+            "/assets/site.css?v={:x}",
+            Sha256::digest(css.as_bytes())
+        )));
+    }
     assert!(css.contains(":focus-visible"));
     assert!(css.contains(".recipe-card:focus-within"));
     assert!(css.contains(".recipe-card .tag:focus-visible"));
@@ -692,18 +851,24 @@ async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
         .bytes()
         .await
         .unwrap();
-    let text = pdf_extract::extract_text_from_mem(&pdf)
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(text.contains("4 g salt"), "{text}");
-    assert!(text.contains("2 g salt (optional)"), "{text}");
-    assert!(text.contains("10 g parsley (optional)"), "{text}");
+    let raw = pdf_extract::extract_text_from_mem(&pdf).unwrap();
+    let ingredient_text = raw.split_once("Method").unwrap().0;
+    assert!(
+        ingredient_text
+            .lines()
+            .any(|line| line.contains("parsley") && line.contains("(optional)")),
+        "{raw}"
+    );
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("salt 4 g"), "{text}");
+    assert!(text.contains("salt (optional) 2 g"), "{text}");
+    assert!(text.contains("parsley (optional) 10 g"), "{text}");
     assert!(text.contains("pepper (optional)"), "{text}");
     assert!(text.contains("oil can be substituted."), "{text}");
+    // The extractor may insert a space between separately colored text runs.
+    let normalized = text.replace("(optional) .", "(optional).");
     assert!(
-        text.contains("Garnish with salt (optional) and parsley (optional)."),
+        normalized.contains("Garnish with 2 g salt (optional) and 10 g parsley (optional)."),
         "{text}"
     );
     assert!(text.contains("Add pepper (optional) to taste."), "{text}");
@@ -808,6 +973,116 @@ async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware(
 }
 
 #[tokio::test]
+async fn print_gathering_tracks_unmeasured_references_and_spaces_highlights() {
+    let app = support::TestApp::start().await;
+    let body = "Whisk @egg{1} and @milk{100%ml}.\n\nAdd @&egg{} and @&milk{} to the pan.\n\nWhisk @flour{16%g}.";
+    let created = publish(
+        &app,
+        json!({"title":"Gathered uses","servings":2,"body":body}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("href=\"#step-2\" aria-label=\"Step 2\""),
+        "{html}"
+    );
+    assert_eq!(html.matches("class=\"gather-name\">egg").count(), 1);
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (ingredients, method) = text.split_once("Method").unwrap();
+    assert!(ingredients.contains("egg 1 1 2"), "{text}");
+    assert!(ingredients.contains("milk 100 ml 1 2"), "{text}");
+    assert!(method.contains("Whisk 16 g flour"), "{text}");
+    assert!(method.contains("Whisk 1 egg"), "{text}");
+    assert!(method.contains("Add egg and milk to the pan."), "{text}");
+}
+
+#[tokio::test]
+async fn ingredient_only_method_steps_are_preserved_and_numbered() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({"title":"Ingredient step","servings":2,"body":"@salt{1%g}\n\n@pepper{2%g}\n\nMix @salt."}),
+    ).await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("href=\"#step-1\""), "{html}");
+    assert!(html.contains("href=\"#step-2\""), "{html}");
+    assert!(html.contains("href=\"#step-3\""), "{html}");
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf).unwrap();
+    let (_, method) = text.split_once("Method").unwrap();
+    assert!(method.contains("2 g pepper"), "{text}");
+    assert!(method.contains("1 g salt"), "{text}");
+    assert!(method.contains("Mix salt"), "{text}");
+}
+
+#[tokio::test]
+async fn unbreakable_ingredient_word_returns_fit_error() {
+    let app = support::TestApp::start().await;
+    let word = "W".repeat(300);
+    let body = format!("Mix @{word}{{1%g}}.");
+    let created = publish(
+        &app,
+        json!({"title":"Very long ingredient","servings":2,"body":body}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let response = app.get(&format!("/recipes/{id}.pdf")).await;
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "print_does_not_fit");
+    assert!(error["message"].as_str().unwrap().contains("too wide"));
+}
+
+#[tokio::test]
+async fn exceptional_title_returns_a_clear_fit_error() {
+    let app = support::TestApp::start().await;
+    let title = "A remarkably long and elaborate recipe title that will not fit on a single printed line without becoming impossibly small";
+    let created = publish(
+        &app,
+        json!({"title":title,"servings":2,"body":"Whisk @egg{1}."}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let response = app.get(&format!("/recipes/{id}.pdf")).await;
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "print_does_not_fit");
+    assert!(error["message"].as_str().unwrap().contains("title"));
+    assert_eq!(error["details"]["minimum_title_font_size_pt"], 9);
+    let response = app.get("/recipes.pdf").await;
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["details"]["recipe_title"], title);
+}
+
+#[tokio::test]
 async fn cooking_view_shows_scaled_allocations_and_links_to_named_steps() {
     let app = support::TestApp::start().await;
     let body = "== Toast the crumbs ==\nMelt @butter{20%g}. Add @breadcrumbs{60%g} and toast until crisp.\n\n== Empty the pan ==\nTransfer @&(=1)toasted crumbs{} onto a plate.\n\n== Finish with lemon ==\nMelt @&butter{10%g}. Stir in @lemon zest{2%g}, then toss with the toasted crumbs.";
@@ -838,6 +1113,23 @@ async fn cooking_view_shows_scaled_allocations_and_links_to_named_steps() {
     assert!(html.contains("class=\"ingredients-details\" open"));
     assert!(html.contains("class=\"step-color-1\""));
     assert!(html.contains("class=\"step-color-3\""));
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf?servings=4"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (ingredients, method) = text.split_once("Method").unwrap();
+    let ingredients = ingredients.split_once("Ingredients").unwrap().1;
+    assert_eq!(ingredients.matches("butter").count(), 1, "{text}");
+    assert!(ingredients.contains("butter 60 g 1 3"), "{text}");
+    assert!(method.contains("40 g butter"), "{text}");
+    assert!(method.contains("20 g butter"), "{text}");
 }
 
 #[tokio::test]
@@ -1009,10 +1301,11 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(app.get("/tags/soup").await.status().is_success());
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
+    assert!(browse.contains("href=\"/recipes.pdf\">Printable cookbook</a>"));
     for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
         assert!(browse.contains(label));
     }
-    assert!(!browse.contains("name=\"q\""));
+    assert!(browse.contains("type=\"search\" name=\"q\""));
     assert!(browse.contains("href=\"/ingredients\""));
     let matching = app
         .get("/recipes?tag=side%20dish&quick=true")
@@ -1183,7 +1476,46 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
 }
 
 #[tokio::test]
-async fn public_pdf_is_a_deterministic_single_page_a4_render() {
+async fn collection_pdf_contains_current_recipes_in_title_order() {
+    let app = support::TestApp::start().await;
+    assert_eq!(app.get("/recipes.pdf").await.status(), 404);
+    let zebra = publish(
+        &app,
+        json!({"title":"Zebra soup","servings":2,"body":"Cook @carrot{1}."}),
+    )
+    .await;
+    let alpha = publish(
+        &app,
+        json!({"title":"Apple pie","servings":2,"body":"Bake @apple{1}."}),
+    )
+    .await;
+    let response = app.get("/recipes.pdf").await;
+    assert_eq!(response.status(), 200);
+    let bytes = response.bytes().await.unwrap();
+    let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(pages[0].contains("Apple pie"));
+    assert!(pages[0].contains("Bake"));
+    assert!(pages[1].contains("Zebra soup"));
+    assert!(pages[1].contains("Cook"));
+    mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "delete_recipe",
+        json!({"id":zebra["recipe"]["id"],"base_revision":zebra["recipe"]["revision"]}),
+    )
+    .await;
+    let remaining = app.get("/recipes.pdf").await.bytes().await.unwrap();
+    let pages = pdf_extract::extract_text_from_mem_by_pages(&remaining).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].contains("Apple pie"));
+    assert!(!pages[0].contains("Zebra soup"));
+    assert!(alpha["recipe"]["id"].is_string());
+}
+
+#[tokio::test]
+async fn public_pdf_is_a_deterministic_one_page_landscape_a4_render() {
     let app = support::TestApp::start().await;
     let created = create(&app).await;
     let id = created["recipe"]["id"].as_str().unwrap();
@@ -1196,6 +1528,12 @@ async fn public_pdf_is_a_deterministic_single_page_a4_render() {
     );
     let public = public.bytes().await.unwrap();
     assert!(public.starts_with(b"%PDF-"));
+    assert!(
+        !public
+            .windows(b"/Subtype /Image".len())
+            .any(|part| part == b"/Subtype /Image"),
+        "image-free recipe must not embed a picture"
+    );
     let document = lopdf::Document::load_mem(&public).unwrap();
     let pages = document.get_pages();
     assert_eq!(pages.len(), 1, "PDF must contain exactly one page");
@@ -1207,8 +1545,8 @@ async fn public_pdf_is_a_deterministic_single_page_a4_render() {
     let media_box = page.get(b"MediaBox").unwrap().as_array().unwrap();
     let width = media_box[2].as_float().unwrap();
     let height = media_box[3].as_float().unwrap();
-    assert!((width - 595.276).abs() < 0.01);
-    assert!((height - 841.89).abs() < 0.01);
+    assert!((width - 841.89).abs() < 0.01);
+    assert!((height - 595.276).abs() < 0.01);
 
     let repeat = app.get(&format!("/recipes/{id}.pdf?servings=4")).await;
     assert_eq!(repeat.status(), 200);
@@ -1489,6 +1827,14 @@ async fn oversized_recipe_returns_structured_422_without_a_partial_pdf() {
             .as_u64()
             .unwrap()
             > 1
+    );
+    let collection = app.get("/recipes.pdf").await;
+    assert_eq!(collection.status(), 422);
+    let collection_error: Value = collection.json().await.unwrap();
+    assert_eq!(collection_error["code"], "print_does_not_fit");
+    assert_eq!(
+        collection_error["details"]["recipe_title"],
+        "Impossible recipe"
     );
 
     let validation = mcp::tool(

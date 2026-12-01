@@ -47,6 +47,29 @@ async fn defining_choices_filter_main_dishes_and_survive_revisions_and_archive()
     assert!(!page.contains("Salt dinner"));
     assert!(!page.contains("Chicken breast dinner"));
     assert!(page.contains("category=lentils&amp;quick=true"));
+    let combined = app
+        .get("/recipes?tag=main%20dish&category=chicken&quick=true&q=lentil&sort=added")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(combined.contains("Chicken lentil pot"));
+    assert!(combined.contains("name=\"category\" value=\"chicken\""));
+    assert!(combined.contains("name=\"quick\" value=\"true\""));
+    assert!(combined.contains("name=\"q\" value=\"lentil\""));
+    assert!(combined.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(combined.contains("category=lentils&amp;quick=true&amp;q=lentil&amp;sort=added"));
+    let tag_route = app
+        .get("/tags/main%20dish?tag=side%20dish&category=chicken&quick=true&q=lentil&sort=added")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(tag_route.contains("Chicken lentil pot"));
+    assert!(tag_route.contains("name=\"tag\" value=\"main dish\""));
+    assert!(tag_route.contains("name=\"category\" value=\"chicken\""));
+    assert!(tag_route.contains("name=\"quick\" value=\"true\""));
+    assert!(tag_route.contains("value=\"added\" aria-pressed=\"true\""));
     let grouped = app
         .get("/recipes?tag=main%20dish&category=chicken")
         .await

@@ -30,6 +30,8 @@ struct Recipe {
     #[diesel(sql_type = Text)]
     updated_at: String,
     #[diesel(sql_type = Text)]
+    added_at: String,
+    #[diesel(sql_type = Text)]
     author: String,
     #[diesel(sql_type = Text)]
     title: String,
@@ -128,6 +130,8 @@ struct FrontMatter<'a> {
     notes: &'a Option<String>,
     image: Option<String>,
     image_ref: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added_at: Option<&'a str>,
     updated_at: &'a str,
     author: &'a str,
     ingredient_links: Vec<Link>,
@@ -182,17 +186,29 @@ fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -
 /// the named fields above. `diesel_export` holds a reader permit and opens the
 /// connection read-only, so exports are bounded like other reads.
 pub async fn capture(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
-    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref())).await
+    capture_for_format(pool, images, true).await
+}
+
+pub(crate) async fn capture_for_format(
+    pool: &SqlitePool,
+    images: Arc<dyn ImageStorage>,
+    include_added: bool,
+) -> Result<Snapshot> {
+    database::diesel_export(pool, move |conn| {
+        capture_rows(conn, images.as_ref(), include_added)
+    })
+    .await
 }
 
 fn capture_rows(
     conn: &mut diesel::SqliteConnection,
     images: &dyn ImageStorage,
+    include_added: bool,
 ) -> Result<Snapshot> {
     conn.transaction(|conn| {
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
-             v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
+             v.created_at AS updated_at, COALESCE(r.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id)) AS added_at, v.author_label AS author, v.title, v.description, \
              v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
              FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
              AND v.recipe_id=r.id ORDER BY r.id",
@@ -302,6 +318,11 @@ fn capture_rows(
                     });
                 }
             }
+            let added_at = if include_added {
+                Some(crate::book_archive::publication_time(&recipe.added_at)?)
+            } else {
+                None
+            };
             let front = FrontMatter {
                 id: &recipe.id,
                 title: &recipe.title,
@@ -314,6 +335,7 @@ fn capture_rows(
                 notes: &recipe.notes,
                 image,
                 image_ref: &recipe.image_ref,
+                added_at: added_at.as_deref(),
                 updated_at: &recipe.updated_at,
                 author: &recipe.author,
                 ingredient_links: links,

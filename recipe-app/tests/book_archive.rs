@@ -14,7 +14,7 @@ async fn cli_export_reads_consistent_snapshot_while_writer_is_uncommitted() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','now','cook','Before','',1,'[]','water')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00Z','cook','Before','',1,'[]','water')")
         .execute(&pool).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("UPDATE recipe_revisions SET title='After' WHERE id='rev'")
@@ -69,7 +69,7 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','@salt{1%g}',1,'dimg_soup')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00Z','cook','Soup','',2,'[]','@salt{1%g}',1,'dimg_soup')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO ingredient_resolution_provenance VALUES('rev',0,'salt','ing_pepper')")
         .execute(&pool)
@@ -309,16 +309,42 @@ async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
         .execute(&seed)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,body) VALUES('rev','rcp_1234567890','2025-01-01','cook','Old','',2,'[]','https://example.org/legacy','Heat water.')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,source_url,body) VALUES('rev','rcp_1234567890','2025-01-01T00:00:00Z','cook','Old','',2,'[]','https://example.org/legacy','Heat water.')")
         .execute(&seed).await.unwrap();
     let images = FileImageStorage::new(tmp.path());
-    let snapshot = book_snapshot::capture(&seed, std::sync::Arc::new(images))
+    let mut snapshot = book_snapshot::capture(&seed, std::sync::Arc::new(images))
         .await
         .unwrap();
     assert!(!String::from_utf8_lossy(&snapshot.files[path]).contains("references:"));
+    let legacy_recipe = String::from_utf8(snapshot.files[path].clone())
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("added_at:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    snapshot
+        .files
+        .insert(path.into(), legacy_recipe.into_bytes());
     book_archive::write_tree(&tree, snapshot).unwrap();
     let mut legacy: serde_json::Value =
         serde_json::from_slice(&fs::read(tree.join("manifest.json")).unwrap()).unwrap();
+    legacy["format_version"] = 2.into();
+    fs::write(
+        tree.join("manifest.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let v2_db = tmp.path().join("v2.sqlite");
+    book_archive::import_tree(&tree, &v2_db, &tmp.path().join("v2-content"))
+        .await
+        .unwrap();
+    let v2 = database::connect(&v2_db).await.unwrap();
+    let added: String = sqlx::query_scalar("SELECT added_at FROM recipes")
+        .fetch_one(&v2)
+        .await
+        .unwrap();
+    assert_eq!(added, "2025-01-01T00:00:00.000000000Z");
+    v2.close().await;
     legacy["format_version"] = 1.into();
     fs::write(
         tree.join("manifest.json"),
@@ -351,7 +377,7 @@ async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
             .unwrap();
     book_archive::write_tree(&tree, snapshot).unwrap();
     let (manifest, files) = book_archive::read_tree(&tree).unwrap();
-    assert_eq!(manifest.format_version, 2);
+    assert_eq!(manifest.format_version, 3);
     assert!(String::from_utf8_lossy(&files[path]).contains("Notebook"));
     // The legacy reader's version check, copied from 950a43f: it runs before
     // write_tree mutates any paths. This is also verified against that source.
@@ -381,4 +407,86 @@ async fn legacy_v1_import_and_in_place_upgrade_are_safe_for_old_exporters() {
     .await
     .is_err());
     assert_eq!(fs::read(tree.join(path)).unwrap(), files[path]);
+}
+
+#[tokio::test]
+async fn import_normalizes_publication_offsets_and_rejects_bad_dates() {
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = database::connect(&tmp.path().join("seed.sqlite"))
+        .await
+        .unwrap();
+    database::migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_1234567890','rev')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00.123Z','cook','Soup','',1,'[]','water')")
+        .execute(&pool).await.unwrap();
+    let snapshot = book_snapshot::capture(&pool, Arc::new(FileImageStorage::new(tmp.path())))
+        .await
+        .unwrap();
+    let path = "recipes/soup--rcp_12345678.cook";
+    let original = String::from_utf8(snapshot.files[path].clone()).unwrap();
+    for (index, (input, expected)) in [
+        (
+            "2026-01-01T01:00:00.123456789+02:00",
+            Some("2025-12-31T23:00:00.123456789Z"),
+        ),
+        (
+            "2025-12-31T19:00:00-05:00",
+            Some("2026-01-01T00:00:00.000000000Z"),
+        ),
+        ("not-a-date", None),
+        ("2026-02-30T00:00:00Z", None),
+        ("2026-01-01", None),
+        ("2026-01-01T00:00:00", None),
+        ("2026-01-01T00:00:00.1234567891Z", None),
+        ("0000-01-01T00:00:00+01:00", None),
+        ("", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let changed = original.replace("2026-01-01T00:00:00.123000000Z", input);
+        assert_ne!(changed, original);
+        let mut files = snapshot.files.clone();
+        files.insert(path.into(), changed.into_bytes());
+        let tree = tmp.path().join(format!("tree-{index}"));
+        book_archive::write_tree(
+            &tree,
+            book_snapshot::Snapshot {
+                files,
+                recipes: 1,
+                ingredients: 0,
+            },
+        )
+        .unwrap();
+        let db = tmp.path().join(format!("target-{index}.sqlite"));
+        let content = tmp.path().join(format!("content-{index}"));
+        let result = book_archive::import_tree(&tree, &db, &content).await;
+        if let Some(expected) = expected {
+            result.unwrap();
+            let target = database::connect(&db).await.unwrap();
+            let added: String = sqlx::query_scalar("SELECT added_at FROM recipes")
+                .fetch_one(&target)
+                .await
+                .unwrap();
+            assert_eq!(added, expected);
+            let updated: String = sqlx::query_scalar("SELECT created_at FROM recipe_revisions")
+                .fetch_one(&target)
+                .await
+                .unwrap();
+            assert_eq!(updated, "2026-01-01T00:00:00.123Z");
+            let rebuilt =
+                book_snapshot::capture(&target, Arc::new(FileImageStorage::new(&content)))
+                    .await
+                    .unwrap();
+            assert!(String::from_utf8_lossy(&rebuilt.files[path]).contains(expected));
+            target.close().await;
+        } else {
+            assert!(result.is_err(), "accepted {input:?}");
+            assert!(!db.exists() && !content.exists());
+        }
+    }
 }

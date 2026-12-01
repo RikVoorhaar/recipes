@@ -126,7 +126,8 @@ With an appropriately mounted export directory, run `recipe-app export --dest
 paths in its manifest and refuses to overwrite unrelated files. It preserves
 `.git` and other unowned files. The versioned tree contains current published
 and soft-deleted recipes, their current public images, and the ingredient
-registry. It does not contain old revisions, credentials, drafts, private
+registry. Original publication dates and current revision timestamps are
+preserved, but revision IDs are regenerated on import. It does not contain old revisions, credentials, drafts, private
 images, or ingredient history. Keep the existing `scripts/ops.py` procedure
 below as a fallback until a fresh-instance restore has been verified and the
 VPS cutover completed.

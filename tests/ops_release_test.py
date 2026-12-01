@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import select
@@ -286,6 +287,21 @@ class ReleaseOperations(unittest.TestCase):
                     (root / "manifest.json").write_text(json.dumps(data))
                     with self.assertRaisesRegex(ValueError, "unsupported manifest"):
                         ops.manifest(root)
+
+    def test_current_export_format_is_accepted_by_host_helper(self):
+        source = (BASE / "recipe-app/src/book_archive.rs").read_text()
+        versions = re.findall(r"^const CURRENT_FORMAT_VERSION: u32 = (\d+);$", source, re.MULTILINE)
+        self.assertEqual(len(versions), 1, "export format constant missing or ambiguous")
+        self.assertRegex(source, r"format_version:\s*CURRENT_FORMAT_VERSION\s*,")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = b"ingredients: []\n"
+            (root / "ingredients.yaml").write_bytes(content)
+            data = {"format_version": int(versions[0]), "app_version": "test", "exported_at": "test",
+                    "recipes": 0, "ingredients": 0,
+                    "files": {"ingredients.yaml": hashlib.sha256(content).hexdigest()}}
+            (root / "manifest.json").write_text(json.dumps(data))
+            self.assertEqual(ops.manifest(root)["format_version"], int(versions[0]))
 
     def test_backup_and_deploy_share_host_lock(self):
         ctx = multiprocessing.get_context("fork")

@@ -160,3 +160,33 @@ accepts format 3 before deploying a format-3 exporter. Once the remote book is
 format 3, older exporters cannot overwrite it. An already installed older
 helper continues to reject format 3 until an operator explicitly updates it;
 merging this change alone does not repair the host.
+
+## Maintainer: manifest format changes
+
+The app's `CURRENT_FORMAT_VERSION` in `recipe-app/src/book_archive.rs` and the
+separately installed `deploy/bin/recipes-ops` manifest validator are a release
+contract. **Every exporter format bump requires a host-helper compatibility
+review and, when needed, a helper update and explicit host installation.** The
+helper validates both the fresh export and the existing remote book. It must
+accept the new format and all older formats needed to read the existing backup,
+while retaining checksum, path, symlink, and downgrade protections. Review any
+changed manifest shape and managed paths, not just the version number.
+
+For each bump:
+
+1. Update the helper and its validation and downgrade tests in the same change.
+   The Python compatibility test ties the exporter's current format constant to
+   the checked-in helper; `make ci` runs it. It cannot verify an installed host
+   helper, full format semantics, or a separately deployed application version.
+2. Document the rollout and rollback constraints. Review and merge the helper
+   change, then use an administrator login to install it from a trusted checkout
+   under the shared lock, as above. **Merging, building, publishing, or deploying
+   an application image does not install or update the host helper.**
+3. Before releasing an exporter using the new format, verify a backup using the
+   newly installed helper and the currently running old exporter. Then deploy
+   the new image and verify its backup and monitor privately. If the new image
+   is already running and its pre-deploy backup fails, update the helper first;
+   investigate and verify backup before attempting another deployment.
+4. Once the remote book is upgraded, an older exporter is blocked from replacing
+   it. Keep the newer-format backup and use a compatible exporter for backups;
+   do not bypass the guard or force-push during rollback.

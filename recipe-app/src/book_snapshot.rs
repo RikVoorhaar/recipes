@@ -224,12 +224,17 @@ fn capture_rows(
                     return Err(invalid("book row count exceeds resource limit"));
                 }
             }
-            for query in [
-                "SELECT COALESCE(SUM(length(CAST(coalesce(r.id,'') || coalesce(r.current_revision_id,'') || coalesce(v.created_at,'') || coalesce(v.author_label,'') || coalesce(v.title,'') || coalesce(v.description,'') || coalesce(v.tags,'') || coalesce(v.defining_ingredients,'') || coalesce(v.source_url,'') || coalesce(v.reference_json,'') || coalesce(v.notes,'') || coalesce(v.body,'') || coalesce(v.image_ref,'') AS BLOB))),0) AS count FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id AND v.recipe_id=r.id",
-                "SELECT COALESCE(SUM(length(CAST(coalesce(id,'') || coalesce(name,'') || coalesce(normalized_name,'') || coalesce(redirect_to,'') AS BLOB))),0) AS count FROM ingredients",
-                "SELECT COALESCE(SUM(length(CAST(coalesce(normalized_alias,'') || coalesce(alias,'') || coalesce(ingredient_id,'') AS BLOB))),0) AS count FROM ingredient_aliases",
-                "SELECT COALESCE(SUM(length(CAST(coalesce(normalized_wording,'') || coalesce(ingredient_id,'') AS BLOB))),0) AS count FROM ingredient_resolution_provenance",
+            for (table, columns) in [
+                ("recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id AND v.recipe_id=r.id",
+                 "r.id r.current_revision_id v.created_at v.author_label v.title v.description v.tags v.defining_ingredients v.source_url v.reference_json v.notes v.body v.image_ref"),
+                ("ingredients", "id name normalized_name redirect_to"),
+                ("ingredient_aliases", "normalized_alias alias ingredient_id"),
+                ("ingredient_resolution_provenance", "normalized_wording ingredient_id"),
             ] {
+                let lengths = columns.split_whitespace()
+                    .map(|column| format!("coalesce(length(CAST({column} AS BLOB)),0)"))
+                    .collect::<Vec<_>>().join("+");
+                let query = format!("SELECT COALESCE(SUM({lengths}),0) AS count FROM {table}");
                 let bytes: Count = diesel::sql_query(query).get_result(conn)?;
                 if bytes.count > 64 * 1024 * 1024 {
                     return Err(invalid("book row bytes exceed resource limit"));

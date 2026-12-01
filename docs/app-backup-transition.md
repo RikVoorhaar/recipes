@@ -1,10 +1,10 @@
 # App-owned backup transition (not yet production-ready)
 
-The checked-in workflows now use the app endpoint and require
-`RECIPES_APP_BACKUP_ENABLED=true`. Until cutover, leave it unset: both scheduled
-backup and automated deployment will be skipped. The currently installed
-helper still requires its legacy backup. The cutover is not yet verified end
-to end; do not enable production automation based on this draft alone.
+With `RECIPES_APP_BACKUP_ENABLED` unset, the workflows continue using the
+installed legacy helper. After cutover, setting it to `true` selects the app
+endpoint and the new deploy protocol. Mismatched helper and workflow versions
+reject each other's deploy commands. The cutover is not yet verified end to
+end; do not enable the new mode based on this draft alone.
 
 The owner has authorized a one-time operator-assisted cutover; routine releases
 and export-format changes must not require further host commands. No host
@@ -74,15 +74,21 @@ endpoint token through the restricted SSH interface.
 
    ```sh
    sudo install -o root -g root -m 755 deploy/bin/recipes-ops-next /usr/local/libexec/recipes-ops
+   sudo install -o root -g root -m 755 deploy/bin/recipes-ssh-next /usr/local/libexec/recipes-ssh
    ```
 
-   The existing restricted deploy forced command remains unchanged. This
-   helper does not perform backup itself: **do not enable the old workflow or
+   The existing restricted deploy forced-command entry remains unchanged.
+   Update `/etc/sudoers.d/recipes-automation` using `visudo` to allow exactly
+   `/usr/local/libexec/recipes-ops check` and
+   `/usr/local/libexec/recipes-ops deploy-v2 *`; remove the legacy backup and
+   deploy grants when cutover succeeds. The forced command strictly validates
+   the digest before sudo. This helper does not perform backup itself: **do not enable the old workflow or
    use the deploy key outside the new serialized workflow.** Test backup and
    deployment together, including no-change, push conflict, failed backup and
    rollback, then set `RECIPES_APP_BACKUP_ENABLED=true`. Scheduled and manual
    backups and releases use the same GitHub concurrency group; releases hold it
-   through both the backup and deployment. Do not resume writes between the
+   through both the backup and deployment. A host-side locked check fences a
+   cancelled prior deploy and fails if its recovery marker remains. Do not resume writes between the
    final verified legacy backup in step 1 and bootstrap.
    A first installation without a running old app
    requires explicit provisioning, not a silently skipped backup.

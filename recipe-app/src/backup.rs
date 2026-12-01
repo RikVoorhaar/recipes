@@ -9,9 +9,9 @@ use axum::{
 use http_body::{Frame, SizeHint};
 use sha2::{Digest, Sha256};
 use std::{
-    future::Future,
     io::{self, Write},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use subtle::ConstantTimeEq;
@@ -53,9 +53,14 @@ impl Write for LimitedWriter {
 }
 
 struct GuardedBody {
+    state: Arc<Mutex<Delivery>>,
+}
+
+struct Delivery {
     bytes: Bytes,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    deadline: Pin<Box<tokio::time::Sleep>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    expired: bool,
+    waker: Option<std::task::Waker>,
 }
 
 impl http_body::Body for GuardedBody {
@@ -63,29 +68,31 @@ impl http_body::Body for GuardedBody {
     type Error = axum::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if self.deadline.as_mut().poll(cx).is_ready() {
-            self.bytes = Bytes::new();
+        let mut state = self.state.lock().unwrap();
+        if state.expired {
             return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "backup delivery timed out",
             )))));
         }
-        if self.bytes.is_empty() {
+        if state.bytes.is_empty() {
             return Poll::Ready(None);
         }
-        let length = self.bytes.len().min(64 * 1024);
-        Poll::Ready(Some(Ok(Frame::data(self.bytes.split_to(length)))))
+        state.waker = Some(cx.waker().clone());
+        let length = state.bytes.len().min(64 * 1024);
+        Poll::Ready(Some(Ok(Frame::data(state.bytes.split_to(length)))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.bytes.is_empty()
+        let state = self.state.lock().unwrap();
+        state.bytes.is_empty() && !state.expired
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.bytes.len() as u64)
+        SizeHint::with_exact(self.state.lock().unwrap().bytes.len() as u64)
     }
 }
 
@@ -140,11 +147,26 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
     });
     match tokio::time::timeout(std::time::Duration::from_secs(120), task).await {
         Ok(Ok(Ok((bytes, permit)))) => {
-            let body = Body::new(GuardedBody {
+            let state = Arc::new(Mutex::new(Delivery {
                 bytes: bytes.into(),
-                _permit: permit,
-                deadline: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))),
+                permit: Some(permit),
+                expired: false,
+                waker: None,
+            }));
+            let weak = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                if let Some(state) = weak.upgrade() {
+                    let mut state = state.lock().unwrap();
+                    state.expired = true;
+                    state.bytes = Bytes::new();
+                    state.permit.take();
+                    if let Some(waker) = state.waker.take() {
+                        waker.wake();
+                    }
+                }
             });
+            let body = Body::new(GuardedBody { state });
             (
                 [
                     (header::CONTENT_TYPE, "application/x-tar"),

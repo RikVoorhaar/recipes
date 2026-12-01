@@ -98,14 +98,21 @@ def deploy(digest):
 
 def main(args):
     global LOCK_FD
-    if len(args) != 2 or args[0] != "deploy" or not re.fullmatch(r"sha256:[0-9a-f]{64}", args[1]):
+    valid_deploy = len(args) == 2 and args[0] == "deploy-v2" and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])
+    if args != ["check"] and not valid_deploy:
         raise ValueError("invalid operation")
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (ROOT / "operations.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         LOCK_FD = lock.fileno()
         try:
-            deploy(args[1])
+            if args == ["check"]:
+                pending = ROOT / "deploy-pending.json"
+                if pending.exists() or pending.is_symlink():
+                    raise ValueError("unfinished deployment requires operator recovery")
+                print("Host ready")
+            else:
+                deploy(args[1])
         finally:
             LOCK_FD = None
 

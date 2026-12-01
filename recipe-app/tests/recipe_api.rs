@@ -1331,7 +1331,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(app.get("/tags/soup").await.status().is_success());
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
-    assert!(browse.contains("href=\"/recipes.pdf\">Printable cookbook</a>"));
+    assert!(!browse.contains("Printable cookbook"));
     for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
         assert!(browse.contains(label));
     }

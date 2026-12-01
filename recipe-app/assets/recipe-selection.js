@@ -25,6 +25,7 @@ const exportButton = controls.querySelector("[data-export]");
 const exportStatus = controls.querySelector("[data-export-status]");
 const selected = new Set();
 let active = false;
+let downloadNumber = 0;
 
 function update() {
   for (const card of cards) {
@@ -77,25 +78,19 @@ controls.querySelector("[data-select-none]").addEventListener("click", () => {
   update();
 });
 exportButton.addEventListener("click", () => {
-  // A separate browsing context survives navigation away from the cookbook.
-  const target = `recipe-pdf-${Date.now()}`;
-  const downloadWindow = window.open("about:blank", target);
-  if (!downloadWindow) {
-    exportStatus.textContent = "Please allow pop-ups to export recipes.";
-    return;
-  }
-  downloadWindow.document.write(`<!doctype html>
-    <html lang="en"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Preparing recipe PDF</title>
-    <link rel="stylesheet" href="/assets/site.css"></head>
-    <body><header class="site-header"><nav class="site-nav" aria-label="Main navigation">
-    <a href="/recipes">Rik’s Cookbook</a></nav></header>
-    <main><p class="eyebrow">Rik’s Cookbook</p>
-    <h1 class="collection-title">Preparing your PDF</h1>
-    <p class="lede" role="status">Your download will start when the PDF is ready. You can keep browsing in the original tab.</p>
-    <p>You can close this tab after the download starts.</p></main></body></html>`);
-  downloadWindow.document.close();
+  const target = `recipe-pdf-${++downloadNumber}`;
+  const frame = document.createElement("iframe");
+  frame.name = target;
+  frame.hidden = true;
+  frame.title = "Recipe PDF download";
+  frame.addEventListener("load", () => {
+    // Attachments do not navigate the frame; a response page indicates an error.
+    if (frame.contentWindow.location.pathname === "/recipes.pdf") {
+      exportStatus.textContent = "Could not prepare the PDF. Please try again.";
+      frame.remove();
+    }
+  });
+  document.body.append(frame);
   const form = document.createElement("form");
   form.method = "post";
   form.action = "/recipes.pdf";
@@ -108,5 +103,5 @@ exportButton.addEventListener("click", () => {
   document.body.append(form);
   form.submit();
   form.remove();
-  exportStatus.textContent = "Preparing PDF in a separate tab.";
+  exportStatus.textContent = "Preparing PDF. Stay on this page until the download starts.";
 });

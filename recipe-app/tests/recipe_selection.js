@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-test("export posts to an independent tab without navigating the cookbook", () => {
+test("export posts to a hidden frame without opening a tab or navigating the cookbook", () => {
   const handlers = {};
   const elements = {};
   for (const name of ["toggle", "all", "none", "export"]) {
@@ -27,21 +27,23 @@ test("export posts to an independent tab without navigating the cookbook", () =>
   link.addEventListener = () => {};
   const grid = { classList: { toggle() {} } };
   let submitted;
-  let target;
-  let page;
-  const popup = { document: { write(html) { page = html; }, close() {} } };
+  let frame;
   const sortForm = { append(element) { assert.equal(element, elements.toggle); } };
   const document = {
     querySelectorAll: () => [card],
     querySelector: selector => selector === ".browse-panel" ? { append() {} } : selector === ".sort-form" ? sortForm : grid,
     body: { append() {} },
-    createElement: tag => tag === "section" ? controls : tag === "button" ? elements.toggle : tag === "input" ? {} : {
+    createElement: tag => tag === "section" ? controls : tag === "button" ? elements.toggle : tag === "input" ? {} : tag === "iframe" ? (frame = {
+      addEventListener(_, fn) { this.load = fn; },
+      contentWindow: { location: { pathname: "blank" } },
+      remove() { this.removed = true; },
+    }) : {
       append(input) { this.input = input; },
       submit() { submitted = this; },
       remove() {},
     },
   };
-  const window = { location: { href: "https://example.test/recipes" }, open: (_, name) => { target = name; return popup; } };
+  const window = { location: { href: "https://example.test/recipes" }, open() { assert.fail("must not open a tab"); } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/recipe-selection.js"), "utf8"),
     { document, window, URL, Date });
   handlers.toggle();
@@ -49,13 +51,18 @@ test("export posts to an independent tab without navigating the cookbook", () =>
   handlers.export();
   assert.equal(submitted.method, "post");
   assert.equal(submitted.action, "/recipes.pdf");
-  assert.equal(submitted.target, target);
+  assert.equal(submitted.target, frame.name);
+  assert.equal(frame.hidden, true);
   assert.equal(submitted.input.name, "selected");
   assert.equal(submitted.input.value, "a");
   assert.equal(window.location.href, "https://example.test/recipes");
-  assert.match(page, /\/assets\/site\.css/);
-  assert.match(page, /Preparing your PDF/);
-  assert.match(status.textContent, /separate tab/);
+  assert.match(status.textContent, /Stay on this page/);
+  frame.load();
+  assert.match(status.textContent, /Stay on this page/);
+  frame.contentWindow.location.pathname = "/recipes.pdf";
+  frame.load();
+  assert.match(status.textContent, /Could not prepare/);
+  assert.equal(frame.removed, true);
   handlers.none();
   assert.equal(count.textContent, "0 selected");
 });

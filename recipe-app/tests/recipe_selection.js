@@ -15,7 +15,7 @@ test("export posts to an independent tab without navigating the cookbook", () =>
   const controls = {
     querySelector(selector) {
       return {
-        "[data-selection-toggle]": elements.toggle, "[data-select-all]": elements.all,
+        "[data-select-all]": elements.all,
         "[data-select-none]": elements.none, "[data-export]": elements.export,
         "[data-selection-count]": count, "[data-export-status]": status,
         ".recipe-selection-menu": menu,
@@ -28,12 +28,14 @@ test("export posts to an independent tab without navigating the cookbook", () =>
   const grid = { classList: { toggle() {} } };
   let submitted;
   let target;
-  const popup = { document: { body: {} } };
+  let page;
+  const popup = { document: { write(html) { page = html; }, close() {} } };
+  const sortForm = { append(element) { assert.equal(element, elements.toggle); } };
   const document = {
     querySelectorAll: () => [card],
-    querySelector: selector => selector === ".browse-panel" ? { append() {} } : grid,
+    querySelector: selector => selector === ".browse-panel" ? { append() {} } : selector === ".sort-form" ? sortForm : grid,
     body: { append() {} },
-    createElement: tag => tag === "section" ? controls : tag === "input" ? {} : {
+    createElement: tag => tag === "section" ? controls : tag === "button" ? elements.toggle : tag === "input" ? {} : {
       append(input) { this.input = input; },
       submit() { submitted = this; },
       remove() {},
@@ -51,6 +53,8 @@ test("export posts to an independent tab without navigating the cookbook", () =>
   assert.equal(submitted.input.name, "selected");
   assert.equal(submitted.input.value, "a");
   assert.equal(window.location.href, "https://example.test/recipes");
+  assert.match(page, /\/assets\/site\.css/);
+  assert.match(page, /Preparing your PDF/);
   assert.match(status.textContent, /separate tab/);
   handlers.none();
   assert.equal(count.textContent, "0 selected");

@@ -4,17 +4,21 @@ const panel = document.querySelector(".browse-panel");
 const controls = document.createElement("section");
 controls.className = "recipe-selection";
 controls.innerHTML = `
-  <button type="button" class="button button-secondary" data-selection-toggle>Select recipes</button>
   <div class="recipe-selection-menu" hidden>
     <span data-selection-count aria-live="polite">0 selected</span>
     <button type="button" class="browse-filter" data-select-all>Select all</button>
     <button type="button" class="browse-filter" data-select-none>Select none</button>
-    <button type="button" class="button" data-export disabled>Export selected to PDF</button>
+    <button type="button" class="browse-filter" data-export disabled>Export selected to PDF</button>
     <span data-export-status role="status"></span>
   </div>`;
 panel.append(controls);
 
-const toggle = controls.querySelector("[data-selection-toggle]");
+const toggle = document.createElement("button");
+toggle.type = "button";
+toggle.className = "browse-filter selection-toggle";
+toggle.textContent = "Select recipes";
+toggle.setAttribute("aria-pressed", "false");
+document.querySelector(".sort-form").append(toggle);
 const menu = controls.querySelector(".recipe-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
 const exportButton = controls.querySelector("[data-export]");
@@ -80,8 +84,18 @@ exportButton.addEventListener("click", () => {
     exportStatus.textContent = "Please allow pop-ups to export recipes.";
     return;
   }
-  downloadWindow.document.title = "Preparing recipe PDF";
-  downloadWindow.document.body.textContent = "Preparing your PDF. You can close this tab after the download starts.";
+  downloadWindow.document.write(`<!doctype html>
+    <html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Preparing recipe PDF</title>
+    <link rel="stylesheet" href="/assets/site.css"></head>
+    <body><header class="site-header"><nav class="site-nav" aria-label="Main navigation">
+    <a href="/recipes">Rik’s Cookbook</a></nav></header>
+    <main><p class="eyebrow">Rik’s Cookbook</p>
+    <h1 class="collection-title">Preparing your PDF</h1>
+    <p class="lede" role="status">Your download will start when the PDF is ready. You can keep browsing in the original tab.</p>
+    <p>You can close this tab after the download starts.</p></main></body></html>`);
+  downloadWindow.document.close();
   const form = document.createElement("form");
   form.method = "post";
   form.action = "/recipes.pdf";

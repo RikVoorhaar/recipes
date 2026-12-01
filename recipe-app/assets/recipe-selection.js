@@ -33,9 +33,12 @@ let downloadNumber = 0;
 let printGeneration = 0;
 let printFrame;
 let printUrl;
+let printRequest;
 
 function clearPreparedPrint() {
   printGeneration++;
+  if (printRequest) printRequest.abort();
+  printRequest = undefined;
   if (printFrame) printFrame.remove();
   if (printUrl) URL.revokeObjectURL(printUrl);
   printFrame = undefined;
@@ -114,18 +117,23 @@ printPrepared.addEventListener("click", printPreparedPdf);
 printButton.addEventListener("click", async () => {
   clearPreparedPrint();
   const generation = printGeneration;
+  const controller = new AbortController();
+  printRequest = controller;
   exportStatus.textContent = "Preparing PDF for printing.";
   try {
     const response = await fetch("/recipes.pdf", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ selected: [...selected].join(",") }),
+      signal: controller.signal,
     });
+    if (generation !== printGeneration) return;
     if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/pdf")) {
       throw new Error("Invalid PDF response");
     }
     const blob = await response.blob();
     if (generation !== printGeneration) return;
+    printRequest = undefined;
     if (!blob.size) throw new Error("Empty PDF");
     printUrl = URL.createObjectURL(blob);
     printFrame = document.createElement("iframe");

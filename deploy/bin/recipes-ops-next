@@ -15,6 +15,17 @@ COMPOSE = Path("/etc/recipes/docker-compose.yml")
 IMAGE = "ghcr.io/rikvoorhaar/recipes"
 ENV = {"PATH": "/usr/bin:/bin", "HOME": "/root"}
 LOCK_FD = None
+STAGE = "validation"
+
+
+def diagnostic(stage):
+    try:
+        fd = os.open(ROOT / "operations.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as stream:
+            stream.write(f"stage={stage} category=failed\n")
+    except OSError:
+        pass
 
 
 def atomic_write(path, data):
@@ -58,6 +69,7 @@ def run(*args, env=None):
 
 
 def deploy(digest):
+    global STAGE
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("invalid digest")
     pending = ROOT / "deploy-pending.json"
@@ -67,12 +79,16 @@ def deploy(digest):
     image = IMAGE + "@" + digest
     old, disabled = select_image(original, "")
     _, selected = select_image(original, image)
+    STAGE = "docker-pull"
     run("/usr/bin/docker", "pull", image)
+    STAGE = "state-write"
     atomic_write(pending, json.dumps({"previous": old, "candidate": image}) + "\n")
     atomic_write(DOTENV, disabled)
     compose = ("/usr/bin/docker", "compose", "--env-file", str(DOTENV), "-f", str(COMPOSE))
+    STAGE = "docker-compose"
     run(*compose, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "180", "recipes",
         env={**ENV, "RECIPES_IMAGE": image})
+    STAGE = "state-write"
     atomic_write(ROOT / "previous-successful-image", old + "\n")
     atomic_write(ROOT / "last-successful-image", image + "\n")
     atomic_write(DOTENV, selected)
@@ -98,5 +114,6 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except Exception:
+        diagnostic(STAGE)
         print("Recipes deployment failed; inspect the host privately.", file=sys.stderr)
         sys.exit(1)

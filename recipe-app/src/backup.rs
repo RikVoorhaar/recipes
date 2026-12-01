@@ -9,6 +9,7 @@ use axum::{
 use http_body::{Frame, SizeHint};
 use sha2::{Digest, Sha256};
 use std::{
+    future::Future,
     io::{self, Write},
     pin::Pin,
     task::{Context, Poll},
@@ -54,6 +55,7 @@ impl Write for LimitedWriter {
 struct GuardedBody {
     bytes: Bytes,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl http_body::Body for GuardedBody {
@@ -62,8 +64,15 @@ impl http_body::Body for GuardedBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            self.bytes = Bytes::new();
+            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "backup delivery timed out",
+            )))));
+        }
         if self.bytes.is_empty() {
             return Poll::Ready(None);
         }
@@ -100,7 +109,7 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
     };
     // The spawned task keeps the permit if a client disconnects mid-export.
     let task = tokio::spawn(async move {
-        let snapshot = book_snapshot::capture(
+        let snapshot = book_snapshot::capture_bounded(
             &state.pool,
             std::sync::Arc::new(LimitedImages(state.images)),
         )
@@ -134,6 +143,7 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
             let body = Body::new(GuardedBody {
                 bytes: bytes.into(),
                 _permit: permit,
+                deadline: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))),
             });
             (
                 [

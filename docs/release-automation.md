@@ -1,5 +1,10 @@
 # Release and backup automation: initial setup
 
+> **Transition in progress:** The workflows in this branch use app-owned
+> backups and are gated by `RECIPES_APP_BACKUP_ENABLED`. The legacy setup below
+> describes the currently installed helper, not the new cutover. See
+> [app-owned backup transition](app-backup-transition.md) before enabling it.
+
 Do not enable Actions until setup and checks are complete. This uses GitHub-hosted
 Actions and root-owned host scripts, not a self-hosted runner or VPS timer. It
 requires Debian, OpenSSH, sudo, Python 3, Git, Docker and Compose v2 with

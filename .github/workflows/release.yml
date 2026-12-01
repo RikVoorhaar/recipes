@@ -67,11 +67,14 @@ jobs:
           tags: ghcr.io/rikvoorhaar/recipes:${{ github.event.release.tag_name }}
 
   deploy:
-    needs: publish
-    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' }}
+    needs: [ci, publish]
+    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' && vars.RECIPES_APP_BACKUP_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
+    concurrency:
+      group: recipes-backup-deploy
+      cancel-in-progress: false
     env:
       SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
       KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
@@ -79,6 +82,18 @@ jobs:
       USER: ${{ vars.RECIPES_SSH_USER }}
       DIGEST: ${{ needs.publish.outputs.digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.ci.outputs.commit }}
+          persist-credentials: false
+      - name: Back up running version
+        uses: ./.github/actions/book-backup
+        with:
+          branch: main
+          data-token: ${{ secrets.RECIPES_DATA_TOKEN }}
+          backup-token: ${{ secrets.RECIPES_BACKUP_TOKEN }}
+          monitor-url: ${{ secrets.RECIPES_BACKUP_MONITOR_URL }}
+          report-success: 'true'
       - name: Deploy built digest
         shell: bash
         run: |

@@ -166,14 +166,20 @@ fn slug(title: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -> Result<()> {
-    const MAX_FILES: usize = 10_000;
+fn insert(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    path: String,
+    bytes: Vec<u8>,
+    bounded: bool,
+) -> Result<()> {
+    const MAX_FILES: usize = 9_990;
     const MAX_BYTES: usize = 256 * 1024 * 1024;
-    if files.len() >= MAX_FILES
-        || files
-            .values()
-            .try_fold(bytes.len(), |sum, item| sum.checked_add(item.len()))
-            .is_none_or(|sum| sum > MAX_BYTES)
+    if bounded
+        && (files.len() >= MAX_FILES
+            || files
+                .values()
+                .try_fold(bytes.len(), |sum, item| sum.checked_add(item.len()))
+                .is_none_or(|sum| sum > MAX_BYTES))
     {
         return Err(invalid("book snapshot exceeds resource limit"));
     }
@@ -192,14 +198,44 @@ fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -
 /// the named fields above. `diesel_export` holds a reader permit and opens the
 /// connection read-only, so exports are bounded like other reads.
 pub async fn capture(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
-    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref())).await
+    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref(), false)).await
+}
+
+/// Resource-limited variant used by the network backup endpoint.
+pub async fn capture_bounded(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
+    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref(), true)).await
 }
 
 fn capture_rows(
     conn: &mut diesel::SqliteConnection,
     images: &dyn ImageStorage,
+    bounded: bool,
 ) -> Result<Snapshot> {
     conn.transaction(|conn| {
+        if bounded {
+            for query in [
+                "SELECT COUNT(*) AS count FROM recipes",
+                "SELECT COUNT(*) AS count FROM ingredients",
+                "SELECT COUNT(*) AS count FROM ingredient_aliases",
+                "SELECT COUNT(*) AS count FROM ingredient_resolution_provenance",
+            ] {
+                let count: Count = diesel::sql_query(query).get_result(conn)?;
+                if count.count > 100_000 {
+                    return Err(invalid("book row count exceeds resource limit"));
+                }
+            }
+            for query in [
+                "SELECT COALESCE(SUM(length(CAST(coalesce(r.id,'') || coalesce(r.current_revision_id,'') || coalesce(v.created_at,'') || coalesce(v.author_label,'') || coalesce(v.title,'') || coalesce(v.description,'') || coalesce(v.tags,'') || coalesce(v.defining_ingredients,'') || coalesce(v.source_url,'') || coalesce(v.reference_json,'') || coalesce(v.notes,'') || coalesce(v.body,'') || coalesce(v.image_ref,'') AS BLOB))),0) AS count FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id AND v.recipe_id=r.id",
+                "SELECT COALESCE(SUM(length(CAST(coalesce(id,'') || coalesce(name,'') || coalesce(normalized_name,'') || coalesce(redirect_to,'') AS BLOB))),0) AS count FROM ingredients",
+                "SELECT COALESCE(SUM(length(CAST(coalesce(normalized_alias,'') || coalesce(alias,'') || coalesce(ingredient_id,'') AS BLOB))),0) AS count FROM ingredient_aliases",
+                "SELECT COALESCE(SUM(length(CAST(coalesce(normalized_wording,'') || coalesce(ingredient_id,'') AS BLOB))),0) AS count FROM ingredient_resolution_provenance",
+            ] {
+                let bytes: Count = diesel::sql_query(query).get_result(conn)?;
+                if bytes.count > 64 * 1024 * 1024 {
+                    return Err(invalid("book row bytes exceed resource limit"));
+                }
+            }
+        }
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
              v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
@@ -247,6 +283,7 @@ fn capture_rows(
                 aliases,
             })?
             .into_bytes(),
+            bounded,
         )?;
         for recipe in &recipes {
             if !recipe.id.starts_with("rcp_")
@@ -279,7 +316,7 @@ fn capture_rows(
                     return Err(invalid("current recipe references a private image"));
                 }
                 let path = format!("images/{stem}.jpg");
-                insert(&mut files, path.clone(), images.get(reference)?)?;
+                insert(&mut files, path.clone(), images.get(reference)?, bounded)?;
                 Some(if recipe.deleted == 0 {
                     format!("../{path}")
                 } else {
@@ -339,6 +376,7 @@ fn capture_rows(
                 &mut files,
                 format!("{directory}/{stem}.cook"),
                 contents.into_bytes(),
+                bounded,
             )?;
         }
         Ok(Snapshot {

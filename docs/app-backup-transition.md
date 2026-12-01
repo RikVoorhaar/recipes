@@ -1,16 +1,16 @@
 # App-owned backup transition (not yet production-ready)
 
-The current production schedule and deploy helper still use the host backup
-implementation described in [release automation](release-automation.md).
-The new endpoint and test workflow do **not** replace those operations yet.
-Do not disable the legacy backup or enable the test workflow on the production
-data branch.
+The checked-in workflows now use the app endpoint and require
+`RECIPES_APP_BACKUP_ENABLED=true`. Until cutover, leave it unset: both scheduled
+backup and automated deployment will be skipped. The currently installed
+helper still requires its legacy backup. The cutover is not yet verified end
+to end; do not enable production automation based on this draft alone.
 
 The owner has authorized a one-time operator-assisted cutover; routine releases
 and export-format changes must not require further host commands. No host
 changes are performed by this branch. Before cutover, the replacement deploy
-helper and serialized production workflow still need to be implemented and
-tested together. In particular, the currently installed helper always invokes
+helper and serialized production workflow still need to be tested together.
+In particular, the currently installed helper always invokes
 its own backup before deploying and cannot update itself or configure the
 endpoint token through the restricted SSH interface.
 
@@ -33,10 +33,18 @@ endpoint token through the restricted SSH interface.
    credential in `RECIPES_DATA_TOKEN`. Generate and transfer the secret through
    a protected channel; do not place it in shell history or logs. Recover it
    later from the protected server `.env`, not SQLite. MCP tokens are separate.
-3. Install the tested replacement restricted helper once, then deploy the
-   endpoint-capable image only after the verified legacy backup. The
-   replacement, its exact install commands, and its failure and rollback
-   behavior are not implemented yet; do not perform this step from this draft.
+3. Bootstrap the endpoint-capable image using the **old** helper after the
+   verified backup. It repeats its mandatory legacy backup immediately before
+   replacing the app. Set `DIGEST` to the independently verified immutable
+   endpoint-capable image digest, then run:
+
+   ```sh
+   sudo /usr/local/libexec/recipes-ops deploy "$DIGEST"
+   ```
+
+   If it fails, stop and follow the existing recovery procedure; never bypass
+   its backup failure. Verify health and an authenticated archive before
+   proceeding. Do not install the new helper before this bootstrap.
 4. With all book writes and automation stopped, initialize ownership in a
    fresh private-data checkout. The migration verifies every checksum in the
    existing legacy manifest, and indexes only those files and the manifest;
@@ -61,22 +69,40 @@ endpoint token through the restricted SSH interface.
 
    A failed verification or push means stop; do not overwrite or delete any
    files. The checked-out data and command output are private.
-5. Test backup and deployment together, including no-change, push conflict,
-   failed backup and rollback, then enable production automation. Scheduled
-   and manual backups must share a lock covering the entire pre-release
-   backup–deploy interval. Do not resume writes between the final verified
-   legacy backup in step 1 and bootstrap.
+5. After reviewing and testing the candidate from a trusted checkout, install
+   it once, while automation and writes remain stopped:
+
+   ```sh
+   sudo install -o root -g root -m 755 deploy/bin/recipes-ops-next /usr/local/libexec/recipes-ops
+   ```
+
+   The existing restricted deploy forced command remains unchanged. This
+   helper does not perform backup itself: **do not enable the old workflow or
+   use the deploy key outside the new serialized workflow.** Test backup and
+   deployment together, including no-change, push conflict, failed backup and
+   rollback, then set `RECIPES_APP_BACKUP_ENABLED=true`. Scheduled and manual
+   backups and releases use the same GitHub concurrency group; releases hold it
+   through both the backup and deployment. Do not resume writes between the
+   final verified legacy backup in step 1 and bootstrap.
    A first installation without a running old app
    requires explicit provisioning, not a silently skipped backup.
+   Once the new flow is verified, remove the old backup-only authorized key,
+   sudo grant and host-to-GitHub backup credential; retain the restricted
+   deploy-only key and forced command.
 
 ## Isolated test
 
-`Test app-owned backup` is a deliberately manual workflow restricted to an
-existing non-`main` data branch. It requires the endpoint-capable app to be
-running with the configured token, and the two GitHub secrets above. It is not
-coordinated with the legacy host helper, does not ping the production success
-monitor, and is not a production backup. Use an isolated branch with an empty
-`book/current`; existing unindexed files are rejected.
+The `Backup book` manual workflow accepts an existing alternate data branch.
+Only `main` backups ping the production monitor. All new backup and deployment
+jobs share the same concurrency group. GitHub may replace a pending run with a
+newer pending run; configure missed-run alerts rather than assuming a queue.
+Use an isolated branch with an empty `book/current` or a migrated ownership
+index; existing unindexed files are rejected.
+
+The archive applier stages a replacement and renames directories. Run it only
+in a disposable fresh checkout: process or host failure between renames may
+leave that checkout incomplete. A failed job must discard that checkout and
+start afresh, never retry using it as authoritative data.
 
 The extractor enforces path, member-type, duplicate, count and expanded-size
 limits and maintains an explicit ownership index. It does not inspect export

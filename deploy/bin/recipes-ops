@@ -18,6 +18,8 @@ COMPOSE = Path("/etc/recipes/docker-compose.yml")
 DOTENV = Path("/etc/recipes/.env")
 IMAGE = "ghcr.io/rikvoorhaar/recipes"
 REMOTE = "git@github.com:RikVoorhaar/recipes-data.git"
+# Set only in a separately reviewed helper installation, never through SSH.
+BACKUP_BRANCH = "main"
 ENV = {
     "PATH": "/usr/bin:/bin",
     "HOME": "/root",
@@ -207,7 +209,28 @@ def meaningful(value):
     return {key: item for key, item in value.items() if key not in ("app_version", "exported_at")}
 
 
+def backup_manifest(directory, source):
+    try:
+        return manifest(directory)
+    except Exception as error:
+        if isinstance(error, ValueError) and str(error) == "unsupported manifest":
+            # Report only the reason, never manifest contents.
+            try:
+                value = json.loads((directory / "manifest.json").read_text())
+                version = value.get("format_version")
+                category = "unsupported-version" if type(version) is not int or version not in (1, 2) else "invalid-files-type"
+            except (OSError, ValueError, AttributeError):
+                category = "invalid-manifest"
+        else:
+            category = "validation-failed"
+        diagnostic("manifest-" + source, category)
+        raise
+
+
 def backup():
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*", BACKUP_BRANCH):
+        raise ValueError("invalid backup branch")
+    diagnostic("backup", "started")
     running = run("/usr/bin/docker", "inspect", "--format", "{{.State.Running}}", "recipes", capture=True).strip()
     if running != "true":
         raise ValueError("recipes is not running; first install requires operator provisioning")
@@ -220,24 +243,25 @@ def backup():
         os.chown(stage, 10001, 10001)
         dest = stage / "book"
         run("/usr/bin/docker", "exec", "recipes", "/app/recipe-app", "export", "--dest", f"/export/{stage.name}/book")
-        new = manifest(dest)
+        new = backup_manifest(dest, "export")
         with tempfile.TemporaryDirectory(prefix="git-", dir=ROOT) as checkout:
             repo = Path(checkout)
-            run("/usr/bin/git", "clone", "--quiet", "--single-branch", "--branch", "main", REMOTE, str(repo))
+            run("/usr/bin/git", "clone", "--quiet", "--single-branch", "--branch", BACKUP_BRANCH, REMOTE, str(repo))
             current = repo / "book" / "current"
             if current.is_symlink() or (repo / "book").is_symlink() or (current / "manifest.json").is_symlink():
                 raise ValueError("invalid backup destination")
-            old = manifest(current) if (current / "manifest.json").exists() else None
+            old = backup_manifest(current, "remote") if (current / "manifest.json").exists() else None
             # A rolled-back app exports into a fresh directory and cannot
             # itself see that the existing Git backup uses a newer format.
             if old and new["format_version"] < old["format_version"]:
                 raise ValueError("backup format downgrade")
             if old and meaningful(old) == meaningful(new):
                 local = run("/usr/bin/git", "-C", str(repo), "rev-parse", "HEAD", capture=True).strip()
-                remote = run("/usr/bin/git", "-C", str(repo), "ls-remote", "origin", "refs/heads/main", capture=True).split()
+                remote = run("/usr/bin/git", "-C", str(repo), "ls-remote", "origin", "refs/heads/" + BACKUP_BRANCH, capture=True).split()
                 if len(remote) != 2 or remote[0] != local:
                     raise ValueError("backup branch changed during export")
                 print("Backup already up to date")
+                diagnostic("backup", "up-to-date")
                 return
             current.mkdir(parents=True, exist_ok=True)
             if old:
@@ -252,11 +276,12 @@ def backup():
                     raise ValueError("unmanaged export destination exists")
                 shutil.copyfile(dest / name, target)
             shutil.copyfile(dest / "manifest.json", current / "manifest.json")
-            manifest(current)
+            backup_manifest(current, "assembled")
             run("/usr/bin/git", "-C", str(repo), "add", "--force", "-A", "--", "book/current")
             run("/usr/bin/git", "-C", str(repo), "-c", "user.name=recipes backup", "-c",
                 "user.email=recipes-backup@localhost", "commit", "--quiet", "-m", "Update book backup")
-            run("/usr/bin/git", "-C", str(repo), "push", "--quiet", "origin", "HEAD:refs/heads/main")
+            run("/usr/bin/git", "-C", str(repo), "push", "--quiet", "origin", "HEAD:refs/heads/" + BACKUP_BRANCH)
+    diagnostic("backup", "pushed")
     print("Backup committed and pushed")
 
 

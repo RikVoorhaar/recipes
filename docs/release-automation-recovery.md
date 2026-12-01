@@ -5,17 +5,22 @@
 ## Verification and recovery
 
 Use a separate test host and a separate test data repository or deliberately
-plan the first production release. The host script fixes the production backup
-repository name, so isolated end-to-end testing requires an independently
-reviewed test copy with only that constant changed; never point a test at the
-real book. Run `python3 -m unittest discover -s tests -p 'ops_release_test.py'
+plan the first production release. The helper fixes the repository and branch
+in its trusted source; for development, independently review a separate test
+copy with `REMOTE` and/or `BACKUP_BRANCH` changed. Pre-create a dedicated
+non-main branch and verify the destination before testing; never install the
+test copy over the production helper or run it against the real book. Branch
+names cannot be supplied through SSH or the environment. The helper never
+force-pushes. Use a SQLite backup API snapshot and a matching content-directory
+copy for an isolated test; stop all writers while capturing both, as described
+in [operations](operations.md). Run `python3 -m unittest discover -s tests -p 'ops_release_test.py'
 -v` and `make ci` locally. The local test uses a temporary Git repository and
 mock Docker, not a VPS or GitHub. Test forced-key restrictions with invalid
 commands and each other key's command, a failed export/push, a no-change
 backup, a changed export, lock contention, a failed healthcheck, and a release
 from the isolated setup before trusting production. Trigger the backup
 workflow manually after provisioning; confirm the private repository's
-`main:book/current` and external monitor, without publishing its contents.
+the configured branch's `book/current` and external monitor, without publishing its contents.
 
 Nightly scheduling is GitHub-hosted at 02:23 UTC. Configure the external
 missed-run monitor with a grace period allowing GitHub delays (for example 48
@@ -121,12 +126,19 @@ book and tokens. Only after successful verification remove
 `/var/lib/recipes/deploy-pending.json`, exit the lock shell, and re-enable
 automation. Never delete data or force-push to recover a failed deployment.
 
-Backups clone fresh `main`, export a checked managed tree and push only changes
+Backups clone the configured branch (production defaults to `main`), export a checked managed tree and push only changes
 under `book/current`. A concurrent external Git writer can cause a failed push;
 investigate and retry, never force-push. Metadata-only timestamp or app-version
 changes do not create commits. Keep the repository private: book exports are
 sensitive. Workflows and host scripts suppress book and command output, but
 operators must also avoid sharing private logs and data.
+
+The private operations log records `backup started`, `backup up-to-date`, or
+`backup pushed`. Manifest validation failures identify `manifest-export`,
+`manifest-remote`, or `manifest-assembled`; `unsupported-version` and
+`invalid-files-type` distinguish the two causes of `unsupported-manifest`
+without recording private manifest values. These labels require the updated
+helper and do not diagnose failures from an older installed copy retroactively.
 
 Before deploying a release that exports book format 2, update the installed
 host helper from a trusted checkout that supports both formats. On the VPS,

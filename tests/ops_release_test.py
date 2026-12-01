@@ -168,6 +168,27 @@ class ReleaseOperations(unittest.TestCase):
             self.assertNotIn(secret, log)
             self.assertEqual((root / "operations.log").stat().st_mode & 0o777, 0o600)
 
+    def test_manifest_diagnostics_identify_source_and_reason_without_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = {"format_version": 3, "app_version": "private", "exported_at": "now",
+                    "recipes": 0, "ingredients": 0, "files": {}}
+            with patch.object(ops, "ROOT", root):
+                for version, files, reason in [(3, {}, "unsupported-version"), (2, [], "invalid-files-type")]:
+                    data.update(format_version=version, files=files)
+                    (root / "manifest.json").write_text(json.dumps(data))
+                    with self.assertRaisesRegex(ValueError, "unsupported manifest"):
+                        ops.backup_manifest(root, "remote")
+                    self.assertIn("stage=manifest-remote category=" + reason, (root / "operations.log").read_text())
+                self.assertNotIn("private", (root / "operations.log").read_text())
+
+    def test_invalid_backup_branch_fails_before_any_operation(self):
+        for branch in ("-bad", "main:other", "x/../main", "x.lock", ""):
+            with self.subTest(branch=branch), patch.object(ops, "BACKUP_BRANCH", branch), patch.object(ops, "run") as run:
+                with self.assertRaisesRegex(ValueError, "invalid backup branch"):
+                    ops.backup()
+                run.assert_not_called()
+
     def test_failed_export_keeps_private_bounded_actionable_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -374,6 +395,8 @@ class ReleaseOperations(unittest.TestCase):
             (seed / "unrelated").write_text("keep")
             for args in (["add", "."], ["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "init"], ["remote", "add", "origin", str(bare)], ["push", "origin", "main"]):
                 subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "origin", "main:refs/heads/dev-test"], check=True, capture_output=True)
+            main_head = subprocess.check_output(["git", "--git-dir", str(bare), "rev-parse", "main"])
             state = {"data": b"ingredients: []\n", "timestamp": "one", "format_version": 1}
             real_run = ops.run
 
@@ -394,9 +417,9 @@ class ReleaseOperations(unittest.TestCase):
                 return real_run(*args, **kwargs)
 
             def head():
-                return subprocess.check_output(["git", "--git-dir", str(bare), "rev-parse", "main"]).strip()
+                return subprocess.check_output(["git", "--git-dir", str(bare), "rev-parse", "dev-test"]).strip()
 
-            with patch.object(ops, "ROOT", root / "host"), patch.object(ops, "run", side_effect=fake_run), patch.object(ops.os, "chown"):
+            with patch.object(ops, "ROOT", root / "host"), patch.object(ops, "BACKUP_BRANCH", "dev-test"), patch.object(ops, "run", side_effect=fake_run), patch.object(ops.os, "chown"):
                 ops.main(["backup"])
                 first = head()
                 state["timestamp"] = "two"
@@ -418,9 +441,10 @@ class ReleaseOperations(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "backup format downgrade"):
                     ops.main(["backup"])
                 self.assertEqual(head(), changed)
-            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:unrelated"]), b"keep")
-            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:book/current/ingredients.yaml"]), b"ingredients: [changed]\n")
-            manifest = subprocess.check_output(["git", "--git-dir", str(bare), "show", "main:book/current/manifest.json"])
+            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "rev-parse", "main"]), main_head)
+            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:unrelated"]), b"keep")
+            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:book/current/ingredients.yaml"]), b"ingredients: [changed]\n")
+            manifest = subprocess.check_output(["git", "--git-dir", str(bare), "show", "dev-test:book/current/manifest.json"])
             self.assertEqual(json.loads(manifest)["format_version"], 2)
 
 

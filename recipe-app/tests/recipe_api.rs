@@ -1058,6 +1058,16 @@ async fn unbreakable_ingredient_word_returns_fit_error() {
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "print_does_not_fit");
     assert!(error["message"].as_str().unwrap().contains("too wide"));
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["details"]["recipe_title"], "Very long ingredient");
 }
 
 #[tokio::test]
@@ -1077,6 +1087,16 @@ async fn exceptional_title_returns_a_clear_fit_error() {
     assert!(error["message"].as_str().unwrap().contains("title"));
     assert_eq!(error["details"]["minimum_title_font_size_pt"], 9);
     let response = app.get("/recipes.pdf").await;
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["details"]["recipe_title"], title);
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 422);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["details"]["recipe_title"], title);
@@ -1900,6 +1920,23 @@ async fn oversized_recipe_returns_structured_422_without_a_partial_pdf() {
     assert_eq!(
         collection_error["details"]["recipe_title"],
         "Impossible recipe"
+    );
+    let selected = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", &id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), 422);
+    let selected_error: Value = selected.json().await.unwrap();
+    assert_eq!(
+        selected_error["details"]["recipe_title"],
+        "Impossible recipe"
+    );
+    assert_eq!(
+        selected_error["details"]["page_count_at_minimum_font_size"],
+        collection_error["details"]["page_count_at_minimum_font_size"]
     );
 
     let validation = mcp::tool(

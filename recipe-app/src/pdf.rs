@@ -110,6 +110,24 @@ pub(super) enum RenderError {
     Compile(String),
 }
 
+impl RenderError {
+    pub(super) fn with_recipe_title(self, recipe_title: &str) -> Self {
+        let title = || Some(recipe_title.to_owned());
+        match self {
+            Self::DoesNotFit { pages, .. } => Self::DoesNotFit {
+                pages,
+                title: title(),
+            },
+            Self::TitleDoesNotFit { .. } => Self::TitleDoesNotFit { title: title() },
+            Self::IngredientWordDoesNotFit { .. } => {
+                Self::IngredientWordDoesNotFit { title: title() }
+            }
+            Self::TextDoesNotFit { .. } => Self::TextDoesNotFit { title: title() },
+            other => other,
+        }
+    }
+}
+
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -583,25 +601,8 @@ pub(super) fn render_collection(
 ) -> Result<Vec<u8>, RenderError> {
     let mut combined = PagedDocument::default();
     for (recipe, image) in recipes {
-        let (document, _) =
-            render_document(recipe, image.as_deref()).map_err(|error| match error {
-                RenderError::DoesNotFit { pages, .. } => RenderError::DoesNotFit {
-                    pages,
-                    title: Some(recipe.title.clone()),
-                },
-                RenderError::TitleDoesNotFit { .. } => RenderError::TitleDoesNotFit {
-                    title: Some(recipe.title.clone()),
-                },
-                RenderError::IngredientWordDoesNotFit { .. } => {
-                    RenderError::IngredientWordDoesNotFit {
-                        title: Some(recipe.title.clone()),
-                    }
-                }
-                RenderError::TextDoesNotFit { .. } => RenderError::TextDoesNotFit {
-                    title: Some(recipe.title.clone()),
-                },
-                other => other,
-            })?;
+        let (document, _) = render_document(recipe, image.as_deref())
+            .map_err(|error| error.with_recipe_title(&recipe.title))?;
         combined.pages.extend(document.pages);
     }
     typst_pdf::pdf(&combined, &Default::default())

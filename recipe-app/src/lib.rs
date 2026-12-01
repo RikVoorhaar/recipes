@@ -1440,7 +1440,7 @@ async fn collection_pdf(
                         state
                             .prototype_pdf_cache
                             .render(&row.id, &view, image.as_deref())
-                            .map_err(render_error)?
+                            .map_err(|error| render_error(error.with_recipe_title(&view.title)))?
                     }
                 };
                 input_size =

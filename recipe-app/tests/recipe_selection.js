@@ -1,4 +1,4 @@
-// Run with: node --test recipe-app/tests/prototype_selection.js
+// Run with: node --test recipe-app/tests/recipe_selection.js
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -18,7 +18,7 @@ test("export posts to an independent tab without navigating the cookbook", () =>
         "[data-selection-toggle]": elements.toggle, "[data-select-all]": elements.all,
         "[data-select-none]": elements.none, "[data-export]": elements.export,
         "[data-selection-count]": count, "[data-export-status]": status,
-        ".prototype-selection-menu": menu,
+        ".recipe-selection-menu": menu,
       }[selector];
     },
   };
@@ -40,7 +40,7 @@ test("export posts to an independent tab without navigating the cookbook", () =>
     },
   };
   const window = { location: { href: "https://example.test/recipes" }, open: (_, name) => { target = name; return popup; } };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/prototype-selection.js"), "utf8"),
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/recipe-selection.js"), "utf8"),
     { document, window, URL, Date });
   handlers.toggle();
   handlers.all();

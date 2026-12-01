@@ -12,7 +12,7 @@ filters. If there are no published recipes, it returns a `not_found` error
 (HTTP 404). The individual download uses the serving count selected on the
 recipe page.
 
-The selection-mode prototype caches each original-serving recipe PDF under
+Selection mode caches each original-serving recipe PDF under
 `APP__CONTENT_DIR/.cache/recipe-pdf/`. The directory and filenames are hashes of
 the release version and immutable recipe revision. The cache survives restarts;
 new releases and revisions use different entries. Missing or damaged entries are

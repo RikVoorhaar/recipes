@@ -91,14 +91,14 @@ input[type="number"] { width: 7rem; }
 .recipe-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: clamp(.75rem, 1.5vw, 1.25rem); align-items: stretch; }
 .recipe-card { min-width: 0; height: 100%; overflow: hidden; border: 1px solid var(--color-line); border-radius: var(--radius-small); background: var(--color-surface); }
 .recipe-card:hover { border-color: var(--color-accent); box-shadow: 0 .25rem .8rem #0002; }
-.prototype-selection { margin-top: 1rem; }
-.prototype-selection-menu:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .75rem; }
-.prototype-selection-menu button { cursor: pointer; }
-.prototype-selection-menu button:disabled { opacity: .5; cursor: not-allowed; }
-.prototype-selecting .recipe-card { cursor: pointer; position: relative; }
-.prototype-selecting .recipe-card::after { content: ""; position: absolute; top: .65rem; right: .65rem; width: 1.5rem; height: 1.5rem; border: 2px solid var(--color-accent); border-radius: 50%; background: white; pointer-events: none; }
-.prototype-selecting .recipe-card.prototype-selected { outline: 3px solid var(--color-accent); outline-offset: -3px; }
-.prototype-selecting .recipe-card.prototype-selected::after { content: "✓"; color: white; background: var(--color-accent); text-align: center; line-height: 1.5rem; font-weight: bold; }
+.recipe-selection { margin-top: 1rem; }
+.recipe-selection-menu:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .75rem; }
+.recipe-selection-menu button { cursor: pointer; }
+.recipe-selection-menu button:disabled { opacity: .5; cursor: not-allowed; }
+.recipe-selecting .recipe-card { cursor: pointer; position: relative; }
+.recipe-selecting .recipe-card::after { content: ""; position: absolute; top: .65rem; right: .65rem; width: 1.5rem; height: 1.5rem; border: 2px solid var(--color-accent); border-radius: 50%; background: white; pointer-events: none; }
+.recipe-selecting .recipe-card.recipe-selected { outline: 3px solid var(--color-accent); outline-offset: -3px; }
+.recipe-selecting .recipe-card.recipe-selected::after { content: "✓"; color: white; background: var(--color-accent); text-align: center; line-height: 1.5rem; font-weight: bold; }
 .recipe-card:focus-within { outline: 3px solid var(--color-focus); outline-offset: 3px; }
 .card-link { display: block; color: inherit; text-decoration: none; }
 .card-link:focus-visible { outline: none; }

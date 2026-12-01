@@ -1,11 +1,11 @@
-// Prototype for #51: does a temporary selection mode make bulk printing intuitive?
+// Select recipes for a combined PDF export.
 const cards = [...document.querySelectorAll(".recipe-card")];
 const panel = document.querySelector(".browse-panel");
 const controls = document.createElement("section");
-controls.className = "prototype-selection";
+controls.className = "recipe-selection";
 controls.innerHTML = `
   <button type="button" class="button button-secondary" data-selection-toggle>Select recipes</button>
-  <div class="prototype-selection-menu" hidden>
+  <div class="recipe-selection-menu" hidden>
     <span data-selection-count aria-live="polite">0 selected</span>
     <button type="button" class="browse-filter" data-select-all>Select all</button>
     <button type="button" class="browse-filter" data-select-none>Select none</button>
@@ -15,7 +15,7 @@ controls.innerHTML = `
 panel.append(controls);
 
 const toggle = controls.querySelector("[data-selection-toggle]");
-const menu = controls.querySelector(".prototype-selection-menu");
+const menu = controls.querySelector(".recipe-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
 const exportButton = controls.querySelector("[data-export]");
 const exportStatus = controls.querySelector("[data-export-status]");
@@ -26,7 +26,7 @@ function update() {
   for (const card of cards) {
     const link = card.querySelector(".card-link");
     const checked = selected.has(link.dataset.recipeId);
-    card.classList.toggle("prototype-selected", active && checked);
+    card.classList.toggle("recipe-selected", active && checked);
     if (active) {
       link.setAttribute("role", "checkbox");
       link.setAttribute("aria-checked", String(checked));
@@ -61,7 +61,7 @@ toggle.addEventListener("click", () => {
   toggle.textContent = active ? "Done selecting" : "Select recipes";
   toggle.setAttribute("aria-pressed", String(active));
   menu.hidden = !active;
-  document.querySelector(".recipe-grid").classList.toggle("prototype-selecting", active);
+  document.querySelector(".recipe-grid").classList.toggle("recipe-selecting", active);
   update();
 });
 controls.querySelector("[data-select-all]").addEventListener("click", () => {

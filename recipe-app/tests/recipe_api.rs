@@ -646,6 +646,16 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(!index.contains("card-kicker"));
     assert!(!index.contains("Hearth &amp; Table"));
     assert!(index.contains("href=\"/assets/site.css?v="));
+    let selection_script = app.get("/assets/recipe-selection.js").await;
+    assert_eq!(selection_script.status(), 200);
+    let selection_script = selection_script.text().await.unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        assert!(index.contains(&format!(
+            "/assets/recipe-selection.js?v={:x}",
+            Sha256::digest(selection_script.as_bytes())
+        )));
+    }
     assert!(!index.contains("<style"));
     assert!(index.contains("href=\"/ingredients\""));
     let css = app.get("/assets/site.css").await;
@@ -1496,7 +1506,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
 }
 
 #[tokio::test]
-async fn prototype_selected_pdfs_are_stitched_in_title_order() {
+async fn selected_pdfs_are_stitched_in_title_order() {
     let app = support::TestApp::start().await;
     let zebra = publish(
         &app,

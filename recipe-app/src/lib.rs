@@ -1548,7 +1548,16 @@ fn prototype_should_warm(state: &RecipeService, revision_set: &str) -> bool {
 }
 
 async fn prototype_warm_pass(state: &RecipeService, revision_set: String) {
-    let Ok(rows) = public_rows(&state, false).await else {
+    let cache = state.prototype_pdf_cache.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || cache.storage_ready()).await,
+        Ok(true)
+    ) {
+        *state.prototype_pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
+        return;
+    }
+    let Ok(rows) = public_rows(state, false).await else {
         *state.prototype_pdf_retry_after.lock().unwrap() =
             Some((revision_set, Instant::now() + Duration::from_secs(30)));
         return;
@@ -1570,8 +1579,11 @@ async fn prototype_warm_pass(state: &RecipeService, revision_set: String) {
         {
             continue;
         }
-        if let Some(stored) = prototype_warm_cached_pdf(&state, &row.id).await {
-            complete &= stored;
+        if let Some(stored) = prototype_warm_cached_pdf(state, &row.id).await {
+            if !stored {
+                complete = false;
+                break;
+            }
             continue;
         }
         let permit = loop {
@@ -1588,15 +1600,16 @@ async fn prototype_warm_pass(state: &RecipeService, revision_set: String) {
             // Check again after waiting for a worker: an export may have
             // filled the entry while this task was queued.
             if let Some(stored) = state.prototype_pdf_cache.warm_cached(&row.id) {
-                return stored;
+                return if stored { Some(true) } else { None };
             }
             if let Ok((view, image)) = prototype_pdf_input(&state, &row) {
                 return match state
                     .prototype_pdf_cache
                     .warm(&row.id, &view, image.as_deref())
                 {
-                    Ok(stored) => stored,
-                    Err(pdf::RenderError::Compile(_)) => false,
+                    Ok(true) => Some(true),
+                    Ok(false) => None,
+                    Err(pdf::RenderError::Compile(_)) => Some(false),
                     // Fit failures are deterministic for an immutable revision.
                     Err(_) => {
                         state
@@ -1604,14 +1617,20 @@ async fn prototype_warm_pass(state: &RecipeService, revision_set: String) {
                             .lock()
                             .unwrap()
                             .insert(row.id);
-                        true
+                        Some(true)
                     }
                 };
             }
-            false
+            Some(false)
         })
         .await;
-        complete &= matches!(success, Ok(true));
+        match success {
+            Ok(Some(success)) => complete &= success,
+            _ => {
+                complete = false;
+                break;
+            }
+        }
     }
     if complete {
         *state.prototype_pdf_warmed_revision_set.lock().unwrap() = Some(revision_set);
@@ -1742,6 +1761,34 @@ mod warming_tests {
         prototype_warm_pdfs(state.clone(), "set".into());
         drop(state.prototype_pdf_warming.acquire().await.unwrap());
         assert!(state.prototype_pdf_cache.get("rev_fit").is_none());
+        assert!(state.prototype_pdf_retry_after.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn unwritable_cache_does_not_repeat_large_library_warming_after_eviction() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<256) INSERT INTO recipes(id,current_revision_id,deleted) SELECT printf('rcp_%010d',i),printf('rev_%03d',i),0 FROM n")
+            .execute(&pool).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<256) INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) SELECT printf('rev_%03d',i),printf('rcp_%010d',i),'2026-01-01','cook',printf('Soup %03d',i),'',2,'[]','Cook.',0 FROM n")
+            .execute(&pool).await.unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let mut state = RecipeService::new(pool, Arc::new(FileImageStorage::new(dir.path())), None);
+        state.prototype_pdf_cache = Arc::new(pdf::PdfCache::new(Some(blocked), "test"));
+        prototype_warm_pdfs(state.clone(), "set".into());
+        drop(state.prototype_pdf_warming.acquire().await.unwrap());
+        assert!(state.prototype_pdf_cache.get("rev_000").is_some());
+        assert!(state.prototype_pdf_cache.get("rev_001").is_none());
+        state.prototype_pdf_cache.clear_memory();
+        *state.prototype_pdf_retry_after.lock().unwrap() = None;
+        prototype_warm_pdfs(state.clone(), "set".into());
+        drop(state.prototype_pdf_warming.acquire().await.unwrap());
+        assert!(state.prototype_pdf_cache.get("rev_000").is_none());
         assert!(state.prototype_pdf_retry_after.lock().unwrap().is_some());
     }
 

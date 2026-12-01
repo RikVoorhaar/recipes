@@ -134,9 +134,19 @@ pub(super) struct RenderedPdf {
 
 // Disposable, versioned cache. Cache keys are hashes, never untrusted path parts.
 pub(super) struct PdfCache {
-    memory: Mutex<HashMap<String, CachedPdf>>,
+    memory: Mutex<MemoryCache>,
     directory: Option<PathBuf>,
+    storage_unavailable: std::sync::atomic::AtomicBool,
 }
+
+#[derive(Default)]
+struct MemoryCache {
+    entries: HashMap<String, CachedPdf>,
+    bytes: usize,
+}
+
+const MAX_MEMORY_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEMORY_CACHE_ENTRIES: usize = 256;
 
 struct CachedPdf {
     bytes: Arc<Vec<u8>>,
@@ -149,8 +159,9 @@ impl PdfCache {
     pub fn new(root: Option<PathBuf>, version: &str) -> Self {
         let version_key = format!("{:x}", Sha256::digest(version.as_bytes()));
         Self {
-            memory: Mutex::new(HashMap::new()),
+            memory: Mutex::new(MemoryCache::default()),
             directory: root.map(|root| root.join("recipe-pdf").join(version_key)),
+            storage_unavailable: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -162,7 +173,7 @@ impl PdfCache {
     }
 
     pub fn get(&self, revision: &str) -> Option<Arc<Vec<u8>>> {
-        if let Some(entry) = self.memory.lock().unwrap().get(revision) {
+        if let Some(entry) = self.memory.lock().unwrap().entries.get(revision) {
             return Some(entry.bytes.clone());
         }
         let cached = std::fs::read(self.path(revision)?).ok()?;
@@ -186,14 +197,28 @@ impl PdfCache {
 
     fn remember(&self, revision: &str, bytes: Arc<Vec<u8>>, persisted: bool) -> Arc<Vec<u8>> {
         let mut cache = self.memory.lock().unwrap();
-        if cache.len() >= 256 && !cache.contains_key(revision) {
-            cache.clear();
+        if let Some(entry) = cache.entries.get_mut(revision) {
+            entry.persisted |= persisted;
+            return entry.bytes.clone();
         }
-        let entry = cache
-            .entry(revision.to_owned())
-            .or_insert(CachedPdf { bytes, persisted });
-        entry.persisted |= persisted;
-        entry.bytes.clone()
+        if bytes.len() > MAX_MEMORY_CACHE_BYTES {
+            return bytes;
+        }
+        if cache.entries.len() >= MAX_MEMORY_CACHE_ENTRIES
+            || cache.bytes > MAX_MEMORY_CACHE_BYTES - bytes.len()
+        {
+            cache.entries.clear();
+            cache.bytes = 0;
+        }
+        cache.bytes += bytes.len();
+        cache.entries.insert(
+            revision.to_owned(),
+            CachedPdf {
+                bytes: bytes.clone(),
+                persisted,
+            },
+        );
+        bytes
     }
 
     // A memory hit can still require a retry of a failed disk write.
@@ -203,6 +228,7 @@ impl PdfCache {
             .memory
             .lock()
             .unwrap()
+            .entries
             .get(revision)
             .is_some_and(|entry| entry.persisted)
         {
@@ -221,6 +247,13 @@ impl PdfCache {
     }
 
     fn store(&self, revision: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let result = self.store_inner(revision, bytes);
+        self.storage_unavailable
+            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    fn store_inner(&self, revision: &str, bytes: &[u8]) -> std::io::Result<()> {
         let Some(path) = self.path(revision) else {
             return Ok(());
         };
@@ -232,6 +265,37 @@ impl PdfCache {
         writeln!(temporary, "{:x}", Sha256::digest(bytes))?;
         temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
+    }
+
+    // Probe only after a failed write; avoid re-rendering a whole library on
+    // every retry while the derived-cache filesystem remains unavailable.
+    pub fn storage_ready(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.storage_unavailable.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(directory) = &self.directory else {
+            return true;
+        };
+        let result = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(directory)?;
+            let mut probe = tempfile::NamedTempFile::new_in(directory)?;
+            probe.write_all(b"probe")?;
+            let target = tempfile::NamedTempFile::new_in(directory)?;
+            probe.persist(target.path()).map_err(|error| error.error)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.storage_unavailable.store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clear_memory(&self) {
+        *self.memory.lock().unwrap() = MemoryCache::default();
     }
 
     pub fn render(
@@ -296,6 +360,34 @@ mod cache_tests {
     }
 
     #[test]
+    fn memory_cache_enforces_byte_and_entry_limits() {
+        use super::{MAX_MEMORY_CACHE_BYTES, MAX_MEMORY_CACHE_ENTRIES};
+        let cache = PdfCache::new(None, "test");
+        let large = std::sync::Arc::new(vec![0; MAX_MEMORY_CACHE_BYTES / 2 + 1]);
+        cache.remember("one", large.clone(), true);
+        cache.remember("two", large, true);
+        let memory = cache.memory.lock().unwrap();
+        assert!(memory.bytes <= MAX_MEMORY_CACHE_BYTES);
+        assert!(!memory.entries.contains_key("one"));
+        assert!(memory.entries.contains_key("two"));
+        drop(memory);
+        let oversized = std::sync::Arc::new(vec![0; MAX_MEMORY_CACHE_BYTES + 1]);
+        cache.remember("oversized", oversized, true);
+        assert!(!cache
+            .memory
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key("oversized"));
+        for i in 0..=MAX_MEMORY_CACHE_ENTRIES {
+            cache.remember(&format!("small-{i}"), std::sync::Arc::new(vec![0]), true);
+        }
+        let memory = cache.memory.lock().unwrap();
+        assert!(memory.entries.len() <= MAX_MEMORY_CACHE_ENTRIES);
+        assert!(memory.bytes <= MAX_MEMORY_CACHE_BYTES);
+    }
+
+    #[test]
     fn cache_survives_restart_and_is_scoped_to_version_and_revision() {
         let root = tempfile::tempdir().unwrap();
         let bytes = sample_pdf();
@@ -343,7 +435,7 @@ mod cache_tests {
         ));
         let pdf = std::sync::Arc::new(sample_pdf());
         assert!(matches!(
-            super::stitch_with_limit(&[pdf.clone()], 10),
+            super::stitch_with_limit(std::slice::from_ref(&pdf), 10),
             Err(RenderError::CollectionTooLarge)
         ));
         assert!(super::stitch_with_limit(&[pdf], 4096).is_ok());

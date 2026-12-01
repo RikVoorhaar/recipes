@@ -3012,6 +3012,7 @@ dependencies = [
  "cooklang",
  "diesel",
  "futures-util",
+ "http-body",
  "image",
  "libsqlite3-sys",
  "lopdf",

@@ -10,6 +10,8 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
     database::migrate(&pool).await.unwrap();
     sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES('secret-token-hash','private-label','private-owner','now')")
         .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO recipe_drafts(id,owner_token_id,revision,document,created_at,updated_at) VALUES('draft_secret','private-owner',1,'private-draft-content','now','now')")
+        .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_1234567890','rev')")
         .execute(&pool)
         .await
@@ -29,6 +31,7 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
     let url = format!("http://{}/backup", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
+    assert_eq!(client.head(&url).send().await.unwrap().status(), 405);
     assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
     assert_eq!(
         client
@@ -51,6 +54,23 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
     assert!(!bytes
         .windows(b"secret-token-hash".len())
         .any(|w| w == b"secret-token-hash"));
+    assert!(!bytes
+        .windows(b"private-draft-content".len())
+        .any(|w| w == b"private-draft-content"));
+    let archive_path = dir.path().join("archive.tar");
+    std::fs::write(&archive_path, &bytes).unwrap();
+    let checkout = dir.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/apply_book_archive.py"
+        ))
+        .arg(&checkout)
+        .arg(&archive_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let extract = dir.path().join("extracted");
     std::fs::create_dir(&extract).unwrap();
     tar::Archive::new(bytes.as_ref()).unpack(&extract).unwrap();

@@ -1,0 +1,88 @@
+name: Test app-owned backup
+
+# Transitional test only. Do not use against main while the installed helper
+# still writes to main and release deployment is not serialized with this job.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Existing non-main recipes-data test branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recipes-backup-next
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    env:
+      BRANCH: ${{ inputs.branch }}
+      BACKUP_TOKEN: ${{ secrets.RECIPES_BACKUP_TOKEN }}
+    steps:
+      - name: Validate test branch and token
+        run: |
+          set -eu
+          git check-ref-format --branch "$BRANCH" >/dev/null
+          if [ "$BRANCH" = main ] || [ -z "$BACKUP_TOKEN" ]; then
+            echo '::error::Select a non-main test branch and configure RECIPES_BACKUP_TOKEN'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+      - name: Check out data branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: RikVoorhaar/recipes-data
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.RECIPES_DATA_TOKEN }}
+          path: data
+          fetch-depth: 1
+      - name: Download app archive
+        run: |
+          set -eu
+          # Secrets never appear in curl arguments or shell traces.
+          if [[ "$BACKUP_TOKEN" == *$'\n'* || "$BACKUP_TOKEN" == *'"'* || "$BACKUP_TOKEN" == *'\'* ]]; then
+            echo '::error::Invalid backup token syntax'
+            exit 1
+          fi
+          if ! printf 'header = "Authorization: Bearer %s"\n' "$BACKUP_TOKEN" |
+            curl --fail --silent --show-error --max-time 180 --max-filesize 268435456 \
+              --config - --output "$RUNNER_TEMP/book.tar" https://recipes.rikvoorhaar.com/backup; then
+            echo '::error::Backup archive download failed'
+            exit 1
+          fi
+      - name: Validate and apply archive
+        run: |
+          if ! python3 app/scripts/apply_book_archive.py data "$RUNNER_TEMP/book.tar"; then
+            echo '::error::Backup archive validation or application failed'
+            exit 1
+          fi
+      - name: Commit and push, or verify no change
+        working-directory: data
+        run: |
+          set -eu
+          git add -f -A -- book/current
+          if git diff --cached --quiet; then
+            local_head=$(git rev-parse HEAD)
+            remote_head=$(git ls-remote --exit-code origin "refs/heads/$BRANCH" | cut -f1)
+            if [ "$local_head" != "$remote_head" ]; then
+              echo '::error::Data branch changed during no-change backup'
+              exit 1
+            fi
+            echo 'Backup unchanged; remote head verified'
+          else
+            git -c user.name='recipes backup' -c user.email='recipes-backup@localhost' commit -m 'Update book backup'
+            if ! git push origin "HEAD:refs/heads/$BRANCH"; then
+              echo '::error::Backup push failed; check for concurrent updates and retry'
+              exit 1
+            fi
+          fi

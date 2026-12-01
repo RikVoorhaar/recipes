@@ -202,7 +202,10 @@ fn app_router(
     Router::new()
         .merge(mcp_router)
         .route("/health", get(health))
-        .route("/backup", get(backup::download))
+        .route(
+            "/backup",
+            get(backup::download).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
         .route("/ingredients", get(public_ingredients))

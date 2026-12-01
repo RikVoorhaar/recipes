@@ -1,0 +1,66 @@
+use recipe_app::{app_with_backup_token, database, storage::FileImageStorage};
+use std::{io::Read, sync::Arc};
+
+#[tokio::test]
+async fn authenticated_backup_is_importable_and_excludes_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database::connect(&dir.path().join("book.sqlite"))
+        .await
+        .unwrap();
+    database::migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO api_tokens(token_hash,label,id,created_at) VALUES('secret-token-hash','private-label','private-owner','now')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_1234567890','rev')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','water','img_public')")
+        .execute(&pool).await.unwrap();
+    std::fs::write(dir.path().join("img_public"), b"public-image").unwrap();
+    let app = app_with_backup_token(
+        pool,
+        Arc::new(FileImageStorage::new(dir.path())),
+        None,
+        vec![],
+        None,
+        Some("backup-secret".into()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/backup", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let response = client
+        .get(&url)
+        .bearer_auth("backup-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = response.bytes().await.unwrap();
+    assert!(!bytes
+        .windows(b"secret-token-hash".len())
+        .any(|w| w == b"secret-token-hash"));
+    let extract = dir.path().join("extracted");
+    std::fs::create_dir(&extract).unwrap();
+    tar::Archive::new(bytes.as_ref()).unpack(&extract).unwrap();
+    let (_, files) = recipe_app::book_archive::read_tree(&extract).unwrap();
+    assert_eq!(files["images/soup--rcp_12345678.jpg"], b"public-image");
+    let mut recipe = String::new();
+    std::fs::File::open(extract.join("recipes/soup--rcp_12345678.cook"))
+        .unwrap()
+        .read_to_string(&mut recipe)
+        .unwrap();
+    assert!(recipe.contains("water"));
+    server.abort();
+}

@@ -1,5 +1,5 @@
 use recipe_app::{
-    app_with_public_base_url, book_archive, book_snapshot, config::Settings, cover::Generator,
+    app_with_backup_token, book_archive, book_snapshot, config::Settings, cover::Generator,
     database, storage::FileImageStorage,
 };
 use std::{
@@ -156,7 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     axum::serve(
         listener,
-        app_with_public_base_url(
+        app_with_backup_token(
             pool,
             Arc::new(FileImageStorage::new(settings.content_dir)),
             cover_generator,
@@ -165,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .public_base_url
                 .as_deref()
                 .and_then(recipe_app::config::parse_public_base_url),
+            settings.backup_token,
         ),
     )
     .await?;

@@ -1516,6 +1516,21 @@ async fn prototype_selected_pdfs_are_stitched_in_title_order() {
 }
 
 #[tokio::test]
+async fn selected_pdf_rejects_invalid_and_oversized_selections() {
+    let app = support::TestApp::start().await;
+    for selected in ["rcp_one,,rcp_two".to_owned(), "x".repeat(65_537)] {
+        let response = app
+            .client()
+            .post(app.url("/recipes.pdf"))
+            .form(&[("selected", selected)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+    }
+}
+
+#[tokio::test]
 async fn collection_pdf_contains_current_recipes_in_title_order() {
     let app = support::TestApp::start().await;
     assert_eq!(app.get("/recipes.pdf").await.status(), 404);

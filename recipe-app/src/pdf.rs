@@ -205,14 +205,35 @@ impl PdfCache {
         recipe: &ScaledRecipe,
         image: Option<&[u8]>,
     ) -> Result<Arc<Vec<u8>>, RenderError> {
+        self.render_inner(revision, recipe, image)
+            .map(|(bytes, _)| bytes)
+    }
+
+    pub fn warm(
+        &self,
+        revision: &str,
+        recipe: &ScaledRecipe,
+        image: Option<&[u8]>,
+    ) -> Result<bool, RenderError> {
+        self.render_inner(revision, recipe, image)
+            .map(|(_, stored)| stored)
+    }
+
+    fn render_inner(
+        &self,
+        revision: &str,
+        recipe: &ScaledRecipe,
+        image: Option<&[u8]>,
+    ) -> Result<(Arc<Vec<u8>>, bool), RenderError> {
         if let Some(pdf) = self.get(revision) {
-            return Ok(pdf);
+            return Ok((pdf, true));
         }
         let bytes = Arc::new(render(recipe, image)?.bytes);
         if let Err(error) = self.store(revision, &bytes) {
             tracing::warn!(%error, "could not persist recipe PDF cache");
+            return Ok((bytes, false));
         }
-        Ok(self.remember(revision, bytes))
+        Ok((self.remember(revision, bytes), true))
     }
 }
 

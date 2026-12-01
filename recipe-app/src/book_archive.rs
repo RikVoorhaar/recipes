@@ -13,6 +13,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+// Changing this requires updating and separately installing the host helper.
+// See docs/release-automation-recovery.md#maintainer-manifest-format-changes.
+const CURRENT_FORMAT_VERSION: u32 = 3;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -217,7 +221,7 @@ fn write_tree_with_hook(
         }
     }
     let manifest = Manifest {
-        format_version: 3,
+        format_version: CURRENT_FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at: chrono::Utc::now().to_rfc3339(),
         recipes: snapshot.recipes,

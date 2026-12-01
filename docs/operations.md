@@ -118,6 +118,9 @@ and mounted data: `docker compose stop recipes`, then
 
 The scheduled readable-book backup is described in
 [release automation](release-automation.md); there is no borg integration.
+Maintainers changing the export manifest must follow the
+[format-change and host-helper rollout checklist](release-automation-recovery.md#maintainer-manifest-format-changes);
+application releases do not update the installed helper.
 
 ### Readable book export and import
 

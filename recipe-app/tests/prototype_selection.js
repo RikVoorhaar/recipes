@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-test("export waits asynchronously without navigating, and leaves selection usable", async () => {
+test("export posts to an independent tab without navigating the cookbook", () => {
   const handlers = {};
   const elements = {};
   for (const name of ["toggle", "all", "none", "export"]) {
@@ -26,31 +26,32 @@ test("export waits asynchronously without navigating, and leaves selection usabl
   const card = { querySelector: () => link, classList: { toggle() {} }, addEventListener() {} };
   link.addEventListener = () => {};
   const grid = { classList: { toggle() {} } };
-  let download;
+  let submitted;
+  let target;
+  const popup = { document: { body: {} } };
   const document = {
     querySelectorAll: () => [card],
     querySelector: selector => selector === ".browse-panel" ? { append() {} } : grid,
-    createElement: tag => tag === "section" ? controls : { click() { download = this; } },
+    body: { append() {} },
+    createElement: tag => tag === "section" ? controls : tag === "input" ? {} : {
+      append(input) { this.input = input; },
+      submit() { submitted = this; },
+      remove() {},
+    },
   };
-  let finish;
-  let requested;
-  const fetch = url => { requested = url; return new Promise(resolve => { finish = resolve; }); };
-  class MockURL extends URL {}
-  MockURL.createObjectURL = () => "blob:pdf";
-  MockURL.revokeObjectURL = () => {};
-  const window = { location: { href: "https://example.test/recipes" } };
+  const window = { location: { href: "https://example.test/recipes" }, open: (_, name) => { target = name; return popup; } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/prototype-selection.js"), "utf8"),
-    { document, window, URL: MockURL, URLSearchParams, fetch, setTimeout: () => {} });
+    { document, window, URL, Date });
   handlers.toggle();
   handlers.all();
-  const pending = handlers.export();
-  assert.match(requested, /selected=a/);
+  handlers.export();
+  assert.equal(submitted.method, "post");
+  assert.equal(submitted.action, "/recipes.pdf");
+  assert.equal(submitted.target, target);
+  assert.equal(submitted.input.name, "selected");
+  assert.equal(submitted.input.value, "a");
   assert.equal(window.location.href, "https://example.test/recipes");
-  assert.match(status.textContent, /keep using this page/);
+  assert.match(status.textContent, /separate tab/);
   handlers.none();
   assert.equal(count.textContent, "0 selected");
-  finish({ ok: true, blob: async () => ({}) });
-  await pending;
-  assert.equal(download.download, "recipes.pdf");
-  assert.equal(download.href, "blob:pdf");
 });

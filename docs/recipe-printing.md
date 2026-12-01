@@ -21,7 +21,8 @@ disposable and need not be backed up. Older release directories are not removed
 automatically; operators may delete the cache directory when reclaiming space.
 On a cache miss, an export renders the requested recipe immediately and stores
 the result. Background population and export preparation use blocking workers,
-not the async request threads, and share bounded PDF-rendering permits.
+not the async request threads. Foreground renders have two permits, while cache
+warming has its own single worker and does not occupy those permits.
 Release builds use their embedded `RELEASE_VERSION` (the release tag), not the
 commit hash. Local builds without it use the Cargo package version, currently
 `0.1.0`, so the cache normally survives rebuilds and branch changes. While

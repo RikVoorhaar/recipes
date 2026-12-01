@@ -21,7 +21,6 @@ const exportButton = controls.querySelector("[data-export]");
 const exportStatus = controls.querySelector("[data-export-status]");
 const selected = new Set();
 let active = false;
-let exporting = false;
 
 function update() {
   for (const card of cards) {
@@ -37,7 +36,7 @@ function update() {
     }
   }
   count.textContent = `${selected.size} selected`;
-  exportButton.disabled = selected.size === 0 || exporting;
+  exportButton.disabled = selected.size === 0;
 }
 
 for (const card of cards) {
@@ -73,26 +72,27 @@ controls.querySelector("[data-select-none]").addEventListener("click", () => {
   selected.clear();
   update();
 });
-exportButton.addEventListener("click", async () => {
-  const query = new URLSearchParams({ selected: [...selected].join(",") });
-  exporting = true;
-  exportStatus.textContent = "Preparing PDF… You can keep using this page.";
-  update();
-  try {
-    const response = await fetch(`/recipes.pdf?${query}`);
-    if (!response.ok) throw new Error("Could not prepare PDF");
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "recipes.pdf";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    exportStatus.textContent = "PDF downloaded.";
-  } catch (error) {
-    exportStatus.textContent = "Could not prepare PDF. Please try again.";
-  } finally {
-    exporting = false;
-    update();
+exportButton.addEventListener("click", () => {
+  // A separate browsing context survives navigation away from the cookbook.
+  const target = `recipe-pdf-${Date.now()}`;
+  const downloadWindow = window.open("about:blank", target);
+  if (!downloadWindow) {
+    exportStatus.textContent = "Please allow pop-ups to export recipes.";
+    return;
   }
+  downloadWindow.document.title = "Preparing recipe PDF";
+  downloadWindow.document.body.textContent = "Preparing your PDF. You can close this tab after the download starts.";
+  const form = document.createElement("form");
+  form.method = "post";
+  form.action = "/recipes.pdf";
+  form.target = target;
+  form.hidden = true;
+  const input = document.createElement("input");
+  input.name = "selected";
+  input.value = [...selected].join(",");
+  form.append(input);
+  document.body.append(form);
+  form.submit();
+  form.remove();
+  exportStatus.textContent = "Preparing PDF in a separate tab.";
 });

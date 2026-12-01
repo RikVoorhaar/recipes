@@ -136,6 +136,8 @@ pub(super) struct PdfCache {
     directory: Option<PathBuf>,
 }
 
+const CACHE_CHECKSUM_MARKER: &[u8] = b"\n% recipe-pdf-sha256:";
+
 impl PdfCache {
     pub fn new(root: Option<PathBuf>, version: &str) -> Self {
         let version_key = format!("{:x}", Sha256::digest(version.as_bytes()));
@@ -156,13 +158,23 @@ impl PdfCache {
         if let Some(bytes) = self.memory.lock().unwrap().get(revision).cloned() {
             return Some(bytes);
         }
-        let bytes = std::fs::read(self.path(revision)?).ok()?;
+        let cached = std::fs::read(self.path(revision)?).ok()?;
+        let suffix_len = CACHE_CHECKSUM_MARKER.len() + 64 + 1;
+        let split = cached.len().checked_sub(suffix_len)?;
+        let (bytes, suffix) = cached.split_at(split);
+        if !suffix.starts_with(CACHE_CHECKSUM_MARKER)
+            || suffix.last() != Some(&b'\n')
+            || suffix[CACHE_CHECKSUM_MARKER.len()..suffix.len() - 1]
+                != format!("{:x}", Sha256::digest(bytes)).as_bytes()[..]
+        {
+            return None;
+        }
         // A partial or damaged cache file is a miss, never a broken download.
-        let document = lopdf::Document::load_mem(&bytes).ok()?;
+        let document = lopdf::Document::load_mem(bytes).ok()?;
         if document.get_pages().len() != 1 {
             return None;
         }
-        Some(self.remember(revision, Arc::new(bytes)))
+        Some(self.remember(revision, Arc::new(bytes.to_vec())))
     }
 
     fn remember(&self, revision: &str, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
@@ -181,6 +193,8 @@ impl PdfCache {
         std::fs::create_dir_all(directory)?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
         temporary.write_all(bytes)?;
+        temporary.write_all(CACHE_CHECKSUM_MARKER)?;
+        writeln!(temporary, "{:x}", Sha256::digest(bytes))?;
         temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
@@ -246,6 +260,19 @@ mod cache_tests {
         assert!(cache.get("revision-1").is_none());
         cache.store("revision-1", &sample_pdf()).unwrap();
         assert!(cache.get("revision-1").is_some());
+    }
+
+    #[test]
+    fn parseable_but_modified_pdf_is_a_cache_miss() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(Some(root.path().to_path_buf()), "v1.2.3");
+        cache.store("revision-1", &sample_pdf()).unwrap();
+        let path = cache.path("revision-1").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // The PDF header remains parseable, but its stored checksum no longer matches.
+        bytes[7] = b'6';
+        std::fs::write(path, bytes).unwrap();
+        assert!(cache.get("revision-1").is_none());
     }
 }
 

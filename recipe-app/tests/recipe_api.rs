@@ -1493,13 +1493,19 @@ async fn prototype_selected_pdfs_are_stitched_in_title_order() {
         json!({"title":"Excluded","servings":2,"body":"Cook @water{1}."}),
     )
     .await;
-    let url = format!(
-        "/recipes.pdf?selected={},{}",
+    let selected = format!(
+        "{},{}",
         zebra["recipe"]["id"].as_str().unwrap(),
         apple["recipe"]["id"].as_str().unwrap()
     );
     for _ in 0..2 {
-        let response = app.get(&url).await;
+        let response = app
+            .client()
+            .post(app.url("/recipes.pdf"))
+            .form(&[("selected", &selected)])
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         let bytes = response.bytes().await.unwrap();
         let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();

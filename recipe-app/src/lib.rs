@@ -22,7 +22,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Form, Json, Router,
 };
 use cooklang::CooklangParser;
 use cover::Generator;
@@ -51,6 +51,7 @@ pub(crate) struct RecipeService {
     token_activity: Arc<TokenActivity>,
     prototype_pdf_cache: Arc<pdf::PdfCache>,
     prototype_pdf_warming: Arc<tokio::sync::Semaphore>,
+    prototype_pdf_warmed_revision_set: Arc<Mutex<Option<String>>>,
 }
 
 struct TokenActivity {
@@ -80,6 +81,7 @@ impl RecipeService {
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
             prototype_pdf_warming: Arc::new(tokio::sync::Semaphore::new(1)),
+            prototype_pdf_warmed_revision_set: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -183,7 +185,10 @@ fn app_router(
         .route("/health", get(health))
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
-        .route("/recipes.pdf", get(public_collection_pdf))
+        .route(
+            "/recipes.pdf",
+            get(public_collection_pdf).post(public_selected_pdf),
+        )
         .route("/ingredients", get(public_ingredients))
         .route("/assets/site.css", get(public_stylesheet))
         .route("/assets/recipe-sort.js", get(public_recipe_sort))
@@ -1336,9 +1341,23 @@ struct PrototypePdfSelection {
     selected: Option<String>,
 }
 
-async fn public_collection_pdf(
+async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
+    collection_pdf(state, PrototypePdfSelection::default()).await
+}
+
+async fn public_selected_pdf(
     State(state): State<RecipeService>,
-    Query(selection): Query<PrototypePdfSelection>,
+    Form(selection): Form<PrototypePdfSelection>,
+) -> Result<Response, ApiError> {
+    if selection.selected.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError::new("invalid_request", "Select recipes to print"));
+    }
+    collection_pdf(state, selection).await
+}
+
+async fn collection_pdf(
+    state: RecipeService,
+    selection: PrototypePdfSelection,
 ) -> Result<Response, ApiError> {
     let permit = pdf_permit().await?;
     let recipes: Vec<_> = public_rows(&state, false)
@@ -1418,9 +1437,17 @@ async fn prototype_cached_pdf(state: &RecipeService, revision: &str) -> Option<A
         .flatten()
 }
 
-// Warm default-serving PDFs in the background when the cookbook is opened.
-// One recipe at a time shares the same bounded render permits as requests.
-fn prototype_warm_pdfs(state: RecipeService) {
+// A single background worker is separate from the two foreground PDF permits.
+fn prototype_warm_pdfs(state: RecipeService, revision_set: String) {
+    if state
+        .prototype_pdf_warmed_revision_set
+        .lock()
+        .unwrap()
+        .as_ref()
+        == Some(&revision_set)
+    {
+        return;
+    }
     let Ok(warming) = state.prototype_pdf_warming.clone().try_acquire_owned() else {
         return;
     };
@@ -1434,12 +1461,8 @@ fn prototype_warm_pdfs(state: RecipeService) {
             if prototype_cached_pdf(&state, &row.id).await.is_some() {
                 continue;
             }
-            let Ok(permit) = pdf_permit().await else {
-                return;
-            };
             let state = state.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
                 // Check again after waiting for a worker: an export may have
                 // filled the entry while this task was queued.
                 if state.prototype_pdf_cache.get(&row.id).is_some() {
@@ -1453,6 +1476,7 @@ fn prototype_warm_pdfs(state: RecipeService) {
             })
             .await;
         }
+        *state.prototype_pdf_warmed_revision_set.lock().unwrap() = Some(revision_set);
     });
 }
 
@@ -1737,9 +1761,12 @@ async fn public_index(
     State(state): State<RecipeService>,
     Query(query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    prototype_warm_pdfs(state.clone());
     let newest = query.sort.as_deref() == Some("added");
     let rows = public_rows(&state, newest).await?;
+    let mut revision_ids: Vec<_> = rows.iter().map(|row| row.revision.id.as_str()).collect();
+    revision_ids.sort_unstable();
+    let revision_set = format!("{:x}", Sha256::digest(revision_ids.join("\0").as_bytes()));
+    prototype_warm_pdfs(state.clone(), revision_set);
     let q = query.q.as_deref().unwrap_or("").trim();
     let filter = q.to_lowercase();
     let tag = query

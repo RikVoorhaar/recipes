@@ -10,6 +10,60 @@ const CONFIGURED_TOKEN: &str = "configured-token-secret-sentinel";
 const SECOND_CONFIGURED_TOKEN: &str = "second-configured-token-secret-sentinel";
 const AUTHORIZATION_SENTINEL: &str = "authorization-header-secret-sentinel";
 
+#[test]
+fn clear_pdf_cache_is_scoped_idempotent_and_does_not_create_database() {
+    let directory = TempDir::new().unwrap();
+    let content = directory.path().join("content");
+    let cache = content.join(".cache/recipe-pdf/version");
+    let other = content.join(".cache/other");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(cache.join("recipe.pdf"), b"cache").unwrap();
+    std::fs::write(other.join("keep"), b"keep").unwrap();
+    std::fs::write(content.join("image"), b"image").unwrap();
+    let database = directory.path().join("db.sqlite");
+    let clear = || {
+        Command::new(env!("CARGO_BIN_EXE_recipe-app"))
+            .arg("clear-pdf-cache")
+            .env_clear()
+            .env("APP_CONFIG_FILE", directory.path().join("missing.toml"))
+            .env("APP__DATABASE_PATH", &database)
+            .env("APP__CONTENT_DIR", &content)
+            .output()
+            .unwrap()
+    };
+    assert!(clear().status.success());
+    assert!(!content.join(".cache/recipe-pdf").exists());
+    assert_eq!(std::fs::read(other.join("keep")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(content.join("image")).unwrap(), b"image");
+    assert!(!database.exists());
+    assert!(clear().status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_pdf_cache_rejects_symlinked_cache_parent() {
+    let directory = TempDir::new().unwrap();
+    let content = directory.path().join("content");
+    let other = directory.path().join("other");
+    std::fs::create_dir_all(&content).unwrap();
+    std::fs::create_dir_all(other.join("recipe-pdf")).unwrap();
+    std::fs::write(other.join("recipe-pdf/keep"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&other, content.join(".cache")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_recipe-app"))
+        .arg("clear-pdf-cache")
+        .env_clear()
+        .env("APP_CONFIG_FILE", directory.path().join("missing.toml"))
+        .env("APP__CONTENT_DIR", &content)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read(other.join("recipe-pdf/keep")).unwrap(),
+        b"keep"
+    );
+}
+
 #[tokio::test]
 async fn healthcheck_probes_server_without_creating_data() {
     let directory = TempDir::new().unwrap();

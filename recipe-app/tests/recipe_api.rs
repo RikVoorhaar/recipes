@@ -646,6 +646,16 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(!index.contains("card-kicker"));
     assert!(!index.contains("Hearth &amp; Table"));
     assert!(index.contains("href=\"/assets/site.css?v="));
+    let selection_script = app.get("/assets/recipe-selection.js").await;
+    assert_eq!(selection_script.status(), 200);
+    let selection_script = selection_script.text().await.unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        assert!(index.contains(&format!(
+            "/assets/recipe-selection.js?v={:x}",
+            Sha256::digest(selection_script.as_bytes())
+        )));
+    }
     assert!(!index.contains("<style"));
     assert!(index.contains("href=\"/ingredients\""));
     let css = app.get("/assets/site.css").await;
@@ -1058,6 +1068,16 @@ async fn unbreakable_ingredient_word_returns_fit_error() {
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "print_does_not_fit");
     assert!(error["message"].as_str().unwrap().contains("too wide"));
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["details"]["recipe_title"], "Very long ingredient");
 }
 
 #[tokio::test]
@@ -1077,6 +1097,16 @@ async fn exceptional_title_returns_a_clear_fit_error() {
     assert!(error["message"].as_str().unwrap().contains("title"));
     assert_eq!(error["details"]["minimum_title_font_size_pt"], 9);
     let response = app.get("/recipes.pdf").await;
+    assert_eq!(response.status(), 422);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["details"]["recipe_title"], title);
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 422);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["details"]["recipe_title"], title);
@@ -1301,7 +1331,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(app.get("/tags/soup").await.status().is_success());
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
-    assert!(browse.contains("href=\"/recipes.pdf\">Printable cookbook</a>"));
+    assert!(!browse.contains("Printable cookbook"));
     for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
         assert!(browse.contains(label));
     }
@@ -1473,6 +1503,125 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
         .unwrap();
     assert!(chicken.contains("2 recipes"));
     assert!(!chicken.contains(&format!("/recipes/{second_id}")));
+}
+
+#[tokio::test]
+async fn unicode_pdf_filename_is_shared_by_individual_and_selection() {
+    let app = support::TestApp::start().await;
+    let recipe = publish(
+        &app,
+        json!({"title":"Crème brûlée","servings":2,"body":"Cook @cream{1}."}),
+    )
+    .await;
+    let id = recipe["recipe"]["id"].as_str().unwrap();
+    let individual = app.get(&format!("/recipes/{id}.pdf")).await;
+    assert_eq!(individual.status(), 200);
+    let expected = "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf";
+    assert_eq!(individual.headers()["content-disposition"], expected);
+    let selected = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), 200);
+    assert_eq!(selected.headers()["content-disposition"], expected);
+}
+
+#[tokio::test]
+async fn selected_pdfs_are_stitched_in_title_order() {
+    let app = support::TestApp::start().await;
+    let zebra = publish(
+        &app,
+        json!({"title":"Zebra soup","servings":2,"body":"Cook @carrot{1}."}),
+    )
+    .await;
+    let apple = publish(
+        &app,
+        json!({"title":"Apple pie","servings":2,"body":"Bake @apple{1}."}),
+    )
+    .await;
+    publish(
+        &app,
+        json!({"title":"Excluded","servings":2,"body":"Cook @water{1}."}),
+    )
+    .await;
+    let selected = format!(
+        "{},{}",
+        zebra["recipe"]["id"].as_str().unwrap(),
+        apple["recipe"]["id"].as_str().unwrap()
+    );
+    let apple_id = apple["recipe"]["id"].as_str().unwrap();
+    let individual = app.get(&format!("/recipes/{apple_id}.pdf")).await;
+    assert_eq!(
+        individual.headers()["content-disposition"],
+        "attachment; filename=\"Apple pie.pdf\"; filename*=UTF-8''Apple%20pie.pdf"
+    );
+    let one = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", apple_id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        one.headers()["content-disposition"],
+        individual.headers()["content-disposition"]
+    );
+    for _ in 0..2 {
+        let response = app
+            .client()
+            .post(app.url("/recipes.pdf"))
+            .form(&[("selected", &selected)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"apple-pie-and-1-more.pdf\"; filename*=UTF-8''apple-pie-and-1-more.pdf"
+        );
+        let bytes = response.bytes().await.unwrap();
+        let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("Apple pie"));
+        assert!(pages[1].contains("Zebra soup"));
+    }
+    let mut many = vec![zebra["recipe"]["id"].as_str().unwrap().to_owned()];
+    many.extend((0..1000).map(|i| format!("rcp_missing_{i}")));
+    let response = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", many.join(","))])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"Zebra soup.pdf\"; filename*=UTF-8''Zebra%20soup.pdf"
+    );
+    let collection = app.get("/recipes.pdf").await;
+    assert_eq!(
+        collection.headers()["content-disposition"],
+        "attachment; filename=\"apple-pie-and-2-more.pdf\"; filename*=UTF-8''apple-pie-and-2-more.pdf"
+    );
+}
+
+#[tokio::test]
+async fn selected_pdf_rejects_invalid_and_oversized_selections() {
+    let app = support::TestApp::start().await;
+    for selected in ["rcp_one,,rcp_two".to_owned(), "x".repeat(1_048_577)] {
+        let response = app
+            .client()
+            .post(app.url("/recipes.pdf"))
+            .form(&[("selected", selected)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+    }
 }
 
 #[tokio::test]
@@ -1835,6 +1984,23 @@ async fn oversized_recipe_returns_structured_422_without_a_partial_pdf() {
     assert_eq!(
         collection_error["details"]["recipe_title"],
         "Impossible recipe"
+    );
+    let selected = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", &id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), 422);
+    let selected_error: Value = selected.json().await.unwrap();
+    assert_eq!(
+        selected_error["details"]["recipe_title"],
+        "Impossible recipe"
+    );
+    assert_eq!(
+        selected_error["details"]["page_count_at_minimum_font_size"],
+        collection_error["details"]["page_count_at_minimum_font_size"]
     );
 
     let validation = mcp::tool(

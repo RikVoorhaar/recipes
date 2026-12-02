@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -98,7 +99,9 @@ def deploy(digest):
 
 def main(args):
     global LOCK_FD
-    valid_deploy = len(args) == 2 and args[0] == "deploy-v2" and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])
+    valid_deploy = (len(args) == 3 and args[0] == "deploy-v2"
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])
+                    and re.fullmatch(r"[0-9a-f]{64}", args[2]))
     if args != ["check"] and not valid_deploy:
         raise ValueError("invalid operation")
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -110,8 +113,17 @@ def main(args):
                 pending = ROOT / "deploy-pending.json"
                 if pending.exists() or pending.is_symlink():
                     raise ValueError("unfinished deployment requires operator recovery")
-                print("Host ready")
+                token = secrets.token_hex(32)
+                atomic_write(ROOT / "deploy-generation", token + "\n")
+                print(token)
             else:
+                generation = ROOT / "deploy-generation"
+                if generation.is_symlink() or not generation.is_file():
+                    raise ValueError("missing deployment generation")
+                if not secrets.compare_digest(generation.read_text(), args[2] + "\n"):
+                    raise ValueError("stale deployment generation")
+                # Persist consumption before any deployment side effects, including pull.
+                atomic_write(generation, "")
                 deploy(args[1])
         finally:
             LOCK_FD = None

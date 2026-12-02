@@ -10,7 +10,7 @@ def main():
     if sys.argv != [sys.argv[0], "deploy"]:
         return 1
     command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
-    if command != "check" and not re.fullmatch(r"deploy-v2 sha256:[0-9a-f]{64}", command):
+    if command != "check" and not re.fullmatch(r"deploy-v2 sha256:[0-9a-f]{64} [0-9a-f]{64}", command):
         print("Rejected command", file=sys.stderr)
         return 1
     return subprocess.call(["/usr/bin/sudo", "-n", "/usr/local/libexec/recipes-ops", *command.split(" ")])

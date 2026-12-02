@@ -94,6 +94,7 @@ jobs:
             exit 1
           fi
       - name: Fence prior deployment
+        id: fence
         if: ${{ steps.mode.outputs.app == 'true' }}
         shell: bash
         env:
@@ -109,10 +110,12 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
-          if ! ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" check; then
+          if ! generation=$(ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" check); then
             echo '::error::Prior deployment has not completed cleanly; inspect host recovery state'
             exit 1
           fi
+          [[ "$generation" =~ ^[0-9a-f]{64}$ ]]
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.ci.outputs.commit }}
@@ -135,8 +138,13 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
-          if [ "$APP_BACKUP_ENABLED" = true ]; then command="deploy-v2"; else command="deploy"; fi
-          ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" "$command $DIGEST"
+          if [ "$APP_BACKUP_ENABLED" = true ]; then
+            [[ "$GENERATION" =~ ^[0-9a-f]{64}$ ]]
+            command="deploy-v2 $DIGEST $GENERATION"
+          else
+            command="deploy $DIGEST"
+          fi
+          ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" "$command"
         env:
           APP_BACKUP_ENABLED: ${{ steps.mode.outputs.app }}
           SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
@@ -144,3 +152,4 @@ jobs:
           HOST: ${{ vars.RECIPES_SSH_HOST }}
           USER: ${{ vars.RECIPES_SSH_USER }}
           DIGEST: ${{ needs.publish.outputs.digest }}
+          GENERATION: ${{ steps.fence.outputs.generation }}

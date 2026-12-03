@@ -1,4 +1,5 @@
 use recipe_app::{app_with_backup_token, database, storage::FileImageStorage};
+use sha2::{Digest, Sha256};
 use std::{io::Read, sync::Arc};
 
 #[tokio::test]
@@ -50,7 +51,17 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    let length = response.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let digest = response.headers()["x-backup-sha256"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let bytes = response.bytes().await.unwrap();
+    assert_eq!(length.parse::<usize>().unwrap(), bytes.len());
+    assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
     assert!(!bytes
         .windows(b"secret-token-hash".len())
         .any(|w| w == b"secret-token-hash"));
@@ -59,6 +70,12 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
         .any(|w| w == b"private-draft-content"));
     let archive_path = dir.path().join("archive.tar");
     std::fs::write(&archive_path, &bytes).unwrap();
+    let headers_path = dir.path().join("headers");
+    std::fs::write(
+        &headers_path,
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nX-Backup-Sha256: {digest}\r\n\r\n"),
+    )
+    .unwrap();
     let checkout = dir.path().join("checkout");
     std::fs::create_dir(&checkout).unwrap();
     let status = std::process::Command::new("python3")
@@ -68,6 +85,7 @@ async fn authenticated_backup_is_importable_and_excludes_tokens() {
         ))
         .arg(&checkout)
         .arg(&archive_path)
+        .arg(&headers_path)
         .status()
         .unwrap();
     assert!(status.success());

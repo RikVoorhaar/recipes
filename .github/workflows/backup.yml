@@ -64,7 +64,8 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_backup ~/.ssh/known_hosts
           ssh -F /dev/null -i ~/.ssh/id_backup -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" backup
-          if ! printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - > /dev/null; then
+          if ! status=$(printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - --output /dev/null --write-out '%{http_code}') ||
+             [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
             echo '::error::Backup succeeded, but the success monitor did not acknowledge the ping'
             exit 1
           fi

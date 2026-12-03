@@ -5,6 +5,7 @@ The index is deliberately independent of the app's manifest format. An existing
 unindexed tree is not adopted automatically: it may contain unrelated files.
 """
 import json
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -12,6 +13,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import re
 
 INDEX = ".backup-files.json"
 MAX_FILES = 10000
@@ -20,6 +22,41 @@ MAX_BYTES = 256 * 1024 * 1024
 
 def fail(message):
     raise ValueError(message)
+
+
+def verify_download(path, headers_path):
+    # curl's header dump may contain interim responses; only the final response
+    # describes the downloaded body. Reject ambiguous duplicate fields.
+    blocks = re.split(br"\r?\n\r?\n", Path(headers_path).read_bytes())
+    blocks = [block for block in blocks if block.strip()]
+    if not blocks:
+        fail("missing response headers")
+    lines = blocks[-1].splitlines()
+    if not re.fullmatch(br"HTTP/\S+ 2[0-9][0-9](?: .*)?", lines[0]):
+        fail("backup response was not successful")
+    fields = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if not sep:
+            fail("invalid response header")
+        name = name.strip().lower()
+        if name in (b"content-length", b"x-backup-sha256"):
+            if name in fields:
+                fail("duplicate integrity header")
+            fields[name] = value.strip()
+    length = fields.get(b"content-length", b"")
+    digest = fields.get(b"x-backup-sha256", b"")
+    if not re.fullmatch(br"[0-9]+", length) or not re.fullmatch(br"[0-9a-f]{64}", digest):
+        fail("missing or invalid integrity headers")
+    if int(length) > MAX_BYTES or Path(path).stat().st_size != int(length):
+        fail("archive length mismatch")
+    hasher = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    actual = hasher.hexdigest().encode()
+    if actual != digest:
+        fail("archive checksum mismatch")
 
 
 def path_name(name):
@@ -162,8 +199,9 @@ def apply(repo, archive):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3:
-            fail("usage: apply_book_archive.py CHECKOUT ARCHIVE")
+        if len(sys.argv) != 4:
+            fail("usage: apply_book_archive.py CHECKOUT ARCHIVE RESPONSE_HEADERS")
+        verify_download(sys.argv[2], sys.argv[3])
         apply(sys.argv[1], sys.argv[2])
     except (OSError, ValueError, tarfile.TarError) as error:
         print(f"archive application failed: {error}", file=sys.stderr)

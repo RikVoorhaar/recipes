@@ -49,16 +49,18 @@ runs:
         set -eu
         # Limit the file even when the response has no Content-Length.
         ulimit -f 262144
-        if ! printf 'header = "Authorization: Bearer %s"\n' "$BACKUP_TOKEN" |
+        if ! status=$(printf 'header = "Authorization: Bearer %s"\n' "$BACKUP_TOKEN" |
           curl --fail --silent --max-time 180 --max-filesize 268435456 \
-            --config - --output "$RUNNER_TEMP/recipes-book.tar" https://recipes.rikvoorhaar.com/backup; then
+            --config - --dump-header "$RUNNER_TEMP/recipes-book.headers" --write-out '%{http_code}' \
+            --output "$RUNNER_TEMP/recipes-book.tar" https://recipes.rikvoorhaar.com/backup) ||
+            [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
           echo '::error::Backup archive download failed'
           exit 1
         fi
     - name: Validate and apply backup archive
       shell: bash
       run: |
-        if ! python3 scripts/apply_book_archive.py backup-data "$RUNNER_TEMP/recipes-book.tar"; then
+        if ! python3 scripts/apply_book_archive.py backup-data "$RUNNER_TEMP/recipes-book.tar" "$RUNNER_TEMP/recipes-book.headers"; then
           echo '::error::Backup archive validation or application failed'
           exit 1
         fi
@@ -75,7 +77,8 @@ runs:
       env:
         MONITOR_URL: ${{ inputs.monitor-url }}
       run: |
-        if ! printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - >/dev/null; then
+        if ! status=$(printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - --output /dev/null --write-out '%{http_code}') ||
+           [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
           echo '::error::Backup succeeded, but the success monitor did not acknowledge the ping'
           exit 1
         fi

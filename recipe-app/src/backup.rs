@@ -174,11 +174,15 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
     });
     match tokio::time::timeout(std::time::Duration::from_secs(120), task).await {
         Ok(Ok(Ok((bytes, permit)))) => {
+            let length = bytes.len().to_string();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
             let body = guarded_body(bytes, permit, std::time::Duration::from_secs(120));
             (
                 [
-                    (header::CONTENT_TYPE, "application/x-tar"),
-                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CONTENT_TYPE, "application/x-tar".to_owned()),
+                    (header::CACHE_CONTROL, "no-store".to_owned()),
+                    (header::CONTENT_LENGTH, length),
+                    (header::HeaderName::from_static("x-backup-sha256"), digest),
                 ],
                 body,
             )

@@ -99,7 +99,7 @@ async fn missing_saved_provenance_fails_instead_of_changing_identity() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','@salt{1%g}')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00Z','cook','Soup','',1,'[]','@salt{1%g}')")
         .execute(&pool).await.unwrap();
     let result = book_snapshot::capture(
         &pool,
@@ -120,7 +120,7 @@ async fn malicious_recipe_ids_are_not_used_as_paths() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_../../escape','now','cook','../escape','',1,'[]','water')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES('rev','rcp_../../escape','2026-01-01T00:00:00Z','cook','../escape','',1,'[]','water')")
         .execute(&pool).await.unwrap();
     assert!(book_snapshot::capture(
         &pool,
@@ -141,7 +141,7 @@ async fn published_draft_cover_is_exported_only_after_private_guard_is_removed()
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','water','dimg_cover')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00Z','cook','Soup','',1,'[]','water','dimg_cover')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES('dimg_cover')")
         .execute(&pool)
@@ -183,7 +183,7 @@ async fn snapshot_keeps_one_read_view_during_a_live_write() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','now','cook','Soup','',1,'[]','@salt{1%g}','img_public')")
+    sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref) VALUES('rev','rcp_1234567890','2026-01-01T00:00:00Z','cook','Soup','',1,'[]','@salt{1%g}','img_public')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO ingredient_resolution_provenance VALUES('rev',0,'salt','ing_salt')")
         .execute(&pool)

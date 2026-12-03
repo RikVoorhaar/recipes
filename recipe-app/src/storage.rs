@@ -14,6 +14,10 @@ pub trait ImageStorage: Send + Sync {
     fn exists(&self, key: &str) -> io::Result<bool>;
     /// Only maintenance tooling may call this; recipe writes never delete assets.
     fn delete(&self, key: &str) -> io::Result<()>;
+    /// Optional location for disposable derived files, separate from image keys.
+    fn derived_cache_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -42,6 +46,10 @@ impl FileImageStorage {
 }
 
 impl ImageStorage for FileImageStorage {
+    fn derived_cache_dir(&self) -> Option<PathBuf> {
+        Some(self.root.join(".cache"))
+    }
+
     fn put(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         let path = self.path(key)?;

@@ -30,6 +30,8 @@ struct Recipe {
     #[diesel(sql_type = Text)]
     updated_at: String,
     #[diesel(sql_type = Text)]
+    added_at: String,
+    #[diesel(sql_type = Text)]
     author: String,
     #[diesel(sql_type = Text)]
     title: String,
@@ -128,6 +130,8 @@ struct FrontMatter<'a> {
     notes: &'a Option<String>,
     image: Option<String>,
     image_ref: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added_at: Option<&'a str>,
     updated_at: &'a str,
     author: &'a str,
     ingredient_links: Vec<Link>,
@@ -198,17 +202,32 @@ fn insert(
 /// the named fields above. `diesel_export` holds a reader permit and opens the
 /// connection read-only, so exports are bounded like other reads.
 pub async fn capture(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
-    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref(), false)).await
+    capture_for_format(pool, images, true).await
 }
 
 /// Resource-limited variant used by the network backup endpoint.
 pub async fn capture_bounded(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
-    database::diesel_export(pool, move |conn| capture_rows(conn, images.as_ref(), true)).await
+    database::diesel_export(pool, move |conn| {
+        capture_rows(conn, images.as_ref(), true, true)
+    })
+    .await
+}
+
+pub(crate) async fn capture_for_format(
+    pool: &SqlitePool,
+    images: Arc<dyn ImageStorage>,
+    include_added: bool,
+) -> Result<Snapshot> {
+    database::diesel_export(pool, move |conn| {
+        capture_rows(conn, images.as_ref(), include_added, false)
+    })
+    .await
 }
 
 fn capture_rows(
     conn: &mut diesel::SqliteConnection,
     images: &dyn ImageStorage,
+    include_added: bool,
     bounded: bool,
 ) -> Result<Snapshot> {
     conn.transaction(|conn| {
@@ -226,7 +245,7 @@ fn capture_rows(
             }
             for (table, columns) in [
                 ("recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id AND v.recipe_id=r.id",
-                 "r.id r.current_revision_id v.created_at v.author_label v.title v.description v.tags v.defining_ingredients v.source_url v.reference_json v.notes v.body v.image_ref"),
+                 "r.id r.current_revision_id r.added_at v.created_at v.author_label v.title v.description v.tags v.defining_ingredients v.source_url v.reference_json v.notes v.body v.image_ref"),
                 ("ingredients", "id name normalized_name redirect_to"),
                 ("ingredient_aliases", "normalized_alias alias ingredient_id"),
                 ("ingredient_resolution_provenance", "normalized_wording ingredient_id"),
@@ -240,10 +259,19 @@ fn capture_rows(
                     return Err(invalid("book row bytes exceed resource limit"));
                 }
             }
+            let fallback_bytes: Count = diesel::sql_query(
+                "SELECT COALESCE(SUM(COALESCE(length(CAST((\
+                 SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id\
+                 ) AS BLOB)),0)),0) AS count FROM recipes r WHERE r.added_at IS NULL",
+            )
+            .get_result(conn)?;
+            if fallback_bytes.count > 64 * 1024 * 1024 {
+                return Err(invalid("book row bytes exceed resource limit"));
+            }
         }
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
-             v.created_at AS updated_at, v.author_label AS author, v.title, v.description, \
+             v.created_at AS updated_at, COALESCE(r.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id)) AS added_at, v.author_label AS author, v.title, v.description, \
              v.servings, v.tags, v.defining_ingredients, v.source_url, v.reference_json, v.notes, v.body, v.image_ref \
              FROM recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id \
              AND v.recipe_id=r.id ORDER BY r.id",
@@ -354,6 +382,11 @@ fn capture_rows(
                     });
                 }
             }
+            let added_at = if include_added {
+                Some(crate::book_archive::publication_time(&recipe.added_at)?)
+            } else {
+                None
+            };
             let front = FrontMatter {
                 id: &recipe.id,
                 title: &recipe.title,
@@ -366,6 +399,7 @@ fn capture_rows(
                 notes: &recipe.notes,
                 image,
                 image_ref: &recipe.image_ref,
+                added_at: added_at.as_deref(),
                 updated_at: &recipe.updated_at,
                 author: &recipe.author,
                 ingredient_links: links,

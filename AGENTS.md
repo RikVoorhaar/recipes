@@ -16,6 +16,20 @@ data in the name of cleanup.
 
 Do not push directly to `main`. Push a branch and open a pull request.
 
+# Worktree preview data
+
+For a new worktree, pull the latest backup from the private
+`RikVoorhaar/recipes-data` repository and import `book/current` into an isolated
+database and content directory before previewing the app. Never overwrite the
+backup or live data; follow the readable-book import instructions in
+`docs/operations.md`.
+
+# PDF development
+
+Recipe PDFs are cached across restarts. When changing PDF rendering, stop the
+app and run `make clear-pdf-cache` with the same content-directory settings,
+then restart it. See `docs/recipe-printing.md` for cache versioning and details.
+
 # Database schema changes
 
 Before changing the database schema, follow the

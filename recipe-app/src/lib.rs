@@ -23,7 +23,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Form, Json, Router,
 };
 use cooklang::CooklangParser;
 use cover::Generator;
@@ -52,6 +52,12 @@ pub(crate) struct RecipeService {
     token_activity: Arc<TokenActivity>,
     backup_token_hash: Option<[u8; 32]>,
     backup_permit: Arc<tokio::sync::Semaphore>,
+    pdf_cache: Arc<pdf::PdfCache>,
+    pdf_warming: Arc<tokio::sync::Semaphore>,
+    pdf_pending: Arc<Mutex<Option<String>>>,
+    pdf_warmed_revision_set: Arc<Mutex<Option<String>>>,
+    pdf_retry_after: Arc<Mutex<Option<(String, Instant)>>>,
+    pdf_unrenderable: Arc<Mutex<HashSet<String>>>,
 }
 
 struct TokenActivity {
@@ -68,6 +74,10 @@ impl RecipeService {
         Self {
             pool,
             parser: Arc::new(CooklangParser::extended()),
+            pdf_cache: Arc::new(pdf::PdfCache::new(
+                images.derived_cache_dir(),
+                option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            )),
             images,
             cover_generator,
             mcp_allowed_origins: Arc::new(Vec::new()),
@@ -78,6 +88,11 @@ impl RecipeService {
                 last_attempt: Mutex::new(HashMap::new()),
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
+            pdf_warming: Arc::new(tokio::sync::Semaphore::new(1)),
+            pdf_pending: Arc::new(Mutex::new(None)),
+            pdf_warmed_revision_set: Arc::new(Mutex::new(None)),
+            pdf_retry_after: Arc::new(Mutex::new(None)),
+            pdf_unrenderable: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -208,8 +223,14 @@ fn app_router(
         )
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
+        .route(
+            "/recipes.pdf",
+            get(public_collection_pdf).post(public_selected_pdf),
+        )
         .route("/ingredients", get(public_ingredients))
         .route("/assets/site.css", get(public_stylesheet))
+        .route("/assets/recipe-sort.js", get(public_recipe_sort))
+        .route("/assets/recipe-selection.js", get(public_recipe_selection))
         .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
@@ -961,6 +982,10 @@ struct ScaledRecipe {
     tags: Vec<String>,
     image: Option<ImageReference>,
     ingredients: Vec<ScaledIngredient>,
+    #[serde(skip)]
+    gather_ingredients: Vec<recipe_web::GatherIngredient>,
+    #[serde(skip)]
+    print_method: Vec<recipe_web::PrintStep>,
     #[serde(serialize_with = "serialize_instruction_text")]
     instructions: Vec<Vec<InstructionPart>>,
     notes: Option<String>,
@@ -1050,44 +1075,45 @@ fn scaled_view_with<T>(
         .collect();
     // Cooklang parses a leading declaration block as a step; omit only one
     // verified against standalone source lines.
-    let instructions = method_content(&recipe, !declaration_notes.is_empty())
-        .map(|(_, content)| match content {
-            cooklang::Content::Step(step) => step
-                .items
-                .iter()
-                .map(|item| match item {
-                    cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
-                    cooklang::Item::Ingredient { index } => {
-                        let ingredient = &recipe.ingredients[*index];
-                        let name = ingredient.display_name().into_owned();
-                        if ingredient.modifiers().is_optional() {
-                            InstructionPart::OptionalIngredient(name)
-                        } else {
-                            InstructionPart::Ingredient(name)
-                        }
-                    }
-                    cooklang::Item::Cookware { index } => {
-                        InstructionPart::Text(recipe.cookware[*index].name.clone())
-                    }
-                    cooklang::Item::Timer { index } => {
-                        let timer = &recipe.timers[*index];
-                        InstructionPart::Text(match (&timer.name, &timer.quantity) {
-                            (Some(name), Some(quantity)) => {
-                                format!("{name} ({})", format_quantity(quantity))
+    let instructions: Vec<Vec<InstructionPart>> =
+        method_content(&recipe, !declaration_notes.is_empty())
+            .map(|(_, content)| match content {
+                cooklang::Content::Step(step) => step
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
+                        cooklang::Item::Ingredient { index } => {
+                            let ingredient = &recipe.ingredients[*index];
+                            let name = ingredient.display_name().into_owned();
+                            if ingredient.modifiers().is_optional() {
+                                InstructionPart::OptionalIngredient(name)
+                            } else {
+                                InstructionPart::Ingredient(name)
                             }
-                            (Some(name), None) => name.clone(),
-                            (None, Some(quantity)) => format_quantity(quantity),
-                            (None, None) => String::new(),
-                        })
-                    }
-                    cooklang::Item::InlineQuantity { index } => {
-                        InstructionPart::Text(format_quantity(&recipe.inline_quantities[*index]))
-                    }
-                })
-                .collect(),
-            cooklang::Content::Text(value) => vec![InstructionPart::Text(value.clone())],
-        })
-        .collect();
+                        }
+                        cooklang::Item::Cookware { index } => {
+                            InstructionPart::Text(recipe.cookware[*index].name.clone())
+                        }
+                        cooklang::Item::Timer { index } => {
+                            let timer = &recipe.timers[*index];
+                            InstructionPart::Text(match (&timer.name, &timer.quantity) {
+                                (Some(name), Some(quantity)) => {
+                                    format!("{name} ({})", format_quantity(quantity))
+                                }
+                                (Some(name), None) => name.clone(),
+                                (None, Some(quantity)) => format_quantity(quantity),
+                                (None, None) => String::new(),
+                            })
+                        }
+                        cooklang::Item::InlineQuantity { index } => InstructionPart::Text(
+                            format_quantity(&recipe.inline_quantities[*index]),
+                        ),
+                    })
+                    .collect(),
+                cooklang::Content::Text(value) => vec![InstructionPart::Text(value.clone())],
+            })
+            .collect();
     let view = ScaledRecipe {
         id: row.recipe_id.clone(),
         title: row.title.clone(),
@@ -1100,6 +1126,12 @@ fn scaled_view_with<T>(
             r#ref: reference,
         }),
         ingredients,
+        gather_ingredients: recipe_web::gather(
+            &recipe,
+            &declaration_notes,
+            state.parser.converter(),
+        ),
+        print_method: recipe_web::print_method(&recipe, &declaration_notes, &instructions),
         instructions,
         notes: row.notes.clone(),
         source_url: row.source_url.clone(),
@@ -1254,40 +1286,780 @@ fn format_quantity_number(number: &cooklang::quantity::Number) -> String {
     }
 }
 
+fn pdf_workers() -> &'static Arc<tokio::sync::Semaphore> {
+    static PDF_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PDF_WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
+async fn pdf_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    pdf_workers()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(internal_error)
+}
+
+// Start background work only when both slots are free, retaining one for
+// foreground requests. Never queue warming ahead of waiting requests.
+fn background_pdf_permit(
+    workers: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let mut permits = workers.clone().try_acquire_many_owned(2).ok()?;
+    drop(permits.split(1));
+    Some(permits)
+}
+
+#[cfg(test)]
+fn pdf_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pdf_workers_are_bounded_and_permits_released() {
+    let _guard = pdf_test_lock().lock().await;
+    let first = pdf_permit().await.unwrap();
+    let second = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    drop(first);
+    let third = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((second, third));
+
+    // Cancelling the request must not release a permit while its blocking
+    // render continues in the background.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let request = tokio::spawn(async move {
+        let permit = pdf_permit().await.unwrap();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = started_tx.send(());
+            let _ = finish_rx.recv();
+        })
+        .await;
+    });
+    started_rx.await.unwrap();
+    request.abort();
+    let other = pdf_permit().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), pdf_permit())
+            .await
+            .is_err()
+    );
+    finish_tx.send(()).unwrap();
+    let released = tokio::time::timeout(std::time::Duration::from_secs(1), pdf_permit())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((other, released));
+}
+
 async fn render_pdf_response(
     state: &RecipeService,
     view: ScaledRecipe,
 ) -> Result<Response, ApiError> {
+    let disposition = single_pdf_disposition(&view.title);
+    let permit = pdf_permit().await?;
     let image = match &view.image {
         Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
         None => None,
     };
-    let rendered = tokio::task::spawn_blocking(move || pdf::render(&view, image.as_deref()))
-        .await
-        .map_err(internal_error)?
-        .map_err(render_error)?;
+    let rendered = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&view, image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(render_error)?;
     let mut response = rendered.bytes.into_response();
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/pdf"),
     );
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"recipe.pdf\""),
-    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_DISPOSITION, disposition);
     Ok(response)
+}
+
+fn single_pdf_disposition(title: &str) -> HeaderValue {
+    // Keep filenames safe on common filesystems, and never put user input
+    // directly into a quoted HTTP header value.
+    let mut name = String::new();
+    for ch in title.chars() {
+        let ch = if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            '_'
+        } else {
+            ch
+        };
+        if name.len() + ch.len_utf8() > 120 {
+            break;
+        }
+        name.push(ch);
+    }
+    let name = name.trim().trim_matches('.').trim();
+    let name = if name.is_empty() { "recipe" } else { name };
+    // Windows treats these device names as reserved even with an extension.
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    let name = if reserved {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    };
+    let fallback: String = name
+        .chars()
+        .map(|ch| if ch.is_ascii() && ch != '%' { ch } else { '_' })
+        .collect();
+    let filename = format!("{name}.pdf");
+    let mut encoded = String::new();
+    for byte in filename.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}.pdf\"; filename*=UTF-8''{encoded}"
+    ))
+    .expect("sanitized PDF filename is a valid header")
+}
+
+fn collection_pdf_disposition(recipes: &[RevisionRow]) -> HeaderValue {
+    if recipes.len() == 1 {
+        return single_pdf_disposition(&recipes[0].title);
+    }
+    // Leave room for the count suffix, even for unusually long titles.
+    let mut title = String::new();
+    for ch in recipes[0].title.chars().flat_map(char::to_lowercase) {
+        let ch = if ch.is_whitespace() { '-' } else { ch };
+        if title.len() + ch.len_utf8() > 80 {
+            break;
+        }
+        title.push(ch);
+    }
+    single_pdf_disposition(&format!(
+        "{}-and-{}-more",
+        title.trim_matches('-'),
+        recipes.len() - 1
+    ))
+}
+
+#[test]
+fn single_pdf_filenames_are_safe_and_support_unicode() {
+    assert_eq!(
+        single_pdf_disposition("Crème brûlée").to_str().unwrap(),
+        "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf"
+    );
+    assert_eq!(
+        single_pdf_disposition("../a\\b\"\r\n%2F").to_str().unwrap(),
+        "attachment; filename=\"_a_b____2F.pdf\"; filename*=UTF-8''_a_b___%252F.pdf"
+    );
+    assert_eq!(
+        single_pdf_disposition("...").to_str().unwrap(),
+        "attachment; filename=\"recipe.pdf\"; filename*=UTF-8''recipe.pdf"
+    );
+    assert!(single_pdf_disposition("CON")
+        .to_str()
+        .unwrap()
+        .contains("\"_CON.pdf\""));
+    assert!(
+        single_pdf_disposition(&"é".repeat(200))
+            .to_str()
+            .unwrap()
+            .len()
+            < 600
+    );
+}
+
+#[derive(Deserialize, Default)]
+struct PdfSelection {
+    selected: Option<String>,
+}
+
+const MAX_SELECTED_PDF_BYTES: usize = 1024 * 1024;
+
+fn parse_pdf_selection(selected: &str) -> Result<HashSet<&str>, ApiError> {
+    let invalid = || ApiError::new("invalid_request", "Invalid recipe selection");
+    if selected.is_empty() || selected.len() > MAX_SELECTED_PDF_BYTES {
+        return Err(invalid());
+    }
+    let mut ids = HashSet::new();
+    for id in selected.split(',') {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(invalid());
+        }
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
+async fn public_collection_pdf(State(state): State<RecipeService>) -> Result<Response, ApiError> {
+    collection_pdf(state, PdfSelection::default()).await
+}
+
+async fn public_selected_pdf(
+    State(state): State<RecipeService>,
+    Form(selection): Form<PdfSelection>,
+) -> Result<Response, ApiError> {
+    if selection.selected.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError::new("invalid_request", "Select recipes to print"));
+    }
+    collection_pdf(state, selection).await
+}
+
+async fn collection_pdf(
+    state: RecipeService,
+    selection: PdfSelection,
+) -> Result<Response, ApiError> {
+    let selected_ids = selection
+        .selected
+        .as_deref()
+        .map(parse_pdf_selection)
+        .transpose()?;
+    let permit = pdf_permit().await?;
+    let recipes: Vec<_> = public_rows(&state, false)
+        .await?
+        .into_iter()
+        .map(|public| public.revision)
+        .filter(|row| {
+            selected_ids
+                .as_ref()
+                .is_none_or(|selected| selected.contains(row.recipe_id.as_str()))
+        })
+        .collect();
+    if recipes.is_empty() {
+        return Err(ApiError::new("not_found", "No recipes to print"));
+    }
+    let selected = selection.selected.is_some();
+    let disposition = collection_pdf_disposition(&recipes);
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let _permit = permit;
+        if selected {
+            let mut pages = Vec::new();
+            let mut input_size = 0;
+            for row in recipes {
+                let page = match state.pdf_cache.get(&row.id) {
+                    Some(bytes) => bytes,
+                    None => {
+                        let (view, image) = pdf_input(&state, &row)?;
+                        state
+                            .pdf_cache
+                            .render(&row.id, &view, image.as_deref())
+                            .map_err(|error| render_error(error.with_recipe_title(&view.title)))?
+                    }
+                };
+                input_size =
+                    pdf::add_stitch_input_size(input_size, page.len()).map_err(render_error)?;
+                pages.push(page);
+            }
+            pdf::stitch(&pages).map_err(render_error)
+        } else {
+            let recipes = recipes
+                .iter()
+                .map(|row| pdf_input(&state, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            pdf::render_collection(&recipes).map_err(render_error)
+        }
+    })
+    .await
+    .map_err(internal_error)??;
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_DISPOSITION, disposition);
+    Ok(response)
+}
+
+fn pdf_input(
+    state: &RecipeService,
+    row: &RevisionRow,
+) -> Result<(ScaledRecipe, Option<Vec<u8>>), ApiError> {
+    let view = scaled_view(state, row, row.servings as u32)?;
+    let image = view
+        .image
+        .as_ref()
+        .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
+        .transpose()?;
+    Ok((view, image))
+}
+
+async fn warm_cached_pdf(state: &RecipeService, revision: &str) -> Option<bool> {
+    let cache = state.pdf_cache.clone();
+    let revision = revision.to_owned();
+    tokio::task::spawn_blocking(move || cache.warm_cached(&revision))
+        .await
+        .ok()
+        .flatten()
+}
+
+// A single background worker shares the foreground PDF render budget.
+fn warm_pdfs(state: RecipeService, revision_set: String) {
+    let mut pending = state.pdf_pending.lock().unwrap();
+    let Ok(warming) = state.pdf_warming.clone().try_acquire_owned() else {
+        *pending = Some(revision_set);
+        return;
+    };
+    if !should_warm(&state, &revision_set) {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    tokio::spawn(async move {
+        let mut revision_set = revision_set;
+        loop {
+            warm_pass(&state, revision_set.clone()).await;
+            // Hold the pending lock while releasing the permit, so a request
+            // cannot be lost between the last check and the worker exiting.
+            let mut pending = state.pdf_pending.lock().unwrap();
+            match pending.take() {
+                Some(next) if next != revision_set && should_warm(&state, &next) => {
+                    revision_set = next;
+                }
+                _ => {
+                    drop(warming);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn should_warm(state: &RecipeService, revision_set: &str) -> bool {
+    if state
+        .pdf_warmed_revision_set
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|set| set == revision_set)
+    {
+        return false;
+    }
+    if state
+        .pdf_retry_after
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(set, until)| set == revision_set && Instant::now() < *until)
+    {
+        return false;
+    }
+    true
+}
+
+async fn warm_pass(state: &RecipeService, revision_set: String) {
+    let cache = state.pdf_cache.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || cache.storage_ready()).await,
+        Ok(true)
+    ) {
+        *state.pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
+        return;
+    }
+    let Ok(rows) = public_rows(state, false).await else {
+        *state.pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
+        return;
+    };
+    let current_revisions: HashSet<_> = rows.iter().map(|row| row.revision.id.as_str()).collect();
+    state
+        .pdf_unrenderable
+        .lock()
+        .unwrap()
+        .retain(|revision| current_revisions.contains(revision.as_str()));
+    let mut complete = true;
+    for public in rows {
+        let row = public.revision;
+        if state.pdf_unrenderable.lock().unwrap().contains(&row.id) {
+            continue;
+        }
+        if let Some(stored) = warm_cached_pdf(state, &row.id).await {
+            if !stored {
+                complete = false;
+                break;
+            }
+            continue;
+        }
+        let permit = loop {
+            if let Some(permit) = background_pdf_permit(pdf_workers()) {
+                break permit;
+            }
+            // Do not join the semaphore's FIFO queue: a two-permit waiter
+            // would hold up foreground requests when only one slot is free.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let state = state.clone();
+        let success = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            // Check again after waiting for a worker: an export may have
+            // filled the entry while this task was queued.
+            if let Some(stored) = state.pdf_cache.warm_cached(&row.id) {
+                return if stored { Some(true) } else { None };
+            }
+            if let Ok((view, image)) = pdf_input(&state, &row) {
+                return match state.pdf_cache.warm(&row.id, &view, image.as_deref()) {
+                    Ok(true) => Some(true),
+                    Ok(false) => None,
+                    Err(pdf::RenderError::Compile(_)) => Some(false),
+                    // Fit failures are deterministic for an immutable revision.
+                    Err(_) => {
+                        state.pdf_unrenderable.lock().unwrap().insert(row.id);
+                        Some(true)
+                    }
+                };
+            }
+            Some(false)
+        })
+        .await;
+        match success {
+            Ok(Some(success)) => complete &= success,
+            _ => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    if complete {
+        *state.pdf_warmed_revision_set.lock().unwrap() = Some(revision_set);
+        *state.pdf_retry_after.lock().unwrap() = None;
+    } else {
+        *state.pdf_retry_after.lock().unwrap() =
+            Some((revision_set, Instant::now() + Duration::from_secs(30)));
+    }
+}
+
+#[cfg(test)]
+mod warming_tests {
+    use super::*;
+
+    #[test]
+    fn selection_is_bounded_and_parsed_once() {
+        let ids = parse_pdf_selection("rcp_one,rcp_two,rcp_one").unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("rcp_two"));
+        for invalid in [
+            "",
+            "rcp_one,",
+            "rcp one",
+            &"x".repeat(MAX_SELECTED_PDF_BYTES + 1),
+        ] {
+            assert!(parse_pdf_selection(invalid).is_err());
+        }
+        assert_eq!(
+            parse_pdf_selection(&vec!["x"; 1001].join(","))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn background_uses_shared_budget_and_leaves_a_foreground_slot() {
+        let workers = Arc::new(tokio::sync::Semaphore::new(2));
+        let background = background_pdf_permit(&workers).unwrap();
+        assert!(background_pdf_permit(&workers).is_none());
+        let foreground = workers.clone().try_acquire_owned().unwrap();
+        assert!(workers.clone().try_acquire_owned().is_err());
+        drop((background, foreground));
+        let foreground = workers.clone().try_acquire_owned().unwrap();
+        assert!(background_pdf_permit(&workers).is_none());
+        drop(foreground);
+        assert!(background_pdf_permit(&workers).is_some());
+    }
+
+    #[tokio::test]
+    async fn warming_processes_latest_request_when_worker_is_busy() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev_one',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES('rev_one','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','Cook water.',0)")
+            .execute(&pool).await.unwrap();
+        let state = RecipeService::new(
+            pool.clone(),
+            Arc::new(FileImageStorage::new(dir.path())),
+            None,
+        );
+        let foreground = pdf_permit().await.unwrap();
+        warm_pdfs(state.clone(), "old".into());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_abcdef1234','rev_two',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES('rev_two','rcp_abcdef1234','2026-01-01','cook','Pie','',2,'[]','Bake.',0)")
+            .execute(&pool).await.unwrap();
+        warm_pdfs(state.clone(), "intermediate".into());
+        warm_pdfs(state.clone(), "latest".into());
+        drop(foreground);
+        drop(
+            tokio::time::timeout(Duration::from_secs(3), state.pdf_warming.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            state.pdf_warmed_revision_set.lock().unwrap().as_deref(),
+            Some("latest")
+        );
+        assert!(state.pdf_cache.get("rev_two").is_some());
+    }
+
+    #[tokio::test]
+    async fn permanent_fit_failure_is_not_retried_with_transient_failure() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev_fit',0),('rcp_abcdef1234','rev_image',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev_fit','rcp_1234567890','2026-01-01','cook',?,'',2,'[]','Cook.',0,NULL),('rev_image','rcp_abcdef1234','2026-01-01','cook','Soup','',2,'[]','Cook.',0,'img_missing')")
+            .bind("W".repeat(1000)).execute(&pool).await.unwrap();
+        let state = RecipeService::new(
+            pool.clone(),
+            Arc::new(FileImageStorage::new(dir.path())),
+            None,
+        );
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert!(state.pdf_unrenderable.lock().unwrap().contains("rev_fit"));
+        assert!(state.pdf_retry_after.lock().unwrap().is_some());
+        // Change the fixture in place to detect an erroneous second render.
+        sqlx::query("UPDATE recipe_revisions SET title='Now fits' WHERE id='rev_fit'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        *state.pdf_retry_after.lock().unwrap() = None;
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert!(state.pdf_cache.get("rev_fit").is_none());
+        assert!(state.pdf_retry_after.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn unwritable_cache_does_not_repeat_large_library_warming_after_eviction() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<256) INSERT INTO recipes(id,current_revision_id,deleted) SELECT printf('rcp_%010d',i),printf('rev_%03d',i),0 FROM n")
+            .execute(&pool).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<256) INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) SELECT printf('rev_%03d',i),printf('rcp_%010d',i),'2026-01-01','cook',printf('Soup %03d',i),'',2,'[]','Cook.',0 FROM n")
+            .execute(&pool).await.unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let mut state = RecipeService::new(pool, Arc::new(FileImageStorage::new(dir.path())), None);
+        state.pdf_cache = Arc::new(pdf::PdfCache::new(Some(blocked), "test"));
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert!(state.pdf_cache.get("rev_000").is_some());
+        assert!(state.pdf_cache.get("rev_001").is_none());
+        state.pdf_cache.clear_memory();
+        *state.pdf_retry_after.lock().unwrap() = None;
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert!(state.pdf_cache.get("rev_000").is_none());
+        assert!(state.pdf_retry_after.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_input_is_retried_for_the_same_revision_set() {
+        let _guard = pdf_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev_one',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref) VALUES('rev_one','rcp_1234567890','2026-01-01','cook','Soup','',2,'[]','Cook water.',0,'img_missing')")
+            .execute(&pool).await.unwrap();
+        let images = Arc::new(FileImageStorage::new(dir.path()));
+        let state = RecipeService::new(pool, images.clone(), None);
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert_eq!(*state.pdf_warmed_revision_set.lock().unwrap(), None);
+
+        let mut bytes = io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        images.put("img_missing", &bytes.into_inner()).unwrap();
+        assert!(state.pdf_retry_after.lock().unwrap().is_some());
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert!(state.pdf_cache.get("rev_one").is_none());
+        *state.pdf_retry_after.lock().unwrap() = None;
+        warm_pdfs(state.clone(), "set".into());
+        drop(state.pdf_warming.acquire().await.unwrap());
+        assert_eq!(
+            state.pdf_warmed_revision_set.lock().unwrap().as_deref(),
+            Some("set")
+        );
+        assert!(state.pdf_cache.get("rev_one").is_some());
+
+        let blocked = dir.path().join("blocked-cache");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let mut retry = RecipeService::new(state.pool.clone(), images, None);
+        retry.pdf_cache = Arc::new(pdf::PdfCache::new(Some(blocked.clone()), "test"));
+        warm_pdfs(retry.clone(), "set".into());
+        drop(retry.pdf_warming.acquire().await.unwrap());
+        assert_eq!(*retry.pdf_warmed_revision_set.lock().unwrap(), None);
+        assert!(retry.pdf_cache.get("rev_one").is_some());
+        std::fs::remove_file(blocked).unwrap();
+        *retry.pdf_retry_after.lock().unwrap() = None;
+        warm_pdfs(retry.clone(), "set".into());
+        drop(retry.pdf_warming.acquire().await.unwrap());
+        assert_eq!(
+            retry.pdf_warmed_revision_set.lock().unwrap().as_deref(),
+            Some("set")
+        );
+
+        let restarted = pdf::PdfCache::new(Some(dir.path().join("blocked-cache")), "test");
+        assert!(restarted.get("rev_one").is_some());
+
+        sqlx::query("UPDATE recipe_revisions SET title = ? WHERE id = 'rev_one'")
+            .bind("W".repeat(1000))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut render_retry = RecipeService::new(state.pool.clone(), state.images.clone(), None);
+        render_retry.pdf_cache = Arc::new(pdf::PdfCache::new(None, "test"));
+        warm_pdfs(render_retry.clone(), "set".into());
+        drop(render_retry.pdf_warming.acquire().await.unwrap());
+        assert_eq!(
+            render_retry
+                .pdf_warmed_revision_set
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("set")
+        );
+        sqlx::query("UPDATE recipe_revisions SET title = 'Soup' WHERE id = 'rev_one'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        warm_pdfs(render_retry.clone(), "set".into());
+        drop(render_retry.pdf_warming.acquire().await.unwrap());
+        assert!(render_retry.pdf_cache.get("rev_one").is_none());
+        // Production revisions are immutable; the fixture above deliberately
+        // edited one in place, so clear its remembered failure for this check.
+        render_retry
+            .pdf_unrenderable
+            .lock()
+            .unwrap()
+            .remove("rev_one");
+        warm_pdfs(render_retry.clone(), "new-set".into());
+        drop(render_retry.pdf_warming.acquire().await.unwrap());
+        assert_eq!(
+            render_retry
+                .pdf_warmed_revision_set
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("new-set")
+        );
+
+        let mut delayed = RecipeService::new(state.pool.clone(), state.images.clone(), None);
+        delayed.pdf_cache = Arc::new(pdf::PdfCache::new(None, "test"));
+        let foreground = pdf_permit().await.unwrap();
+        warm_pdfs(delayed.clone(), "set".into());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), delayed.pdf_warming.acquire())
+                .await
+                .is_err()
+        );
+        let second_foreground = tokio::time::timeout(Duration::from_secs(1), pdf_permit())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(second_foreground);
+        drop(foreground);
+        drop(
+            tokio::time::timeout(Duration::from_secs(3), delayed.pdf_warming.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            delayed.pdf_warmed_revision_set.lock().unwrap().as_deref(),
+            Some("set")
+        );
+    }
 }
 
 fn render_error(error: pdf::RenderError) -> ApiError {
     match error {
-        pdf::RenderError::DoesNotFit { pages } => ApiError::new(
+        pdf::RenderError::CollectionTooLarge => ApiError::new(
             "print_does_not_fit",
-            "Recipe does not fit on one A4 page at font sizes from 11 pt down to 8 pt",
+            "Selected recipe PDFs exceed the export size limit; select fewer recipes",
+        ),
+        pdf::RenderError::DoesNotFit { pages, title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe does not fit on one landscape A4 page at the minimum font size of 8 pt",
         )
         .with_details(serde_json::json!({
             "page_count_at_minimum_font_size": pages,
+            "recipe_title": title,
             "minimum_font_size_pt": 8,
-            "maximum_font_size_pt": 11
+            "maximum_font_size_pt": 12
+        })),
+        pdf::RenderError::TitleDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe title does not fit on one line at the minimum font size of 9 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_title_font_size_pt": 9,
+        })),
+        pdf::RenderError::IngredientWordDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "An ingredient word is too wide to fit in the method panel at 8 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_font_size_pt": 8,
+        })),
+        pdf::RenderError::TextDoesNotFit { title } => ApiError::new(
+            "print_does_not_fit",
+            "Recipe text is too wide to fit at the minimum font size of 8 pt",
+        )
+        .with_details(serde_json::json!({
+            "recipe_title": title,
+            "minimum_font_size_pt": 8,
         })),
         pdf::RenderError::Compile(message) => internal_error(message),
     }
@@ -1376,19 +2148,31 @@ async fn validate_recipe(
         image_ref: request.image_ref,
     };
     let view = scaled_view(state, &row, target)?;
+    let permit = pdf_permit().await?;
     let fit_view = view.clone();
     let fit_image = fit_view
         .image
         .as_ref()
         .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
         .transpose()?;
-    let fit = tokio::task::spawn_blocking(move || pdf::render(&fit_view, fit_image.as_deref()))
-        .await
-        .map_err(internal_error)?;
+    let fit = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pdf::render(&fit_view, fit_image.as_deref())
+    })
+    .await
+    .map_err(internal_error)?;
     let (fits, font_size_pt, status) = match fit {
         Ok(rendered) => (true, Some(rendered.font_size_pt), "fits"),
-        Err(pdf::RenderError::DoesNotFit { .. }) => (false, None, "does_not_fit"),
+        Err(
+            pdf::RenderError::DoesNotFit { .. }
+            | pdf::RenderError::TitleDoesNotFit { .. }
+            | pdf::RenderError::IngredientWordDoesNotFit { .. }
+            | pdf::RenderError::TextDoesNotFit { .. },
+        ) => (false, None, "does_not_fit"),
         Err(pdf::RenderError::Compile(message)) => return Err(internal_error(message)),
+        Err(pdf::RenderError::CollectionTooLarge) => {
+            return Err(render_error(pdf::RenderError::CollectionTooLarge))
+        }
     };
     Ok(serde_json::json!({
         "ingredients": view.ingredients,
@@ -1437,14 +2221,24 @@ fn safe_source_url(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+const PUBLIC_CSS: &str = concat!(
+    include_str!("../assets/site.css"),
+    "\n",
+    include_str!("../assets/recipe-detail.css")
+);
+const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
+const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
+const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
+
+fn asset_version(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
 async fn public_stylesheet() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        concat!(
-            include_str!("../assets/site.css"),
-            "\n",
-            include_str!("../assets/recipe-detail.css")
-        ),
+        PUBLIC_CSS,
     )
 }
 
@@ -1454,8 +2248,42 @@ async fn public_ingredient_filter() -> impl IntoResponse {
             axum::http::header::CONTENT_TYPE,
             "text/javascript; charset=utf-8",
         )],
-        include_str!("../assets/ingredient-filter.js"),
+        INGREDIENT_FILTER_JS,
     )
+}
+
+async fn public_recipe_sort() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        RECIPE_SORT_JS,
+    )
+}
+
+async fn public_recipe_selection() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        RECIPE_SELECTION_JS,
+    )
+}
+
+fn browse_url(mut params: Vec<String>, q: &str, newest: bool) -> String {
+    if !q.is_empty() {
+        params.push(format!("q={}", query_component(q)));
+    }
+    if newest {
+        params.push("sort=added".to_owned());
+    }
+    if params.is_empty() {
+        "/recipes".into()
+    } else {
+        format!("/recipes?{}", params.join("&"))
+    }
 }
 
 async fn public_font() -> impl IntoResponse {
@@ -1472,8 +2300,8 @@ fn public_page(title: &str, content: &str) -> Response {
         format!("{} | Rik’s Cookbook", escape_html(title))
     };
     html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/site.css\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a></nav></header><main id=\"main\">{}</main></body></html>",
-        page_title, content
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a></nav></header><main id=\"main\">{}</main></body></html>",
+        page_title, asset_version(PUBLIC_CSS), content
     ))
 }
 
@@ -1481,7 +2309,14 @@ async fn public_index(
     State(state): State<RecipeService>,
     Query(query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let rows = public_rows(&state).await?;
+    let newest = query.sort.as_deref() == Some("added");
+    let rows = public_rows(&state, newest).await?;
+    let mut revision_ids: Vec<_> = rows.iter().map(|row| row.revision.id.as_str()).collect();
+    revision_ids.sort_unstable();
+    let revision_set = format!("{:x}", Sha256::digest(revision_ids.join("\0").as_bytes()));
+    warm_pdfs(state.clone(), revision_set);
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let filter = q.to_lowercase();
     let tag = query
         .tag
         .as_deref()
@@ -1500,9 +2335,10 @@ async fn public_index(
     };
     let mut categories = std::collections::BTreeMap::new();
     for row in &rows {
-        let tags: Vec<String> = serde_json::from_str(&row.tags).map_err(internal_error)?;
+        let tags: Vec<String> = serde_json::from_str(&row.revision.tags).map_err(internal_error)?;
         if tags.iter().any(|tag| normalize(tag) == "main dish") {
             let assignments: Option<Vec<DefiningIngredient>> = row
+                .revision
                 .defining_ingredients
                 .as_deref()
                 .map(serde_json::from_str)
@@ -1518,12 +2354,15 @@ async fn public_index(
     let cards = rows
         .into_iter()
         .filter(|row| {
-            let tags = serde_json::from_str::<Vec<String>>(&row.tags).unwrap_or_default();
-            tag.as_ref()
-                .is_none_or(|tag| tags.iter().any(|item| normalize(item) == *tag))
+            let tags = serde_json::from_str::<Vec<String>>(&row.revision.tags).unwrap_or_default();
+            row.revision.title.to_lowercase().contains(&filter)
+                && tag
+                    .as_ref()
+                    .is_none_or(|tag| tags.iter().any(|item| normalize(item) == *tag))
                 && (!query.quick || tags.iter().any(|item| normalize(item) == "quick"))
                 && category.as_ref().is_none_or(|category| {
-                    row.defining_ingredients
+                    row.revision
+                        .defining_ingredients
                         .as_deref()
                         .and_then(|json| serde_json::from_str::<Vec<DefiningIngredient>>(json).ok())
                         .is_some_and(|items| {
@@ -1533,17 +2372,20 @@ async fn public_index(
                         })
                 })
         })
-        .map(|row| public_card(&row))
+        .map(|row| public_card(&row, newest, q))
         .collect::<String>();
     let empty = if cards.is_empty() {
         "<p class=\"empty-notice\">No recipes match these filters.</p>"
     } else {
         ""
     };
-    let clear = if tag.is_some() || query.quick || category.is_some() {
-        "<a class=\"text-link\" href=\"/recipes\">Clear filters</a>"
+    let clear = if tag.is_some() || query.quick || category.is_some() || !q.is_empty() {
+        format!(
+            "<a class=\"text-link\" data-sort-link href=\"{}\">Clear filters</a>",
+            escape_html(&browse_url(vec![], "", newest))
+        )
     } else {
-        ""
+        String::new()
     };
     let mut filters = String::new();
     for (label, value) in [
@@ -1566,13 +2408,9 @@ async fn public_index(
                 params.push(format!("category={}", query_component(category)));
             }
         }
-        let href = if params.is_empty() {
-            "/recipes".to_owned()
-        } else {
-            format!("/recipes?{}", params.join("&"))
-        };
+        let href = browse_url(params, q, newest);
         filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" href=\"{}\"{}>{label}</a>",
+            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{label}</a>",
             if selected { " is-active" } else { "" },
             escape_html(&href),
             if selected {
@@ -1592,19 +2430,21 @@ async fn public_index(
     if !query.quick {
         quick_params.push("quick=true".to_owned());
     }
-    let quick_href = if quick_params.is_empty() {
-        "/recipes".to_owned()
-    } else {
-        format!("/recipes?{}", quick_params.join("&"))
-    };
+    let quick_href = browse_url(quick_params, q, newest);
     let mut category_filters = String::new();
     if tag.as_deref() == Some("main dish") && !categories.is_empty() {
-        let quick = if query.quick { "&quick=true" } else { "" };
+        let base_params = || {
+            let mut params = vec!["tag=main%20dish".to_owned()];
+            if query.quick {
+                params.push("quick=true".to_owned());
+            }
+            params
+        };
         category_filters.push_str("<nav class=\"browse-filters\" aria-label=\"Defining ingredient\"><span>Defining ingredient</span>");
         category_filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" href=\"/recipes?tag=main%20dish{}\"{}>All</a>",
+            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>All</a>",
             if category.is_none() { " is-active" } else { "" },
-            quick.replace('&', "&amp;"),
+            escape_html(&browse_url(base_params(), q, newest)),
             if category.is_none() {
                 " aria-current=\"page\""
             } else {
@@ -1613,11 +2453,48 @@ async fn public_index(
         ));
         for (key, label) in &categories {
             let selected = category.as_ref() == Some(key);
-            category_filters.push_str(&format!("<a class=\"browse-filter{}\" href=\"/recipes?tag=main%20dish&amp;category={}{}\"{}>{}</a>", if selected { " is-active" } else { "" }, escape_html(&query_component(key)), quick.replace('&', "&amp;"), if selected { " aria-current=\"page\"" } else { "" }, escape_html(label)));
+            let mut params = base_params();
+            params.insert(1, format!("category={}", query_component(key)));
+            category_filters.push_str(&format!(
+                "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{}</a>",
+                if selected { " is-active" } else { "" },
+                escape_html(&browse_url(params, q, newest)),
+                if selected {
+                    " aria-current=\"page\""
+                } else {
+                    ""
+                },
+                escape_html(label)
+            ));
         }
         category_filters.push_str("</nav>");
     }
-    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><section class=\"browse-panel\" aria-label=\"Browse recipes\"><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" href=\"{}\"{}>Quick</a> {clear}</div></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section>", if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" });
+    let hidden = format!(
+        "{}{}{}",
+        tag.as_ref()
+            .map(|t| format!(
+                "<input type=\"hidden\" name=\"tag\" value=\"{}\">",
+                escape_html(t)
+            ))
+            .unwrap_or_default(),
+        category
+            .as_ref()
+            .map(|c| format!(
+                "<input type=\"hidden\" name=\"category\" value=\"{}\">",
+                escape_html(c)
+            ))
+            .unwrap_or_default(),
+        if query.quick {
+            "<input type=\"hidden\" name=\"quick\" value=\"true\">"
+        } else {
+            ""
+        }
+    );
+    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><section class=\"browse-panel\" aria-label=\"Browse recipes\"><form class=\"recipe-search\" action=\"/recipes\" method=\"get\">{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><button class=\"button\" type=\"submit\">Search</button></form><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>Quick</a> {clear}</div><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><span>Sort by</span><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section><script src=\"/assets/recipe-sort.js?v={}\" defer></script>", if newest { "added" } else { "title" }, escape_html(q), if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" }, escape_html(q), if newest { "" } else { " is-active" }, !newest, if newest { " is-active" } else { "" }, newest, asset_version(RECIPE_SORT_JS));
+    let content = format!(
+        "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script>",
+        asset_version(RECIPE_SELECTION_JS)
+    );
     Ok(public_page("Rik’s Cookbook", &content))
 }
 
@@ -1699,13 +2576,15 @@ async fn public_ingredients(
     } else {
         &entries
     };
-    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js\" defer></script>");
+    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js?v={}\" defer></script>", asset_version(INGREDIENT_FILTER_JS));
     Ok(public_page("Ingredients", &content))
 }
 
 #[derive(Deserialize, Default)]
 struct PublicFilter {
+    q: Option<String>,
     tag: Option<String>,
+    sort: Option<String>,
     category: Option<String>,
     #[serde(default)]
     quick: bool,
@@ -1714,16 +2593,10 @@ struct PublicFilter {
 async fn public_tag(
     State(state): State<RecipeService>,
     Path(tag): Path<String>,
+    Query(mut query): Query<PublicFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
-    public_index(
-        State(state),
-        Query(PublicFilter {
-            tag: Some(tag),
-            category: None,
-            quick: false,
-        }),
-    )
-    .await
+    query.tag = Some(tag);
+    public_index(State(state), Query(query)).await
 }
 
 async fn public_recipe(
@@ -1743,6 +2616,13 @@ async fn public_recipe(
         let view = scaled_view(&state, &row, target)?;
         return render_pdf_response(&state, view).await;
     }
+    let added: String =
+        sqlx::query_scalar("SELECT COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) FROM recipes p WHERE p.id=?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let added = book_archive::publication_time(&added).unwrap_or(added);
     let (view, (ingredients, instructions)) =
         scaled_view_with(&state, &row, target, |recipe, declarations, view| {
             recipe_web::render(recipe, declarations, view, state.parser.converter())
@@ -1834,13 +2714,16 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
-        escape_html(&view.title), escape_html(id), escape_html(id)
+        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
+        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(id), escape_html(id)
     );
     Ok(public_page(&view.title, &content))
 }
 
-fn public_card(row: &RevisionRow) -> String {
+fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
+    let row = &public.revision;
+    let added =
+        book_archive::publication_time(&public.added).unwrap_or_else(|_| public.added.clone());
     let image = row
         .image_ref
         .as_ref()
@@ -1854,17 +2737,25 @@ fn public_card(row: &RevisionRow) -> String {
         .iter()
         .map(|tag| {
             format!(
-                "<a class=\"tag\" href=\"/recipes?tag={}\">{}</a>",
-                query_component(tag),
+                "<a class=\"tag\" data-sort-link href=\"{}\">{}</a>",
+                escape_html(&browse_url(
+                    vec![format!("tag={}", query_component(tag))],
+                    q,
+                    newest
+                )),
                 escape_html(tag)
             )
         })
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "<article class=\"recipe-card\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2></div></a><div class=\"tag-list\">{tags}</div></article>",
+        "<article class=\"recipe-card\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time></p></div></a><div class=\"tag-list\">{tags}</div></article>",
+        public.title_rank,
+        public.added_rank,
         escape_html(&row.recipe_id),
-        escape_html(&row.title)
+        escape_html(&row.title),
+        escape_html(&added),
+        escape_html(added.get(..10).unwrap_or(&added))
     )
 }
 
@@ -1876,10 +2767,33 @@ fn html(body: String) -> Response {
         .into_response()
 }
 
-async fn public_rows(state: &RecipeService) -> Result<Vec<RevisionRow>, ApiError> {
-    // NOCASE ordering; see list_recipes.
-    sqlx::query_as::<_, RevisionRow>(&format!("SELECT {REVISION_COLUMNS} FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE"))
-        .fetch_all(&state.pool).await.map_err(internal_error)
+#[derive(FromRow)]
+struct PublicRow {
+    #[sqlx(flatten)]
+    revision: RevisionRow,
+    added: String,
+    #[sqlx(skip)]
+    title_rank: usize,
+    #[sqlx(skip)]
+    added_rank: usize,
+}
+
+async fn public_rows(state: &RecipeService, newest: bool) -> Result<Vec<PublicRow>, ApiError> {
+    let mut rows = sqlx::query_as::<_, PublicRow>(&format!("SELECT {REVISION_COLUMNS}, COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) AS added FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY r.title COLLATE NOCASE, p.id"))
+        .fetch_all(&state.pool).await.map_err(internal_error)?;
+    for (rank, row) in rows.iter_mut().enumerate() {
+        row.title_rank = rank;
+    }
+    rows.sort_by_cached_key(|row| {
+        std::cmp::Reverse(chrono::DateTime::parse_from_rfc3339(&row.added).ok())
+    });
+    for (rank, row) in rows.iter_mut().enumerate() {
+        row.added_rank = rank;
+    }
+    if !newest {
+        rows.sort_by_key(|row| row.title_rank);
+    }
+    Ok(rows)
 }
 
 async fn list_revisions(state: &RecipeService, id: &str) -> Result<Vec<RecipeDocument>, ApiError> {

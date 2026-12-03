@@ -21,6 +21,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let settings = Settings::load()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("clear-pdf-cache") {
+        if args.len() != 1 {
+            return Err("usage: recipe-app clear-pdf-cache".into());
+        }
+        let cache = settings.content_dir.join(".cache").join("recipe-pdf");
+        book_archive::safe_path(&cache)?;
+        match std::fs::remove_dir_all(&cache) {
+            Ok(()) => println!("PDF cache cleared."),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                println!("PDF cache is already empty.")
+            }
+            Err(error) => return Err(error.into()),
+        }
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("import") {
         if args.len() != 3 || args[1] != "--src" {
             return Err("usage: recipe-app import --src PATH".into());

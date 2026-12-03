@@ -113,13 +113,18 @@ async fn ingredient_index_includes_escaped_aliases_for_live_filtering() {
     assert!(page.contains("id=\"ingredient-filter\""));
     assert!(page.contains("data-aliases=\"[&quot;Love \\&quot;Apple\\&quot;&quot;]\""));
     assert!(page.contains("<h2>tomato</h2>"));
+    assert!(page.contains("src=\"/assets/ingredient-filter.js?v="));
     let script = app.get("/assets/ingredient-filter.js").await;
     assert_eq!(script.status(), 200);
-    assert!(script
-        .text()
-        .await
-        .unwrap()
-        .contains("addEventListener(\"input\""));
+    let script = script.text().await.unwrap();
+    assert!(script.contains("addEventListener(\"input\""));
+    {
+        use sha2::{Digest, Sha256};
+        assert!(page.contains(&format!(
+            "/assets/ingredient-filter.js?v={:x}",
+            Sha256::digest(script.as_bytes())
+        )));
+    }
 }
 
 #[tokio::test]

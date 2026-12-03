@@ -17,17 +17,22 @@ the installed path alone does not identify the version.
 For the legacy setup:
 
 Use a separate test host and a separate test data repository or deliberately
-plan the first production release. The host script fixes the production backup
-repository name, so isolated end-to-end testing requires an independently
-reviewed test copy with only that constant changed; never point a test at the
-real book. Run `python3 -m unittest discover -s tests -p 'ops_release_test.py'
+plan the first production release. The helper fixes the repository and branch
+in its trusted source; for development, independently review a separate test
+copy with `REMOTE` and/or `BACKUP_BRANCH` changed. Pre-create a dedicated
+non-main branch and verify the destination before testing; never install the
+test copy over the production helper or run it against the real book. Branch
+names cannot be supplied through SSH or the environment. The helper never
+force-pushes. Use a SQLite backup API snapshot and a matching content-directory
+copy for an isolated test; stop all writers while capturing both, as described
+in [operations](operations.md). Run `python3 -m unittest discover -s tests -p 'ops_release_test.py'
 -v` and `make ci` locally. The local test uses a temporary Git repository and
 mock Docker, not a VPS or GitHub. Test forced-key restrictions with invalid
 commands and each other key's command, a failed export/push, a no-change
 backup, a changed export, lock contention, a failed healthcheck, and a release
 from the isolated setup before trusting production. Trigger the backup
 workflow manually after provisioning; confirm the private repository's
-`main:book/current` and external monitor, without publishing its contents.
+the configured branch's `book/current` and external monitor, without publishing its contents.
 
 For v3 verification, use the isolated tests and cutover checks in the
 [transition procedure](app-backup-transition.md#isolated-test). The app-owned
@@ -170,7 +175,7 @@ automation, account for queued or approval-blocked release jobs: a rerun or
 newer eligible release can redeploy the higher version. Do not delete release
 records or downgrade the helper to work around ordering.
 
-Legacy backups clone fresh `main`, export a checked managed tree and push only changes
+Legacy backups clone the configured branch (production defaults to `main`), export a checked managed tree and push only changes
 under `book/current`. A concurrent external Git writer can cause a failed push;
 investigate and retry, never force-push. Metadata-only timestamp or app-version
 changes do not create commits. Keep the repository private: book exports are
@@ -184,6 +189,13 @@ handling; do not run the legacy host backup or enable the old workflow with the
 v3 helper installed.
 
 ### Legacy helper only: book format 2
+
+The private operations log records `backup started`, `backup up-to-date`, or
+`backup pushed`. Manifest validation failures identify `manifest-export`,
+`manifest-remote`, or `manifest-assembled`; `unsupported-version` and
+`invalid-files-type` distinguish the two causes of `unsupported-manifest`
+without recording private manifest values. These labels require the updated
+helper and do not diagnose failures from an older installed copy retroactively.
 
 Before deploying a release that exports book format 2 **in legacy mode, outside
 the v3 cutover**, update the installed host helper from a trusted checkout that
@@ -205,3 +217,39 @@ release, and again after deployment to verify format 2. A rollback to an
 app that exports format 1 after the Git book has upgraded will refuse to
 overwrite its format-2 backup, by design. Preserve that backup; use a
 format-2-capable release to resume automated backup and deploy.
+
+The same rule applies to format 3: update the trusted host helper to one that
+accepts format 3 before deploying a format-3 exporter. Once the remote book is
+format 3, older exporters cannot overwrite it. An already installed older
+helper continues to reject format 3 until an operator explicitly updates it;
+merging this change alone does not repair the host.
+
+## Maintainer: manifest format changes
+
+The app's `CURRENT_FORMAT_VERSION` in `recipe-app/src/book_archive.rs` and the
+separately installed `deploy/bin/recipes-ops` manifest validator are a release
+contract. **Every exporter format bump requires a host-helper compatibility
+review and, when needed, a helper update and explicit host installation.** The
+helper validates both the fresh export and the existing remote book. It must
+accept the new format and all older formats needed to read the existing backup,
+while retaining checksum, path, symlink, and downgrade protections. Review any
+changed manifest shape and managed paths, not just the version number.
+
+For each bump:
+
+1. Update the helper and its validation and downgrade tests in the same change.
+   The Python compatibility test ties the exporter's current format constant to
+   the checked-in helper; `make ci` runs it. It cannot verify an installed host
+   helper, full format semantics, or a separately deployed application version.
+2. Document the rollout and rollback constraints. Review and merge the helper
+   change, then use an administrator login to install it from a trusted checkout
+   under the shared lock, as above. **Merging, building, publishing, or deploying
+   an application image does not install or update the host helper.**
+3. Before releasing an exporter using the new format, verify a backup using the
+   newly installed helper and the currently running old exporter. Then deploy
+   the new image and verify its backup and monitor privately. If the new image
+   is already running and its pre-deploy backup fails, update the helper first;
+   investigate and verify backup before attempting another deployment.
+4. Once the remote book is upgraded, an older exporter is blocked from replacing
+   it. Keep the newer-format backup and use a compatible exporter for backups;
+   do not bypass the guard or force-push during rollback.

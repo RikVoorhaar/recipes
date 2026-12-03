@@ -1,4 +1,4 @@
-.PHONY: ci fmt clippy test test-python schema-check container-build
+.PHONY: ci fmt clippy test test-python schema-check container-build clear-pdf-cache
 
 # Keep CI and local runs on the same smaller debug profiles.
 export CARGO_PROFILE_DEV_DEBUG ?= 0
@@ -21,6 +21,9 @@ test-python:
 
 schema-check:
 	python3 scripts/check_diesel_schema.py
+
+clear-pdf-cache:
+	cargo run -p recipe-app -- clear-pdf-cache
 
 IMAGE ?= recipes-local:dev
 container-build:

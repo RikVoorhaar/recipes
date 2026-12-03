@@ -13,6 +13,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+// Changing this requires updating and separately installing the host helper.
+// See docs/release-automation-recovery.md#maintainer-manifest-format-changes.
+const CURRENT_FORMAT_VERSION: u32 = 3;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -26,6 +30,53 @@ pub struct Manifest {
 
 fn invalid(message: &str) -> Box<dyn Error + Send + Sync> {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
+}
+
+pub(crate) fn publication_time(value: &str) -> Result<String> {
+    if let Some((_, fraction)) = value.split_once('.') {
+        if fraction.bytes().take_while(u8::is_ascii_digit).count() > 9 {
+            return Err(invalid(
+                "recipe publication timestamp exceeds nanosecond precision",
+            ));
+        }
+    }
+    let time = chrono::DateTime::parse_from_rfc3339(value)
+        .map_err(|_| invalid("invalid recipe publication timestamp"))?;
+    let normalized = time
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    if normalized.len() != 30 || !normalized.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        return Err(invalid(
+            "recipe publication timestamp outside supported years",
+        ));
+    }
+    Ok(normalized)
+}
+
+// When normalizing the timestamp, require all other YAML values and the body
+// to round-trip unchanged; unrelated files must remain byte-identical.
+fn same_after_date_normalization(path: &str, original: &[u8], rebuilt: &[u8]) -> bool {
+    if original == rebuilt {
+        return true;
+    }
+    if !path.starts_with("recipes/") {
+        return false;
+    }
+    let parse = |bytes: &[u8]| -> Option<(serde_yaml::Value, String)> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (front, body) = text.strip_prefix("---\n")?.split_once("\n---\n")?;
+        Some((serde_yaml::from_str(front).ok()?, body.to_owned()))
+    };
+    let (Some((mut original_front, original_body)), Some((rebuilt_front, rebuilt_body))) =
+        (parse(original), parse(rebuilt))
+    else {
+        return false;
+    };
+    let Some(added) = rebuilt_front.get("added_at") else {
+        return false;
+    };
+    original_front["added_at"] = added.clone();
+    original_front == rebuilt_front && original_body == rebuilt_body
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -112,7 +163,7 @@ pub fn read_tree(root: &Path) -> Result<(Manifest, BTreeMap<String, Vec<u8>>)> {
     let manifest_path = root.join("manifest.json");
     safe_path(&manifest_path)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    if !matches!(manifest.format_version, 1 | 2) {
+    if !matches!(manifest.format_version, 1..=3) {
         return Err(invalid("unsupported export format version"));
     }
     let mut files = BTreeMap::new();
@@ -177,7 +228,7 @@ fn write_tree_with_hook(
         }
     }
     let manifest = Manifest {
-        format_version: 2,
+        format_version: CURRENT_FORMAT_VERSION,
         app_version: if stable {
             String::new()
         } else {
@@ -327,6 +378,8 @@ struct Recipe {
     notes: Option<String>,
     image: Option<String>,
     image_ref: Option<String>,
+    #[serde(default)]
+    added_at: Option<String>,
     updated_at: String,
     author: String,
     ingredient_links: Vec<Link>,
@@ -403,7 +456,16 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
             .ok_or_else(|| invalid("missing recipe front matter"))?
             .split_once("\n---\n")
             .ok_or_else(|| invalid("invalid recipe front matter"))?;
-        let recipe: Recipe = serde_yaml::from_str(front)?;
+        let mut recipe: Recipe = serde_yaml::from_str(front)?;
+        let added = if manifest.format_version >= 3 {
+            recipe
+                .added_at
+                .as_deref()
+                .ok_or_else(|| invalid("missing recipe added_at"))?
+        } else {
+            &recipe.updated_at
+        };
+        recipe.added_at = Some(publication_time(added)?);
         let deleted = path.starts_with("recipes/deleted/");
         match (&recipe.image, &recipe.image_ref) {
             (None, None) => {}
@@ -488,6 +550,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                         recipes::id.eq(&recipe.id),
                         recipes::current_revision_id.eq(revision),
                         recipes::deleted.eq(deleted),
+                        recipes::added_at.eq(&recipe.added_at),
                     ))
                     .execute(conn)?;
                 let tags = serde_json::to_string(&recipe.tags).map_err(crate::internal_error)?;
@@ -547,12 +610,23 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
     if integrity != "ok" {
         return Err(invalid("SQLite integrity check failed"));
     }
-    let rebuilt = crate::book_snapshot::capture(
+    let rebuilt = crate::book_snapshot::capture_for_format(
         &pool,
         std::sync::Arc::new(FileImageStorage::new(content_stage.path())),
+        manifest.format_version >= 3,
     )
     .await?;
-    if rebuilt.files != files {
+    if rebuilt.files.len() != files.len()
+        || files.iter().any(|(path, original)| {
+            rebuilt.files.get(path).is_none_or(|actual| {
+                if manifest.format_version >= 3 {
+                    !same_after_date_normalization(path, original, actual)
+                } else {
+                    original != actual
+                }
+            })
+        })
+    {
         return Err(invalid("export does not round-trip faithfully"));
     }
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")

@@ -96,6 +96,33 @@ impl http_body::Body for GuardedBody {
     }
 }
 
+fn guarded_body(
+    bytes: Vec<u8>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: std::time::Duration,
+) -> Body {
+    let state = Arc::new(Mutex::new(Delivery {
+        bytes: bytes.into(),
+        permit: Some(permit),
+        expired: false,
+        waker: None,
+    }));
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep(deadline).await;
+        if let Some(state) = weak.upgrade() {
+            let mut state = state.lock().unwrap();
+            state.expired = true;
+            state.bytes = Bytes::new();
+            state.permit.take();
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+    });
+    Body::new(GuardedBody { state })
+}
+
 pub(crate) async fn download(State(state): State<RecipeService>, headers: HeaderMap) -> Response {
     let token = headers
         .get(header::AUTHORIZATION)
@@ -147,26 +174,7 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
     });
     match tokio::time::timeout(std::time::Duration::from_secs(120), task).await {
         Ok(Ok(Ok((bytes, permit)))) => {
-            let state = Arc::new(Mutex::new(Delivery {
-                bytes: bytes.into(),
-                permit: Some(permit),
-                expired: false,
-                waker: None,
-            }));
-            let weak = Arc::downgrade(&state);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-                if let Some(state) = weak.upgrade() {
-                    let mut state = state.lock().unwrap();
-                    state.expired = true;
-                    state.bytes = Bytes::new();
-                    state.permit.take();
-                    if let Some(waker) = state.waker.take() {
-                        waker.wake();
-                    }
-                }
-            });
-            let body = Body::new(GuardedBody { state });
+            let body = guarded_body(bytes, permit, std::time::Duration::from_secs(120));
             (
                 [
                     (header::CONTENT_TYPE, "application/x-tar"),
@@ -184,5 +192,41 @@ pub(crate) async fn download(State(state): State<RecipeService>, headers: Header
             tracing::error!("backup export failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::Body as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stalled_delivery_expires_and_releases_budget_even_without_polling() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let mut body = guarded_body(vec![1; 8 * 1024 * 1024], permit, Duration::from_millis(20));
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if semaphore.available_permits() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let frame = futures_util::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        assert!(frame.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_delivery_immediately_releases_budget() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let body = guarded_body(vec![1; 1024 * 1024], permit, Duration::from_secs(120));
+        drop(body);
+        assert!(semaphore.try_acquire_owned().is_ok());
     }
 }

@@ -82,17 +82,15 @@ jobs:
           APP_BACKUP_ENABLED: ${{ vars.RECIPES_APP_BACKUP_ENABLED }}
         run: |
           if [ "$APP_BACKUP_ENABLED" = true ]; then echo "app=true" >> "$GITHUB_OUTPUT"; else echo "app=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.ci.outputs.commit }}
+          persist-credentials: false
       - name: Reject stale release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ github.event.release.id }}
-        run: |
-          set -eu
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .id)
-          if [ "$latest" != "$RELEASE_ID" ]; then
-            echo '::error::A newer stable release exists; refusing an out-of-order deployment'
-            exit 1
-          fi
+        run: python3 deploy/bin/check-release-order
       - name: Fence prior deployment
         id: fence
         if: ${{ steps.mode.outputs.app == 'true' }}
@@ -116,10 +114,6 @@ jobs:
           fi
           [[ "$generation" =~ ^[0-9a-f]{64}$ ]]
           echo "generation=$generation" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.ci.outputs.commit }}
-          persist-credentials: false
       - name: Back up running version
         if: ${{ steps.mode.outputs.app == 'true' }}
         uses: ./.github/actions/book-backup
@@ -140,7 +134,7 @@ jobs:
           chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
           if [ "$APP_BACKUP_ENABLED" = true ]; then
             [[ "$GENERATION" =~ ^[0-9a-f]{64}$ ]]
-            command="deploy-v2 $DIGEST $GENERATION"
+            command="deploy-v3 $DIGEST $GENERATION"
           else
             command="deploy $DIGEST"
           fi

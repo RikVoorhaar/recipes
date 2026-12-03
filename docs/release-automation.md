@@ -115,7 +115,11 @@ requires Debian, OpenSSH, sudo, Python 3, Git, Docker and Compose v2 with
    Set repository variables `RECIPES_SSH_HOST` (DNS name or IPv4) and
    `RECIPES_SSH_USER` (`recipes-automation`). Leave
    `RECIPES_AUTOMATION_ENABLED` unset until verification. Environment approvals
-   must not indefinitely delay scheduled backups.
+   must not indefinitely delay scheduled backups. The `production`
+   environment's deployment branch/tag rules must permit both application
+   `main` (manual and scheduled backups) and the stable release tags (deploys).
+   With selected deployment branches and tags, configure separate rules such as
+   branch `main` and tag `v*`; branch permission alone does not permit tags.
 
 ## Verify and enable
 

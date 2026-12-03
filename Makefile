@@ -17,6 +17,7 @@ test:
 
 test-python:
 	python3 -m unittest discover -s tests -p 'ops*_test.py' -v
+	python3 -m unittest discover -s tests -p 'release_order_test.py' -v
 
 schema-check:
 	python3 scripts/check_diesel_schema.py

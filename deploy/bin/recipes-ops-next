@@ -99,7 +99,7 @@ def deploy(digest):
 
 def main(args):
     global LOCK_FD
-    valid_deploy = (len(args) == 3 and args[0] == "deploy-v2"
+    valid_deploy = (len(args) == 3 and args[0] == "deploy-v3"
                     and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])
                     and re.fullmatch(r"[0-9a-f]{64}", args[2]))
     if args != ["check"] and not valid_deploy:

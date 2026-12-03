@@ -17,6 +17,8 @@ pub struct Settings {
     pub cover_prompt_file: Option<PathBuf>,
     #[serde(default)]
     pub openrouter_api_key: Option<String>,
+    #[serde(default)]
+    pub backup_token: Option<String>,
 }
 
 fn default_cover_model() -> String {

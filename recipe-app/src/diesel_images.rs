@@ -48,18 +48,19 @@ pub(crate) async fn guard_private(
     .await
 }
 
-pub(crate) async fn draft_revision(
+pub(crate) async fn draft_exists(
     pool: &sqlx::SqlitePool,
     owner: String,
     id: String,
-) -> Result<Option<i64>, ApiError> {
+) -> Result<bool, ApiError> {
     database::diesel_read(pool, move |conn| {
         Ok(recipe_drafts::table
             .filter(recipe_drafts::id.eq(id))
             .filter(recipe_drafts::owner_token_id.eq(owner))
-            .select(recipe_drafts::revision)
-            .first::<i64>(conn)
-            .optional()?)
+            .select(recipe_drafts::id)
+            .first::<String>(conn)
+            .optional()?
+            .is_some())
     })
     .await
 }
@@ -68,16 +69,13 @@ pub(crate) async fn draft_cover_candidate(
     pool: &sqlx::SqlitePool,
     reference: String,
     draft_id: String,
-) -> Result<Option<(String, i64)>, ApiError> {
+) -> Result<Option<String>, ApiError> {
     database::diesel_read(pool, move |conn| {
         Ok(draft_cover_candidates::table
             .filter(draft_cover_candidates::image_ref.eq(reference))
             .filter(draft_cover_candidates::draft_id.eq(draft_id))
-            .select((
-                draft_cover_candidates::owner_token_id,
-                draft_cover_candidates::draft_revision,
-            ))
-            .first::<(String, i64)>(conn)
+            .select(draft_cover_candidates::owner_token_id)
+            .first::<String>(conn)
             .optional()?)
     })
     .await

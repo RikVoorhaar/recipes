@@ -107,7 +107,6 @@ struct NewCandidate<'a> {
     image_ref: &'a str,
     draft_id: &'a str,
     owner_token_id: &'a str,
-    draft_revision: i64,
     created_at: &'a str,
 }
 
@@ -140,7 +139,6 @@ pub(crate) async fn save_cover_binding(
                         image_ref: &image,
                         draft_id: &id,
                         owner_token_id: &owner,
-                        draft_revision: expected,
                         created_at: &now(),
                     })
                     .execute(conn)?;

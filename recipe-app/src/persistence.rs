@@ -537,7 +537,6 @@ pub(crate) async fn publish_draft(
                     .filter(draft_cover_candidates::image_ref.eq(reference))
                     .filter(draft_cover_candidates::draft_id.eq(&draft_id))
                     .filter(draft_cover_candidates::owner_token_id.eq(&owner))
-                    .filter(draft_cover_candidates::draft_revision.eq(expected))
                     .select(draft_cover_candidates::image_ref)
                     .first::<String>(conn)
                     .optional()?;

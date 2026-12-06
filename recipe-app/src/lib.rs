@@ -2908,8 +2908,8 @@ async fn generate_draft_cover(
                 "The draft changed during cover generation",
             ));
         }
-        sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,draft_revision,created_at) VALUES(?,?,?,?,?)")
-            .bind(&reference).bind(id).bind(owner).bind(request.expected_revision).bind(now())
+        sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at) VALUES(?,?,?,?)")
+            .bind(&reference).bind(id).bind(owner).bind(now())
             .execute(&mut *tx).await.map_err(internal_error)?;
         tx.commit().await.map_err(internal_error)?;
     } else {
@@ -2937,8 +2937,8 @@ async fn get_draft_cover(
     let owner = &caller.token_id;
     let in_memory = database::is_memory(&state.pool);
     let row = if in_memory {
-        sqlx::query_as::<_, (String, i64)>(
-            "SELECT owner_token_id,draft_revision FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
+        sqlx::query_scalar::<_, String>(
+            "SELECT owner_token_id FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
         )
         .bind(reference)
         .bind(id)
@@ -2949,13 +2949,13 @@ async fn get_draft_cover(
         diesel_images::draft_cover_candidate(&state.pool, reference.to_owned(), id.to_owned())
             .await?
     };
-    let Some((candidate_owner, candidate_revision)) = row else {
+    let Some(candidate_owner) = row else {
         return Err(ApiError::new(
             "not_found",
             "Draft cover candidate not found",
         ));
     };
-    let current_revision = if in_memory {
+    let draft_exists = if in_memory {
         sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
         )
@@ -2964,10 +2964,11 @@ async fn get_draft_cover(
         .fetch_optional(&state.pool)
         .await
         .map_err(internal_error)?
+        .is_some()
     } else {
-        diesel_images::draft_revision(&state.pool, owner.clone(), id.to_owned()).await?
+        diesel_images::draft_exists(&state.pool, owner.clone(), id.to_owned()).await?
     };
-    if candidate_owner != *owner || current_revision != Some(candidate_revision) {
+    if candidate_owner != *owner || !draft_exists {
         return Err(ApiError::new(
             "not_found",
             "Draft cover candidate not found",
@@ -4266,12 +4267,11 @@ async fn in_memory_publish_draft(
     let warnings = state.parse_body(&write.body)?;
     if let Some(reference) = expected.image_ref.as_deref() {
         let candidate: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=? AND draft_revision=?",
+            "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=?",
         )
         .bind(reference)
         .bind(id)
         .bind(owner_id)
-        .bind(expected.expected_revision)
         .fetch_optional(&mut *tx)
         .await
         .map_err(internal_error)?;

@@ -132,7 +132,7 @@ impl ImageStorage for MemoryStorage {
 }
 
 #[tokio::test]
-async fn draft_candidate_is_private_revision_bound_and_publishable() {
+async fn draft_candidate_survives_edits_and_is_private_and_publishable() {
     let (endpoint, calls, _, _) = fake_provider().await;
     let app = support::TestApp::start_with_generator(generator(&endpoint)).await;
     app.configure_second_token().await;
@@ -171,7 +171,15 @@ async fn draft_candidate_is_private_revision_bound_and_publishable() {
     assert!(generated.get("preview_url").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let reference = generated["image_ref"].as_str().unwrap();
-    let private_reference = reference.to_owned();
+    let unselected = mcp::tool(
+        &client,
+        &base,
+        "test-secret",
+        "generate_cover",
+        json!({"draft_id":id,"expected_revision":1,"dish_description":"Tomato soup."}),
+    )
+    .await;
+    let private_reference = unselected["image_ref"].as_str().unwrap().to_owned();
     let other_caller = mcp::call(
         &client,
         &base,
@@ -223,22 +231,12 @@ async fn draft_candidate_is_private_revision_bound_and_publishable() {
         "test-secret",
         "publish_draft",
         json!({
-            "id":id,"expected_revision":2,"image_ref":reference
+            "id":id,"expected_revision":1,"image_ref":reference
         }),
     )
     .await;
     assert_eq!(stale_selection["isError"], true);
-    let generated = mcp::tool(
-        &client,
-        &base,
-        "test-secret",
-        "generate_cover",
-        json!({
-            "draft_id":id,"expected_revision":2,"dish_description":"Tomato soup."
-        }),
-    )
-    .await;
-    let reference = generated["image_ref"].as_str().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     let published = mcp::tool(
         &client,
         &base,

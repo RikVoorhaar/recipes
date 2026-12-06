@@ -1,20 +1,5 @@
 --- schema.rs
 +++ schema.rs
-@@ -20,13 +20,13 @@
- 
- diesel::table! {
-     draft_cover_candidates (image_ref) {
-         image_ref -> Text,
-         draft_id -> Text,
-         owner_token_id -> Text,
--        draft_revision -> Integer,
-+        draft_revision -> BigInt,
-         created_at -> Text,
-     }
- }
- 
- diesel::table! {
-     ingredient_aliases (normalized_alias) {
 @@ -35,36 +35,36 @@
          ingredient_id -> Text,
      }

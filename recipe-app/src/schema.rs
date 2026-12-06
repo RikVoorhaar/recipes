@@ -23,7 +23,6 @@ diesel::table! {
         image_ref -> Text,
         draft_id -> Text,
         owner_token_id -> Text,
-        draft_revision -> BigInt,
         created_at -> Text,
     }
 }

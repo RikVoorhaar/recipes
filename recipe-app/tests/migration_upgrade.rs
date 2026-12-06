@@ -92,7 +92,7 @@ async fn snapshot(pool: &SqlitePool, legacy: Option<&Snapshot>) -> Snapshot {
     let mut result = Vec::new();
     for table in tables {
         let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
-        let columns: Vec<String> = match legacy {
+        let mut columns: Vec<String> = match legacy {
             Some(legacy) => legacy
                 .iter()
                 .find(|(name, _, _)| name == &table)
@@ -107,6 +107,10 @@ async fn snapshot(pool: &SqlitePool, legacy: Option<&Snapshot>) -> Snapshot {
                 .map(|column| column.get("name"))
                 .collect(),
         };
+        // Migration 12 deliberately removes the obsolete creation revision.
+        if table == "draft_cover_candidates" {
+            columns.retain(|name| name != "draft_revision");
+        }
         let expression = columns
             .iter()
             .map(|name| format!("quote(\"{}\")", name.replace('"', "\"\"")))
@@ -273,10 +277,11 @@ async fn migration_preserves_tokens_drafts_candidates_and_orphaned_drafts() {
     sqlx::raw_sql(
         "INSERT INTO api_tokens VALUES('02811e4a991a586c7538db3f3e087c2d25b3a503cdb755f29e550114af13731b','owner');
         INSERT INTO api_tokens VALUES('c2f225c53e902e19125a5881958950fb9469c5b15006d20049c4f2bde2b112e3','owner');
-        INSERT INTO recipe_drafts VALUES('d1','02811e4a991a586c7538db3f3e087c2d25b3a503cdb755f29e550114af13731b',1,NULL,NULL,'{}','yesterday','today');
+        INSERT INTO recipe_drafts VALUES('d1','02811e4a991a586c7538db3f3e087c2d25b3a503cdb755f29e550114af13731b',2,NULL,NULL,'{}','yesterday','today');
         INSERT INTO recipe_drafts VALUES('d3','c2f225c53e902e19125a5881958950fb9469c5b15006d20049c4f2bde2b112e3',1,NULL,NULL,'{}','yesterday','today');
         INSERT INTO recipe_drafts VALUES('d2','orphan-hash',1,NULL,NULL,'{}','yesterday','today');
-        INSERT INTO draft_cover_candidates VALUES('image','d1','02811e4a991a586c7538db3f3e087c2d25b3a503cdb755f29e550114af13731b',1,'today');",
+        INSERT INTO draft_cover_candidates VALUES('image','d1','02811e4a991a586c7538db3f3e087c2d25b3a503cdb755f29e550114af13731b',1,'today');
+        INSERT INTO private_image_refs VALUES('image');",
     )
     .execute(&mut connection)
     .await
@@ -345,6 +350,27 @@ async fn migration_preserves_tokens_drafts_candidates_and_orphaned_drafts() {
         owners,
         vec![("d1".into(), row.1, 0), ("d3".into(), second_id, 1)]
     );
+    sqlx::query("DELETE FROM recipe_drafts WHERE id='d1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM draft_cover_candidates WHERE image_ref='image'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    let guarded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM private_image_refs WHERE image_ref='image'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(guarded, 1);
+    let violations: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(violations.is_empty());
 }
 
 #[tokio::test]

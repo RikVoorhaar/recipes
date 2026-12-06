@@ -1207,6 +1207,27 @@ mod tests {
         assert_eq!(image["mimeType"], "image/jpeg");
         let bytes = STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
         assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Jpeg);
+        let revised = result_json(
+            &tool(
+                &service,
+                &owner,
+                "save_draft",
+                json!({"id":draft["id"],"expected_revision":1,"document":{"title":"Revised"}}),
+            )
+            .await,
+        );
+        assert_eq!(revised["revision"], 2);
+        assert_eq!(
+            get_draft_cover(
+                &service,
+                &owner,
+                draft["id"].as_str().unwrap(),
+                candidate["image_ref"].as_str().unwrap(),
+            )
+            .await
+            .unwrap(),
+            bytes
+        );
         assert!(get_draft_cover(
             &service,
             &other,
@@ -1215,5 +1236,87 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn in_memory_candidate_survives_draft_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = database::connect(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        database::migrate(&pool).await.unwrap();
+        configure_tokens(
+            &pool,
+            &["cook:owner-secret".into(), "cook:other-secret".into()],
+        )
+        .await
+        .unwrap();
+        let service = RecipeService::new(pool, Arc::new(FileImageStorage::new(dir.path())), None);
+        let owner = caller(&service, "Bearer owner-secret").await;
+        let other = caller(&service, "Bearer other-secret").await;
+        let draft = result_json(
+            &tool(
+                &service,
+                &owner,
+                "save_draft",
+                json!({
+                    "document":{"title":"Soup","servings":2,"body":"@tomato{200%g}"}
+                }),
+            )
+            .await,
+        );
+        let id = draft["id"].as_str().unwrap();
+        let reference = "dimg_test";
+        service.images.put(reference, b"private image").unwrap();
+        sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
+            .bind(reference)
+            .execute(&service.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at) VALUES(?,?,?,?)")
+            .bind(reference).bind(id).bind(&owner.token_id).bind("today")
+            .execute(&service.pool).await.unwrap();
+        tool(
+            &service,
+            &owner,
+            "save_draft",
+            json!({
+                "id":id,"expected_revision":1,"document":{"description":"Revised"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            get_draft_cover(&service, &owner, id, reference)
+                .await
+                .unwrap(),
+            b"private image"
+        );
+        assert!(get_draft_cover(&service, &other, id, reference)
+            .await
+            .is_err());
+        assert_eq!(
+            tool(
+                &service,
+                &owner,
+                "publish_draft",
+                json!({
+                    "id":id,"expected_revision":1,"image_ref":reference
+                })
+            )
+            .await["isError"],
+            true
+        );
+        let published = result_json(
+            &tool(
+                &service,
+                &owner,
+                "publish_draft",
+                json!({
+                    "id":id,"expected_revision":2,"image_ref":reference
+                }),
+            )
+            .await,
+        );
+        assert_eq!(published["recipe"]["image"]["ref"], reference);
     }
 }

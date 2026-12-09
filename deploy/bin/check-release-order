@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Allow deployment only for the highest published stable version."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+
+
+def check(pages, release_id):
+    candidates = []
+    for page in pages:
+        if not isinstance(page, list):
+            raise ValueError("invalid releases response")
+        for release in page:
+            if not isinstance(release, dict):
+                raise ValueError("invalid release")
+            if (type(release["draft"]) is not bool
+                    or type(release["prerelease"]) is not bool
+                    or type(release["id"]) is not int
+                    or release["id"] <= 0
+                    or not isinstance(release["tag_name"], str)):
+                raise ValueError("invalid release fields")
+            if release["draft"] or release["prerelease"]:
+                continue
+            tag = release["tag_name"]
+            match = VERSION.fullmatch(tag) if len(tag) <= 128 else None
+            if match:
+                candidates.append((tuple(map(int, match.groups())), release["id"]))
+    if not candidates:
+        raise ValueError("no published stable versions")
+    highest = max(version for version, _ in candidates)
+    if [id for version, id in candidates if version == highest] != [release_id]:
+        raise ValueError("release is not the highest published stable version")
+
+
+def main():
+    try:
+        output = subprocess.check_output([
+            "gh", "api", "--paginate", "--slurp",
+            f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
+        ])
+        pages = json.loads(output)
+        if not isinstance(pages, list):
+            raise ValueError("invalid releases response")
+        check(pages, int(os.environ["RELEASE_ID"]))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
+        print(f"::error::Release order check failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

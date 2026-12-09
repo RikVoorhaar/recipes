@@ -67,18 +67,62 @@ jobs:
           tags: ghcr.io/rikvoorhaar/recipes:${{ github.event.release.tag_name }}
 
   deploy:
-    needs: publish
+    needs: [ci, publish]
     if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
-    env:
-      SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
-      KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
-      HOST: ${{ vars.RECIPES_SSH_HOST }}
-      USER: ${{ vars.RECIPES_SSH_USER }}
-      DIGEST: ${{ needs.publish.outputs.digest }}
+    concurrency:
+      group: recipes-backup-deploy
+      cancel-in-progress: false
     steps:
+      - name: Select deployment protocol
+        id: mode
+        env:
+          APP_BACKUP_ENABLED: ${{ vars.RECIPES_APP_BACKUP_ENABLED }}
+        run: |
+          if [ "$APP_BACKUP_ENABLED" = true ]; then echo "app=true" >> "$GITHUB_OUTPUT"; else echo "app=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.ci.outputs.commit }}
+          persist-credentials: false
+      - name: Reject stale release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: python3 deploy/bin/check-release-order
+      - name: Fence prior deployment
+        id: fence
+        if: ${{ steps.mode.outputs.app == 'true' }}
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.RECIPES_SSH_HOST }}
+          USER: ${{ vars.RECIPES_SSH_USER }}
+        run: |
+          set -eu
+          [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          install -d -m 700 ~/.ssh
+          trap 'rm -f ~/.ssh/id_deploy' EXIT
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
+          if ! generation=$(ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" check); then
+            echo '::error::Prior deployment has not completed cleanly; inspect host recovery state'
+            exit 1
+          fi
+          [[ "$generation" =~ ^[0-9a-f]{64}$ ]]
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+      - name: Back up running version
+        if: ${{ steps.mode.outputs.app == 'true' }}
+        uses: ./.github/actions/book-backup
+        with:
+          branch: main
+          data-token: ${{ secrets.RECIPES_DATA_TOKEN }}
+          backup-token: ${{ secrets.RECIPES_BACKUP_TOKEN }}
+          monitor-url: ${{ secrets.RECIPES_BACKUP_MONITOR_URL }}
+          report-success: 'true'
       - name: Deploy built digest
         shell: bash
         run: |
@@ -88,4 +132,18 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
-          ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" "deploy $DIGEST"
+          if [ "$APP_BACKUP_ENABLED" = true ]; then
+            [[ "$GENERATION" =~ ^[0-9a-f]{64}$ ]]
+            command="deploy-v3 $DIGEST $GENERATION"
+          else
+            command="deploy $DIGEST"
+          fi
+          ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" "$command"
+        env:
+          APP_BACKUP_ENABLED: ${{ steps.mode.outputs.app }}
+          SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.RECIPES_SSH_HOST }}
+          USER: ${{ vars.RECIPES_SSH_USER }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          GENERATION: ${{ steps.fence.outputs.generation }}

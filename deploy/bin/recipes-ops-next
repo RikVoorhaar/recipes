@@ -1,0 +1,138 @@
+#!/usr/bin/python3 -I
+"""Restricted deploy-only helper, installed once during the backup cutover."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path("/var/lib/recipes")
+DOTENV = Path("/etc/recipes/.env")
+COMPOSE = Path("/etc/recipes/docker-compose.yml")
+IMAGE = "ghcr.io/rikvoorhaar/recipes"
+ENV = {"PATH": "/usr/bin:/bin", "HOME": "/root"}
+LOCK_FD = None
+STAGE = "validation"
+
+
+def diagnostic(stage):
+    try:
+        fd = os.open(ROOT / "operations.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as stream:
+            stream.write(f"stage={stage} category=failed\n")
+    except OSError:
+        pass
+
+
+def atomic_write(path, data):
+    fd, name = tempfile.mkstemp(prefix=".recipes-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def select_image(text, image):
+    lines = text.splitlines(keepends=True)
+    matches = [i for i, line in enumerate(lines) if re.match(r"^\s*(?:export\s+)?RECIPES_IMAGE\s*=", line)]
+    if len(matches) != 1 or not lines[matches[0]].startswith("RECIPES_IMAGE="):
+        raise ValueError("invalid image selection")
+    old = lines[matches[0]].rstrip("\r\n").removeprefix("RECIPES_IMAGE=")
+    if not re.fullmatch(re.escape(IMAGE) + r"@sha256:[0-9a-f]{64}", old):
+        raise ValueError("invalid selected image")
+    lines[matches[0]] = f"RECIPES_IMAGE={image}\n"
+    return old, "".join(lines)
+
+
+def run(*args, env=None):
+    # Keep the host lock alive in a child if the SSH parent is interrupted.
+    with tempfile.TemporaryFile(mode="w+t", dir=ROOT) as errors:
+        subprocess.run(args, check=True, env=env or ENV, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=errors,
+                       pass_fds=(LOCK_FD,) if LOCK_FD is not None else (),
+                       start_new_session=True)
+
+
+def deploy(digest):
+    global STAGE
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("invalid digest")
+    pending = ROOT / "deploy-pending.json"
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("unfinished deployment requires operator recovery")
+    original = DOTENV.read_text()
+    image = IMAGE + "@" + digest
+    old, disabled = select_image(original, "")
+    _, selected = select_image(original, image)
+    STAGE = "docker-pull"
+    run("/usr/bin/docker", "pull", image)
+    STAGE = "state-write"
+    atomic_write(pending, json.dumps({"previous": old, "candidate": image}) + "\n")
+    atomic_write(DOTENV, disabled)
+    compose = ("/usr/bin/docker", "compose", "--env-file", str(DOTENV), "-f", str(COMPOSE))
+    STAGE = "docker-compose"
+    run(*compose, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "180", "recipes",
+        env={**ENV, "RECIPES_IMAGE": image})
+    STAGE = "state-write"
+    atomic_write(ROOT / "previous-successful-image", old + "\n")
+    atomic_write(ROOT / "last-successful-image", image + "\n")
+    atomic_write(DOTENV, selected)
+    pending.unlink()
+    print("Deployment healthy")
+
+
+def main(args):
+    global LOCK_FD
+    valid_deploy = (len(args) == 3 and args[0] == "deploy-v3"
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", args[1])
+                    and re.fullmatch(r"[0-9a-f]{64}", args[2]))
+    if args != ["check"] and not valid_deploy:
+        raise ValueError("invalid operation")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ROOT / "operations.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        LOCK_FD = lock.fileno()
+        try:
+            if args == ["check"]:
+                pending = ROOT / "deploy-pending.json"
+                if pending.exists() or pending.is_symlink():
+                    raise ValueError("unfinished deployment requires operator recovery")
+                token = secrets.token_hex(32)
+                atomic_write(ROOT / "deploy-generation", token + "\n")
+                print(token)
+            else:
+                generation = ROOT / "deploy-generation"
+                if generation.is_symlink() or not generation.is_file():
+                    raise ValueError("missing deployment generation")
+                if not secrets.compare_digest(generation.read_text(), args[2] + "\n"):
+                    raise ValueError("stale deployment generation")
+                # Persist consumption before any deployment side effects, including pull.
+                atomic_write(generation, "")
+                deploy(args[1])
+        finally:
+            LOCK_FD = None
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception:
+        diagnostic(STAGE)
+        print("Recipes deployment failed; inspect the host privately.", file=sys.stderr)
+        sys.exit(1)

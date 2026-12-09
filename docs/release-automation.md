@@ -1,5 +1,10 @@
 # Release and backup automation: initial setup
 
+> **Transition in progress:** The workflows in this branch use app-owned
+> backups and are gated by `RECIPES_APP_BACKUP_ENABLED`. The legacy setup below
+> describes the currently installed helper, not the new cutover. See
+> [app-owned backup transition](app-backup-transition.md) before enabling it.
+
 Do not enable Actions until setup and checks are complete. This uses GitHub-hosted
 Actions and root-owned host scripts, not a self-hosted runner or VPS timer. It
 requires Debian, OpenSSH, sudo, Python 3, Git, Docker and Compose v2 with
@@ -110,7 +115,11 @@ requires Debian, OpenSSH, sudo, Python 3, Git, Docker and Compose v2 with
    Set repository variables `RECIPES_SSH_HOST` (DNS name or IPv4) and
    `RECIPES_SSH_USER` (`recipes-automation`). Leave
    `RECIPES_AUTOMATION_ENABLED` unset until verification. Environment approvals
-   must not indefinitely delay scheduled backups.
+   must not indefinitely delay scheduled backups. The `production`
+   environment's deployment branch/tag rules must permit both application
+   `main` (manual and scheduled backups) and the stable release tags (deploys).
+   With selected deployment branches and tags, configure separate rules such as
+   branch `main` and tag `v*`; branch permission alone does not permit tags.
 
 ## Verify and enable
 

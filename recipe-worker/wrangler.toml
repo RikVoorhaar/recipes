@@ -1,0 +1,19 @@
+name = "recipes-local-worker"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "BOOK"
+class_name = "Book"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Book"]
+
+[[r2_buckets]]
+binding = "IMAGES"
+bucket_name = "recipes-local-worker-images"

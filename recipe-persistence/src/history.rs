@@ -8,6 +8,7 @@ use worker::{durable::Storage, Error, SqlStorage};
 #[derive(Debug)]
 pub enum HistoryError {
     NotFound,
+    ImageNotFound,
     Conflict { current_revision: Option<String> },
     Internal(String),
 }
@@ -44,12 +45,31 @@ pub async fn change(
     storage: &Storage,
     request: StateChange,
 ) -> std::result::Result<RecipeDocument, HistoryError> {
+    apply(storage, request, None).await
+}
+
+/// Attach or detach an image only on a live recipe. External attachments must
+/// not use private image refs; trusted cover promotion can release its guard.
+pub async fn change_image(
+    storage: &Storage,
+    request: StateChange,
+    image: Option<String>,
+    promote_private: bool,
+) -> std::result::Result<RecipeDocument, HistoryError> {
+    apply(storage, request, Some((image, promote_private))).await
+}
+
+async fn apply(
+    storage: &Storage,
+    request: StateChange,
+    image_change: Option<(Option<String>, bool)>,
+) -> std::result::Result<RecipeDocument, HistoryError> {
     let sql = storage.sql();
     let outcome = Rc::new(RefCell::new(None));
     let captured = outcome.clone();
     let transaction = storage
         .transaction(move |_| async move {
-            let result = change_inner(&sql, request);
+            let result = change_inner(&sql, request, image_change);
             let failed = result.is_err();
             *captured.borrow_mut() = Some(result);
             if failed {
@@ -72,6 +92,7 @@ pub async fn change(
 fn change_inner(
     sql: &SqlStorage,
     request: StateChange,
+    image_change: Option<(Option<String>, bool)>,
 ) -> std::result::Result<RecipeDocument, HistoryError> {
     let source = match request.source_revision.as_deref() {
         Some(revision) => recipes::get_revision(sql, &request.recipe_id, revision)?,
@@ -82,14 +103,34 @@ fn change_inner(
         .revision
         .clone()
         .ok_or_else(|| HistoryError::Internal("revision has no identity".into()))?;
-    let image = source.image.as_ref().map(|image| image.r#ref.clone());
+    let image = match &image_change {
+        Some((image, false)) => {
+            if let Some(reference) = image {
+                let rows: Vec<Count> = sql.exec(
+                    "SELECT count(*) AS count FROM private_image_refs WHERE image_ref=?",
+                    vec![reference.as_str().into()],
+                )?.to_array()?;
+                if rows.first().is_some_and(|row| row.count != 0) {
+                    return Err(HistoryError::ImageNotFound);
+                }
+            }
+            image.clone()
+        }
+        Some((image, true)) => image.clone(),
+        None => source.image.as_ref().map(|image| image.r#ref.clone()),
+    };
     let body = source.body.clone();
     let write: RecipeWrite = serde_json::from_value(
         serde_json::to_value(source).map_err(|error| HistoryError::Internal(error.to_string()))?,
     )
     .map_err(|error| HistoryError::Internal(error.to_string()))?;
+    let query = if image_change.is_some() {
+        "UPDATE recipes SET current_revision_id=?,deleted=? WHERE id=? AND current_revision_id=? AND deleted=0"
+    } else {
+        "UPDATE recipes SET current_revision_id=?,deleted=? WHERE id=? AND current_revision_id=?"
+    };
     let updated = sql.exec(
-        "UPDATE recipes SET current_revision_id=?,deleted=? WHERE id=? AND current_revision_id=?",
+        query,
         vec![
             request.new_revision.as_str().into(),
             i64::from(request.deleted).into(),
@@ -122,6 +163,9 @@ fn change_inner(
         image.as_deref(),
     )
     .map_err(|error| HistoryError::Internal(format!("{error:?}")))?;
+    if let Some((Some(reference), true)) = &image_change {
+        sql.exec("DELETE FROM private_image_refs WHERE image_ref=?", vec![reference.as_str().into()])?;
+    }
     let rows: Vec<Count> = sql
         .exec(
             "SELECT count(*) AS count FROM ingredient_occurrences WHERE revision_id=?",

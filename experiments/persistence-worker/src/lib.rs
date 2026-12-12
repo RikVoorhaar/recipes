@@ -660,8 +660,62 @@ impl DurableObject for Book {
                 ));
             }
         }
+        if path == "/search" {
+            use recipe_core::search::SearchQuery;
+            use recipe_persistence::search::{search, SearchError};
+            use serde_json::json;
+            sql.exec("INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_a','rev_a',0),('rcp_b','rev_b',0),('rcp_c','rev_c',1);
+                INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted,image_ref,reference_json) VALUES
+                ('rev_a','rcp_a','2026-01-01T00:00:00Z','cook','Apple soup','warm',2,'[\"dinner\"]','@apple and @salt',0,'img_a','[]'),
+                ('rev_b','rcp_b','2026-02-01T00:00:00Z','cook','Bean stew','warm',4,'[\"dinner\",\"vegan\"]','@bean and @salt',0,NULL,'[]'),
+                ('rev_c','rcp_c','2026-03-01T00:00:00Z','cook','Carrot','',1,'[]','@carrot',1,NULL,'[]');
+                INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_apple','apple','apple'),('ing_salt','salt','salt'),('ing_bean','bean','bean');
+                INSERT INTO ingredients(id,name,normalized_name,redirect_to) VALUES('ing_old','old salt','old salt','ing_salt');
+                INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES('sea salt','sea salt','ing_salt');
+                INSERT INTO ingredient_occurrences(revision_id,ordinal,wording,normalized_wording,ingredient_id) VALUES
+                ('rev_a',0,'apple','apple','ing_apple'),('rev_a',1,'salt','salt','ing_salt'),
+                ('rev_b',0,'bean','bean','ing_bean'),('rev_b',1,'salt','salt','ing_salt')",None)?;
+            let query = |value| -> SearchQuery { serde_json::from_value(value).unwrap() };
+            let call = |value| {
+                search(&sql, query(value)).map_err(|error| Error::RustError(format!("{error:?}")))
+            };
+            let all = call(json!({}))?;
+            if all.len() != 2 || all[0]["id"] != "rcp_a" || all[1]["id"] != "rcp_b" {
+                return Err(Error::RustError("default search order incorrect".into()));
+            }
+            let alias = call(json!({"ingredients":"sea salt,bean","ingredient_mode":"all"}))?;
+            if alias.len() != 1
+                || alias[0]["id"] != "rcp_b"
+                || alias[0]["matched_ingredients"] != json!(["bean", "salt"])
+            {
+                return Err(Error::RustError("ingredient alias search incorrect".into()));
+            }
+            if !call(json!({"ingredients":"salt,unknown","ingredient_mode":"all"}))?.is_empty()
+                || call(json!({"ingredients":"salt,unknown","ingredient_mode":"any"}))?.len() != 2
+                || call(json!({"exclude_ingredients":"bean"}))?.len() != 1
+                || call(json!({"tags":"vegan","has_image":false}))?.len() != 1
+                || call(json!({"include_deleted":true}))?.len() != 3
+                || call(json!({"sort":"updated","limit":1}))?[0]["id"] != "rcp_b"
+                || call(json!({"updated_since":"2026-01-15T00:00:00Z"}))?.len() != 1
+                || call(json!({"q":"apple"}))?[0]["snippet"] != "@apple and @salt"
+                || call(json!({"ingredients":"ing_old"}))?.len() != 2
+                || call(json!({"exclude_ingredients":"ing_old"}))?.len() != 0
+                || call(json!({"tags":"vegan,missing","tag_mode":"any","min_servings":4}))?[0]["id"]
+                    != "rcp_b"
+                || call(json!({"sort":"title","offset":1,"limit":1}))?[0]["id"] != "rcp_b"
+                || call(json!({"updated_since":"2026-02-01T01:00:00+01:00"}))?.len() != 1
+                || !matches!(
+                    search(&sql, query(json!({"sort":"wrong"}))),
+                    Err(SearchError::InvalidRequest(_))
+                )
+            {
+                return Err(Error::RustError(
+                    "structured search filters incorrect".into(),
+                ));
+            }
+        }
         Response::ok(format!(
-            "{} contract passed v9",
+            "{} contract passed v10",
             path.trim_start_matches('/')
         ))
     }

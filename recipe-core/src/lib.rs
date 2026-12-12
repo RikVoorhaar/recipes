@@ -7,6 +7,7 @@ pub mod drafts;
 pub mod mcp_protocol;
 pub mod recipe_web;
 pub mod scaling;
+pub mod search;
 pub mod validation;
 
 pub fn escape_html(value: &str) -> String {

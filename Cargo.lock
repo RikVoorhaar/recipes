@@ -3062,10 +3062,12 @@ dependencies = [
 name = "recipe-persistence"
 version = "0.1.0"
 dependencies = [
+ "cooklang",
  "recipe-core",
  "serde",
  "serde_json",
  "sha2",
+ "uuid",
  "worker",
 ]
 

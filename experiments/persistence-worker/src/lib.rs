@@ -358,6 +358,177 @@ impl DurableObject for Book {
                 ));
             }
         }
-        Response::ok(format!("{} contract passed v2", path.trim_start_matches('/')))
+        if path == "/publish" {
+            use recipe_core::drafts::DraftWrite;
+            use recipe_persistence::{
+                drafts::save,
+                publication::{publish, PublishError, PublishRequest},
+            };
+            use serde_json::json;
+            sql.exec("INSERT INTO api_tokens(token_hash,label,id,created_at,revoked) VALUES('hash','owner','owner','2026',0);
+                INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_salt','salt','salt');
+                INSERT INTO ingredient_aliases(normalized_alias,alias,ingredient_id) VALUES('sea salt','sea salt','ing_salt');", None)?;
+            let write = |v| -> DraftWrite { serde_json::from_value(v).unwrap() };
+            save(&storage,"owner".into(),"d1".into(),write(json!({"document":{"title":"Soup","servings":2,"body":"Add @sea salt{1%g} and @tomato{2}."}})),"2026".into()).await.map_err(|error| Error::RustError(format!("{error:?}")))?;
+            sql.exec(
+                "INSERT INTO private_image_refs(image_ref) VALUES('dimg_selected'),('dimg_other'),('dimg_foreign');
+                INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at)
+                  VALUES('dimg_selected','d1','owner','2026'),('dimg_other','d1','owner','2026'),('dimg_foreign','d1','other','2026')",
+                None,
+            )?;
+            let request =
+                |draft: &str, expected, image: Option<&str>, recipe: &str, revision: &str| {
+                    PublishRequest {
+                        owner: "owner".into(),
+                        author: "cook".into(),
+                        draft_id: draft.into(),
+                        expected_revision: expected,
+                        selected_image: image.map(str::to_owned),
+                        new_recipe_id: recipe.into(),
+                        new_revision_id: revision.into(),
+                        timestamp: "2026".into(),
+                    }
+                };
+            let mut other = request("d1", 1, Some("dimg_selected"), "rcp_other", "rev_other");
+            other.owner = "other".into();
+            if !matches!(
+                publish(&storage, other).await,
+                Err(PublishError::Conflict { .. })
+            ) || !matches!(
+                publish(&storage, request("d1", 2, None, "rcp_stale", "rev_stale")).await,
+                Err(PublishError::Conflict { .. })
+            ) {
+                return Err(Error::RustError(
+                    "publication did not enforce owner and revision".into(),
+                ));
+            }
+            let wrong = publish(
+                &storage,
+                request("d1", 1, Some("dimg_unknown"), "rcp_bad", "rev_bad"),
+            )
+            .await;
+            if !matches!(wrong, Err(PublishError::NotFound(_)))
+                || !matches!(
+                    publish(
+                        &storage,
+                        request("d1", 1, Some("dimg_foreign"), "rcp_bad", "rev_bad")
+                    )
+                    .await,
+                    Err(PublishError::NotFound(_))
+                )
+                || recipe_persistence::drafts::get(&sql, "owner", "d1")?.is_none()
+            {
+                return Err(Error::RustError("invalid candidate changed draft".into()));
+            }
+            let published = publish(
+                &storage,
+                request("d1", 1, Some("dimg_selected"), "rcp_new", "rev_new"),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if published.recipe_id != "rcp_new"
+                || published.revision_id != "rev_new"
+                || recipe_persistence::drafts::get(&sql, "owner", "d1")?.is_some()
+            {
+                return Err(Error::RustError("publication did not consume draft".into()));
+            }
+            if !matches!(
+                publish(&storage, request("d1", 1, None, "rcp_repeat", "rev_repeat")).await,
+                Err(PublishError::Conflict { .. })
+            ) {
+                return Err(Error::RustError("draft was published twice".into()));
+            }
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipe_revisions WHERE id='rev_new' AND recipe_id='rcp_new' AND image_ref='dimg_selected'",None)?.to_array()?;
+            let derived: Vec<Count> = sql.exec("SELECT count(*) AS count FROM ingredient_occurrences o JOIN ingredient_resolution_provenance p ON p.revision_id=o.revision_id AND p.ordinal=o.ordinal AND p.ingredient_id=o.ingredient_id WHERE o.revision_id='rev_new' AND (o.ingredient_id='ing_salt' OR o.wording='tomato')",None)?.to_array()?;
+            let privacy: Vec<ImageCounts> = sql.exec("SELECT (SELECT count(*) FROM private_image_refs WHERE image_ref='dimg_selected') AS candidates, (SELECT count(*) FROM private_image_refs WHERE image_ref='dimg_other') AS private_refs",None)?.to_array()?;
+            if rows[0].count != 1
+                || derived[0].count != 2
+                || privacy[0].candidates != 0
+                || privacy[0].private_refs != 1
+            {
+                return Err(Error::RustError(
+                    "publication data or image privacy incorrect".into(),
+                ));
+            }
+            save(
+                &storage,
+                "owner".into(),
+                "edit".into(),
+                write(json!({"recipe_id":"rcp_new","document":{"title":"Edited"}})),
+                "2026".into(),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            sql.exec(
+                "UPDATE recipes SET current_revision_id='another' WHERE id='rcp_new'",
+                None,
+            )?;
+            if !matches!(
+                publish(&storage, request("edit", 1, None, "unused", "rev_edit")).await,
+                Err(PublishError::Conflict { .. })
+            ) || recipe_persistence::drafts::get(&sql, "owner", "edit")?.is_none()
+            {
+                return Err(Error::RustError("stale edit was published".into()));
+            }
+            sql.exec(
+                "UPDATE recipes SET current_revision_id='rev_new' WHERE id='rcp_new'",
+                None,
+            )?;
+            publish(&storage, request("edit", 1, None, "unused", "rev_edit"))
+                .await
+                .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.id='rcp_new' AND r.id='rev_edit' AND r.title='Edited' AND r.image_ref='dimg_selected'",None)?.to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError(
+                    "published edit lost image or identity".into(),
+                ));
+            }
+            save(
+                &storage,
+                "owner".into(),
+                "failing".into(),
+                write(json!({"document":{"title":"Fail","servings":1,"body":"@carrot{1}."}})),
+                "2026".into(),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            sql.exec("INSERT INTO private_image_refs(image_ref) VALUES('dimg_fail'); INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at) VALUES('dimg_fail','failing','owner','2026');
+                CREATE TRIGGER fail_derived AFTER INSERT ON ingredient_occurrences WHEN NEW.revision_id='rev_fail' BEGIN SELECT RAISE(FAIL,'injected failure'); END",None)?;
+            if !matches!(
+                publish(
+                    &storage,
+                    request("failing", 1, Some("dimg_fail"), "rcp_fail", "rev_fail")
+                )
+                .await,
+                Err(PublishError::Internal(_))
+            ) {
+                return Err(Error::RustError(
+                    "injected publication failure was accepted".into(),
+                ));
+            }
+            let rolled_back: Vec<Count> = sql.exec("SELECT (SELECT count(*) FROM recipes WHERE id='rcp_fail') + (SELECT count(*) FROM recipe_revisions WHERE id='rev_fail') + (SELECT count(*) FROM ingredients WHERE normalized_name='carrot') AS count",None)?.to_array()?;
+            let protected: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipe_drafts d JOIN draft_cover_candidates c ON c.draft_id=d.id JOIN private_image_refs p ON p.image_ref=c.image_ref WHERE d.id='failing' AND p.image_ref='dimg_fail'",None)?.to_array()?;
+            if rolled_back[0].count != 0 || protected[0].count != 1 {
+                return Err(Error::RustError(
+                    "publication failure was not rolled back".into(),
+                ));
+            }
+            save(&storage,"owner".into(),"invalid".into(),write(json!({"document":{"title":"Bad","servings":1,"body":">> servings: 1\n@rice{100%g}"}})),"2026".into()).await.map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if !matches!(
+                publish(
+                    &storage,
+                    request("invalid", 1, None, "rcp_invalid", "rev_invalid")
+                )
+                .await,
+                Err(PublishError::InvalidCooklang(_))
+            ) || recipe_persistence::drafts::get(&sql, "owner", "invalid")?.is_none()
+            {
+                return Err(Error::RustError("invalid Cooklang was published".into()));
+            }
+        }
+        Response::ok(format!(
+            "{} contract passed v5",
+            path.trim_start_matches('/')
+        ))
     }
 }

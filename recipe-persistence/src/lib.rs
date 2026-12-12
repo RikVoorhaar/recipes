@@ -8,4 +8,6 @@ pub mod drafts;
 #[cfg(target_arch = "wasm32")]
 pub mod durable;
 #[cfg(target_arch = "wasm32")]
+pub mod publication;
+#[cfg(target_arch = "wasm32")]
 pub mod tokens;

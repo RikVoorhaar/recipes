@@ -75,6 +75,99 @@ pub fn list(sql: &SqlStorage) -> Result<Vec<RecipeDocument>> {
     rows.into_iter().map(RevisionRow::document).collect()
 }
 
+/// A current public recipe together with its publication date.
+#[derive(Debug)]
+pub struct PublicRecipe {
+    pub recipe: RecipeDocument,
+    pub added: String,
+}
+
+#[derive(Deserialize)]
+struct PublicRow {
+    id: String,
+    recipe_id: String,
+    created_at: String,
+    author_label: String,
+    title: String,
+    description: String,
+    servings: i64,
+    tags: String,
+    defining_ingredients: Option<String>,
+    source_url: Option<String>,
+    reference_json: String,
+    notes: Option<String>,
+    body: String,
+    deleted: i64,
+    image_ref: Option<String>,
+    added: String,
+}
+
+impl PublicRow {
+    fn revision(self) -> RevisionRow {
+        RevisionRow {
+            id: self.id,
+            recipe_id: self.recipe_id,
+            created_at: self.created_at,
+            author_label: self.author_label,
+            title: self.title,
+            description: self.description,
+            servings: self.servings,
+            tags: self.tags,
+            defining_ingredients: self.defining_ingredients,
+            source_url: self.source_url,
+            reference_json: self.reference_json,
+            notes: self.notes,
+            body: self.body,
+            deleted: self.deleted,
+            image_ref: self.image_ref,
+        }
+    }
+}
+
+/// Current non-deleted recipes. `newest` orders by publication date, otherwise
+/// by case-insensitive title with identity as a stable tie-breaker.
+pub fn public_list(sql: &SqlStorage, newest: bool) -> Result<Vec<PublicRecipe>> {
+    let order = if newest {
+        "added DESC, r.title COLLATE NOCASE, p.id"
+    } else {
+        "r.title COLLATE NOCASE, p.id"
+    };
+    let rows: Vec<PublicRow> = sql.exec(
+        &format!(
+            "SELECT {COLUMNS}, COALESCE(p.added_at,(SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) AS added FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.deleted=0 ORDER BY {order}"
+        ),
+        None,
+    )?.to_array()?;
+    rows.into_iter()
+        .map(|row| {
+            let added = row.added.clone();
+            Ok(PublicRecipe {
+                added,
+                recipe: row.revision().document()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+pub fn public_get(sql: &SqlStorage, id: &str) -> Result<Option<PublicRecipe>> {
+    let rows: Vec<PublicRow> = sql.exec(
+        &format!(
+            "SELECT {COLUMNS}, COALESCE(p.added_at,(SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) AS added FROM recipe_revisions r JOIN recipes p ON p.current_revision_id=r.id WHERE p.id=? AND p.deleted=0 AND r.deleted=0"
+        ),
+        vec![id.into()],
+    )?.to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| {
+            let added = row.added.clone();
+            Ok(PublicRecipe {
+                added,
+                recipe: row.revision().document()?,
+            })
+        })
+        .transpose()
+}
+
 pub(crate) fn list_all(sql: &SqlStorage) -> Result<Vec<RevisionRow>> {
     let rows: Vec<RevisionRow> = sql.exec(
         &format!("SELECT {COLUMNS} FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id ORDER BY r.title COLLATE NOCASE"),

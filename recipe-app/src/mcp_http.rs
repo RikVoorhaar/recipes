@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::{authorize_secret, caller_is_active, mcp, RecipeService};
 
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(origin) else {
+    let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
     matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin

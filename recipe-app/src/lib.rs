@@ -62,7 +62,7 @@ pub(crate) struct RecipeService {
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
     mcp_allowed_origins: Arc<Vec<String>>,
-    public_base_url: Option<reqwest::Url>,
+    public_base_url: Option<url::Url>,
     token_activity: Arc<TokenActivity>,
     pdf_cache: Arc<pdf::PdfCache>,
     pdf_warming: Arc<tokio::sync::Semaphore>,
@@ -141,7 +141,7 @@ pub fn app_with_public_base_url(
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
-    public_base_url: Option<reqwest::Url>,
+    public_base_url: Option<url::Url>,
 ) -> Router {
     app_router(
         pool,
@@ -186,7 +186,7 @@ fn app_router(
     images: Arc<dyn ImageStorage>,
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
-    public_base_url: Option<reqwest::Url>,
+    public_base_url: Option<url::Url>,
 ) -> Router {
     let mut state = RecipeService::new(pool, images, cover_generator);
     state.mcp_allowed_origins = Arc::new(allowed_origins);
@@ -957,74 +957,14 @@ async fn render_pdf_response(
 }
 
 fn single_pdf_disposition(title: &str) -> HeaderValue {
-    // Keep filenames safe on common filesystems, and never put user input
-    // directly into a quoted HTTP header value.
-    let mut name = String::new();
-    for ch in title.chars() {
-        let ch = if ch.is_control()
-            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
-            '_'
-        } else {
-            ch
-        };
-        if name.len() + ch.len_utf8() > 120 {
-            break;
-        }
-        name.push(ch);
-    }
-    let name = name.trim().trim_matches('.').trim();
-    let name = if name.is_empty() { "recipe" } else { name };
-    // Windows treats these device names as reserved even with an extension.
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    let name = if reserved {
-        format!("_{name}")
-    } else {
-        name.to_owned()
-    };
-    let fallback: String = name
-        .chars()
-        .map(|ch| if ch.is_ascii() && ch != '%' { ch } else { '_' })
-        .collect();
-    let filename = format!("{name}.pdf");
-    let mut encoded = String::new();
-    for byte in filename.bytes() {
-        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            use std::fmt::Write;
-            write!(encoded, "%{byte:02X}").unwrap();
-        }
-    }
-    HeaderValue::from_str(&format!(
-        "attachment; filename=\"{fallback}.pdf\"; filename*=UTF-8''{encoded}"
-    ))
-    .expect("sanitized PDF filename is a valid header")
+    HeaderValue::from_str(&recipe_core::pdf_meta::pdf_disposition(title))
+        .expect("sanitized PDF filename is a valid header")
 }
 
 fn collection_pdf_disposition(recipes: &[RevisionRow]) -> HeaderValue {
-    if recipes.len() == 1 {
-        return single_pdf_disposition(&recipes[0].title);
-    }
-    // Leave room for the count suffix, even for unusually long titles.
-    let mut title = String::new();
-    for ch in recipes[0].title.chars().flat_map(char::to_lowercase) {
-        let ch = if ch.is_whitespace() { '-' } else { ch };
-        if title.len() + ch.len_utf8() > 80 {
-            break;
-        }
-        title.push(ch);
-    }
-    single_pdf_disposition(&format!(
-        "{}-and-{}-more",
-        title.trim_matches('-'),
-        recipes.len() - 1
-    ))
+    let titles: Vec<&str> = recipes.iter().map(|recipe| recipe.title.as_str()).collect();
+    HeaderValue::from_str(&recipe_core::pdf_meta::collection_pdf_disposition(&titles))
+        .expect("sanitized PDF filename is a valid header")
 }
 
 #[test]

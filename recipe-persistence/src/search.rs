@@ -28,7 +28,7 @@ struct Occurrence {
     wording: String,
 }
 
-fn resolve(sql: &SqlStorage, value: &str) -> worker::Result<Option<String>> {
+pub fn resolve(sql: &SqlStorage, value: &str) -> worker::Result<Option<String>> {
     let normalized = normalize(value);
     let rows: Vec<IngredientId> = sql.exec(
         "SELECT COALESCE(redirect_to,id) AS id FROM ingredients WHERE id=? OR normalized_name=? UNION SELECT COALESCE(i.redirect_to,i.id) AS id FROM ingredient_aliases a JOIN ingredients i ON i.id=a.ingredient_id WHERE a.normalized_alias=? LIMIT 1",

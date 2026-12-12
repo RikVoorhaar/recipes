@@ -3059,6 +3059,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "recipe-persistence"
+version = "0.1.0"
+dependencies = [
+ "recipe-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "worker",
+]
+
+[[package]]
 name = "recipe-storage"
 version = "0.1.0"
 dependencies = [

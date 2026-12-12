@@ -1,0 +1,244 @@
+use serde::Deserialize;
+use sha2::{Digest, Sha256, Sha384};
+use worker::*;
+
+// Each request gets an isolated throwaway object. Never deploy this harness.
+#[event(fetch)]
+async fn fetch(request: Request, env: Env, _: Context) -> Result<Response> {
+    let namespace = env.durable_object("BOOK")?;
+    namespace
+        .unique_id()?
+        .get_stub()?
+        .fetch_with_request(request)
+        .await
+}
+
+#[durable_object]
+pub struct Book {
+    state: State,
+}
+
+#[derive(Deserialize)]
+struct Count {
+    count: i64,
+}
+
+#[derive(Deserialize)]
+struct ImageCounts {
+    candidates: i64,
+    private_refs: i64,
+}
+
+impl DurableObject for Book {
+    fn new(state: State, _: Env) -> Self {
+        Self { state }
+    }
+
+    async fn fetch(&self, request: Request) -> Result<Response> {
+        let storage = self.state.storage();
+        let sql = storage.sql();
+        let path = request.path();
+        if path == "/upgrade" || path == "/rollback" || path == "/gap" {
+            sql.exec("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)", None)?;
+            let previous = [
+                (
+                    "bootstrap",
+                    include_str!("../../../recipe-app/migrations/0001_bootstrap.sql"),
+                ),
+                (
+                    "recipes",
+                    include_str!("../../../recipe-app/migrations/0002_recipes.sql"),
+                ),
+                (
+                    "derived ingredients",
+                    include_str!("../../../recipe-app/migrations/0003_derived_ingredients.sql"),
+                ),
+                (
+                    "ingredient resolution provenance",
+                    include_str!(
+                        "../../../recipe-app/migrations/0004_ingredient_resolution_provenance.sql"
+                    ),
+                ),
+                (
+                    "images",
+                    include_str!("../../../recipe-app/migrations/0005_images.sql"),
+                ),
+                (
+                    "drafts",
+                    include_str!("../../../recipe-app/migrations/0006_drafts.sql"),
+                ),
+                (
+                    "draft cover candidates",
+                    include_str!("../../../recipe-app/migrations/0007_draft_cover_candidates.sql"),
+                ),
+            ];
+            for (index, (description, script)) in previous.iter().enumerate() {
+                sql.exec(script, None)?;
+                sql.exec(
+                    "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(?,?,1,?,0)",
+                    vec![(index as i64 + 1).into(), (*description).into(), Sha384::digest(script.as_bytes()).to_vec().into()],
+                )?;
+            }
+            sql.exec("INSERT INTO api_tokens(token_hash,label) VALUES('hash','owner');
+                INSERT INTO recipe_drafts(id,owner_token_hash,revision,document,created_at,updated_at)
+                  VALUES('draft','hash',1,'{}','2026','2026'),('orphan','lost',1,'{}','2026','2026');
+                INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_hash,draft_revision,created_at)
+                  VALUES('dimg_owner','draft','hash',1,'2026'),('dimg_orphan','orphan','lost',1,'2026');", None)?;
+            if path == "/gap" {
+                let later = [
+                    (
+                        8,
+                        "token identity",
+                        include_str!("../../../recipe-app/migrations/0008_token_identity.sql"),
+                    ),
+                    (
+                        9,
+                        "recipe references",
+                        include_str!("../../../recipe-app/migrations/0009_recipe_references.sql"),
+                    ),
+                    (
+                        10,
+                        "defining ingredients",
+                        include_str!(
+                            "../../../recipe-app/migrations/0010_defining_ingredients.sql"
+                        ),
+                    ),
+                    (
+                        12,
+                        "draft cover identity",
+                        include_str!(
+                            "../../../recipe-app/migrations/0012_draft_cover_identity.sql"
+                        ),
+                    ),
+                ];
+                for (version, description, script) in later {
+                    sql.exec(script, None)?;
+                    sql.exec(
+                        "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(?,?,1,?,0)",
+                        vec![version.into(), description.into(), Sha384::digest(script.as_bytes()).to_vec().into()],
+                    )?;
+                }
+            }
+        }
+        if path == "/rollback" {
+            sql.exec("CREATE INDEX api_tokens_id ON api_tokens(label)", None)?;
+            if recipe_persistence::durable::migrate(&storage).await.is_ok() {
+                return Err(Error::RustError("broken migration was accepted".into()));
+            }
+            let rows: Vec<Count> = sql
+                .exec("SELECT count(*) AS count FROM _sqlx_migrations", None)?
+                .to_array()?;
+            if rows[0].count != 7 || sql.exec("SELECT id FROM api_tokens", None).is_ok() {
+                return Err(Error::RustError(
+                    "failed migration did not roll back".into(),
+                ));
+            }
+            let rows: Vec<Count> = sql
+                .exec("SELECT count(*) AS count FROM recipe_drafts WHERE id='draft' AND owner_token_hash='hash'", None)?
+                .to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError("rollback changed the draft".into()));
+            }
+            return Response::ok("rollback contract passed");
+        }
+        recipe_persistence::durable::migrate(&storage).await?;
+        recipe_persistence::durable::migrate(&storage).await?;
+        let rows: Vec<Count> = sql
+            .exec("SELECT count(*) AS count FROM _sqlx_migrations", None)?
+            .to_array()?;
+        if rows[0].count != 12 {
+            return Err(Error::RustError("wrong migration count".into()));
+        }
+        if path == "/upgrade" || path == "/gap" {
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipe_drafts d JOIN api_tokens t ON d.owner_token_id=t.id WHERE d.id='draft' AND t.token_hash='hash' AND d.document='{}'", None)?.to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError("draft ownership was not preserved".into()));
+            }
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipe_drafts d JOIN api_tokens t ON d.owner_token_id=t.id JOIN draft_cover_candidates c ON c.draft_id=d.id AND c.owner_token_id=t.id WHERE d.id='orphan' AND t.token_hash='lost' AND t.revoked=1 AND c.image_ref='dimg_orphan'", None)?.to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError(
+                    "orphaned draft or cover was not preserved".into(),
+                ));
+            }
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM draft_cover_candidates c JOIN api_tokens t ON c.owner_token_id=t.id WHERE c.image_ref='dimg_owner' AND t.token_hash='hash'", None)?.to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError("cover ownership was not preserved".into()));
+            }
+        }
+        if path == "/invalid" {
+            sql.exec(
+                "UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=1",
+                None,
+            )?;
+            if recipe_persistence::durable::migrate(&storage).await.is_ok() {
+                return Err(Error::RustError("invalid checksum was accepted".into()));
+            }
+        }
+        if path == "/auth" {
+            let hash = format!("{:x}", Sha256::digest(b"secret"));
+            sql.exec("INSERT INTO api_tokens(token_hash,label,id,created_at,revoked) VALUES(?, 'owner', 'token', '2026', 0)", vec![hash.clone().into()])?;
+            if recipe_persistence::tokens::authorize(&sql, "wrong", "2026-02")?.is_some() {
+                return Err(Error::RustError("accepted wrong secret".into()));
+            }
+            let caller = recipe_persistence::tokens::authorize(&sql, "secret", "2026-02")?
+                .ok_or_else(|| Error::RustError("rejected valid token".into()))?;
+            if caller.label != "owner" || !recipe_persistence::tokens::is_active(&sql, &caller)? {
+                return Err(Error::RustError("invalid caller identity".into()));
+            }
+            recipe_persistence::tokens::record_activity(&sql, &caller, "2026-01")?;
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM api_tokens WHERE id='token' AND last_used_at='2026-02'", None)?.to_array()?;
+            if rows[0].count != 1 {
+                return Err(Error::RustError(
+                    "token activity timestamp regressed".into(),
+                ));
+            }
+            sql.exec(
+                "UPDATE api_tokens SET token_hash='rotated' WHERE id='token'",
+                None,
+            )?;
+            recipe_persistence::tokens::record_activity(&sql, &caller, "2026-03")?;
+            let rows: Vec<Count> = sql.exec("SELECT count(*) AS count FROM api_tokens WHERE id='token' AND last_used_at='2026-02'", None)?.to_array()?;
+            if recipe_persistence::tokens::is_active(&sql, &caller)? || rows[0].count != 1 {
+                return Err(Error::RustError(
+                    "rotation did not invalidate caller".into(),
+                ));
+            }
+            sql.exec(
+                "UPDATE api_tokens SET token_hash=?, revoked=1 WHERE id='token'",
+                vec![hash.into()],
+            )?;
+            if recipe_persistence::tokens::is_active(&sql, &caller)?
+                || recipe_persistence::tokens::authorize(&sql, "secret", "2026-03")?.is_some()
+            {
+                return Err(Error::RustError("accepted revoked token".into()));
+            }
+        }
+        if path == "/drafts" {
+            sql.exec("INSERT INTO recipe_drafts(id,owner_token_id,revision,document,created_at,updated_at) VALUES
+                ('d1','owner',2,'{\"title\":\"Soup\"}','2026','2026'),
+                ('d2','other',1,'{}','2026','2026');
+                INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at) VALUES('dimg_test','d1','owner','2026');
+                INSERT INTO private_image_refs(image_ref) VALUES('dimg_test')", None)?;
+            let draft = recipe_persistence::drafts::get(&sql, "owner", "d1")?
+                .ok_or_else(|| Error::RustError("owner cannot read draft".into()))?;
+            if draft.revision != 2
+                || draft.document["title"] != "Soup"
+                || recipe_persistence::drafts::get(&sql, "other", "d1")?.is_some()
+                || recipe_persistence::drafts::list(&sql, "owner")?.len() != 1
+                || recipe_persistence::drafts::discard(&sql, "other", "d1", 2)?
+                || recipe_persistence::drafts::discard(&sql, "owner", "d1", 1)?
+                || !recipe_persistence::drafts::discard(&sql, "owner", "d1", 2)?
+                || recipe_persistence::drafts::get(&sql, "owner", "d1")?.is_some()
+            {
+                return Err(Error::RustError("draft access contract failed".into()));
+            }
+            let rows: Vec<ImageCounts> = sql.exec("SELECT (SELECT count(*) FROM draft_cover_candidates WHERE image_ref='dimg_test') AS candidates, (SELECT count(*) FROM private_image_refs WHERE image_ref='dimg_test') AS private_refs", None)?.to_array()?;
+            if rows[0].candidates != 0 || rows[0].private_refs != 1 {
+                return Err(Error::RustError(
+                    "discard did not preserve image privacy".into(),
+                ));
+            }
+        }
+        Response::ok(format!("{} contract passed", path.trim_start_matches('/')))
+    }
+}

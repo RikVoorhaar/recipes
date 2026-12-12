@@ -1,5 +1,9 @@
 # Cloudflare Worker application
 
+> For the current migration status, the measured bundle, and the Free-plan CPU
+> and subrequest limits, see
+> [cloudflare-migration-status.md](cloudflare-migration-status.md).
+
 The Worker implementation runs the cookbook from a single SQLite-backed Durable
 Object and stores immutable images in R2. It serves the public site, recipe
 PDFs, images and the MCP endpoint. Local Wrangler checks cover the complete

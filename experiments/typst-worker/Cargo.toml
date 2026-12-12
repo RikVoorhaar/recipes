@@ -10,6 +10,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+recipe-core = { path = "../../recipe-core" }
+cooklang = "0.19"
 worker = "0.9"
 typst-as-lib = "=0.14.0"
 typst = "=0.13.0"

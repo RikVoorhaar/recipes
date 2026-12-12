@@ -3006,6 +3006,7 @@ dependencies = [
  "libsqlite3-sys",
  "lopdf",
  "pdf-extract",
+ "recipe-core",
  "reqwest",
  "serde",
  "serde_json",
@@ -3021,8 +3022,17 @@ dependencies = [
  "typst-as-lib",
  "typst-layout",
  "typst-pdf",
- "unicode-casefold",
  "uuid",
+]
+
+[[package]]
+name = "recipe-core"
+version = "0.1.0"
+dependencies = [
+ "cooklang",
+ "serde",
+ "serde_json",
+ "unicode-casefold",
 ]
 
 [[package]]

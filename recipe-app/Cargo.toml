@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+recipe-core = { path = "../recipe-core" }
 axum.workspace = true
 config.workspace = true
 serde.workspace = true
@@ -19,7 +20,6 @@ subtle.workspace = true
 uuid.workspace = true
 cooklang.workspace = true
 chrono.workspace = true
-unicode-casefold.workspace = true
 image.workspace = true
 typst-as-lib.workspace = true
 typst.workspace = true

@@ -2,13 +2,13 @@
 
 This is an isolated experiment for issue #69, not an app deployment. It compiles
 the production `pdf.rs` directly, including its fit checks and repeated layouts,
-and the production generated-image normalizer. The input structs are mirrors,
-not the app's actual scaled recipe path. The included chicken soup print view is
-hand-transcribed from the checked-in stage4 sample, with its checked-in cover;
-it has no private recipe data or credentials. The normalizer and PDF endpoints
-exercise separate operations, as they do in the app.
+and the production generated-image normalizer. It uses the app's shared recipe
+validation and scaling paths to parse the checked-in chicken soup sample and
+cover; it has no
+private recipe data or credentials. The normalizer and PDF endpoints exercise
+separate operations, as they do in the app.
 
-The probe does **not** exercise Cooklang parsing, persistence, authentication,
+The probe does **not** exercise persistence, authentication,
 the app's routes, cache warming, PDF collection stitching, or external image
 generation. Local success is not proof of free-plan viability.
 

@@ -14,7 +14,6 @@ mod mcp_http;
 mod pdf;
 mod persistence;
 mod public_assets;
-mod recipe_web;
 pub mod schema;
 pub mod storage;
 pub mod token;
@@ -34,6 +33,12 @@ use public_assets::{
     public_font, public_ingredient_filter, public_recipe_selection, public_recipe_sort,
     public_stylesheet, INGREDIENT_FILTER_JS, PUBLIC_CSS, RECIPE_SELECTION_JS, RECIPE_SORT_JS,
 };
+#[cfg(test)]
+use recipe_core::InstructionPart;
+use recipe_core::{escape_html, normalize, recipe_web, ScaledRecipe};
+pub use recipe_core::{
+    DefiningIngredient, ImageReference, RecipeDocument, RecipeReference, RecipeWrite,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
@@ -45,7 +50,6 @@ use std::{
 };
 use storage::{FileImageStorage, ImageStorage};
 use subtle::ConstantTimeEq;
-use unicode_casefold::UnicodeCaseFold;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -235,16 +239,9 @@ pub(crate) struct ApiError {
     #[serde(skip_serializing_if = "Option::is_none")]
     current_revision_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    diagnostics: Option<Vec<Diagnostic>>,
+    diagnostics: Option<Vec<recipe_core::validation::Diagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Diagnostic {
-    line: usize,
-    column: usize,
-    message: String,
 }
 
 impl ApiError {
@@ -377,79 +374,6 @@ struct TokenRow {
     token_hash: String,
     label: String,
     id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecipeReference {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipe_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DefiningIngredient {
-    pub ingredient: String,
-    pub category: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecipeDocument {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub revision: Option<String>,
-    #[serde(default)]
-    pub revision_created_at: Option<String>,
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    pub servings: u32,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub defining_ingredients: Option<Vec<DefiningIngredient>>,
-    #[serde(default)]
-    pub source_url: Option<String>,
-    #[serde(default)]
-    pub references: Vec<RecipeReference>,
-    #[serde(default)]
-    pub notes: Option<String>,
-    pub body: String,
-    #[serde(default)]
-    pub deleted: bool,
-    #[serde(default)]
-    pub image: Option<ImageReference>,
-    #[serde(default)]
-    pub author_label: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImageReference {
-    pub r#ref: String,
-    pub url: String,
-}
-
-#[derive(Deserialize)]
-pub struct RecipeWrite {
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    pub servings: u32,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub defining_ingredients: Option<Vec<DefiningIngredient>>,
-    #[serde(default)]
-    pub source_url: Option<String>,
-    #[serde(default)]
-    pub references: Vec<RecipeReference>,
-    #[serde(default)]
-    pub notes: Option<String>,
-    pub body: String,
 }
 
 #[derive(Serialize)]
@@ -899,67 +823,6 @@ struct ServingQuery {
     servings: Option<u32>,
 }
 
-#[derive(Clone, Serialize)]
-struct ScaledIngredient {
-    name: String,
-    quantity: Option<String>,
-    note: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    optional: bool,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
-enum InstructionPart {
-    Text(String),
-    Ingredient(String),
-    OptionalIngredient(String),
-}
-
-impl InstructionPart {
-    fn text(&self) -> &str {
-        match self {
-            Self::Text(text) | Self::Ingredient(text) | Self::OptionalIngredient(text) => text,
-        }
-    }
-}
-
-fn serialize_instruction_text<S>(
-    steps: &[Vec<InstructionPart>],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    // Keep the public JSON API's array of plain strings.
-    serializer.collect_seq(
-        steps
-            .iter()
-            .map(|step| step.iter().map(InstructionPart::text).collect::<String>()),
-    )
-}
-
-#[derive(Clone, Serialize)]
-struct ScaledRecipe {
-    id: String,
-    title: String,
-    description: String,
-    base_servings: u32,
-    servings: u32,
-    tags: Vec<String>,
-    image: Option<ImageReference>,
-    ingredients: Vec<ScaledIngredient>,
-    #[serde(skip)]
-    gather_ingredients: Vec<recipe_web::GatherIngredient>,
-    #[serde(skip)]
-    print_method: Vec<recipe_web::PrintStep>,
-    #[serde(serialize_with = "serialize_instruction_text")]
-    instructions: Vec<Vec<InstructionPart>>,
-    notes: Option<String>,
-    source_url: Option<String>,
-    references: Vec<RecipeReference>,
-}
-
 fn scaled_view(
     state: &RecipeService,
     row: &RevisionRow,
@@ -982,275 +845,32 @@ fn scaled_view_with<T>(
     }
     let base = u32::try_from(row.servings)
         .map_err(|_| ApiError::new("invalid_request", "base servings are invalid"))?;
-    let parsed =
-        state.parser.parse(&row.body).into_output().ok_or_else(|| {
-            ApiError::new("cooklang_invalid", "Cooklang body could not be parsed")
-        })?;
-    let mut recipe = parsed;
-    if target != base {
-        recipe.scale(target as f64 / base as f64, state.parser.converter());
-    }
-    let declaration_notes =
-        leading_declaration_block(&state.parser, &row.body, &recipe).unwrap_or_default();
-    let declared_names = declaration_notes
-        .keys()
-        .filter_map(|index| recipe.ingredients.get(*index))
-        .map(|ingredient| {
-            (
-                normalize(&ingredient.display_name()),
-                ingredient.modifiers().is_optional(),
-            )
-        })
-        .collect::<HashSet<_>>();
-    let ingredients = recipe
-        .ingredients
-        .iter()
-        .enumerate()
-        .filter_map(|(index, ingredient)| {
-            if ingredient.quantity.is_none()
-                && ingredient.note.as_deref().is_none_or(str::is_empty)
-                && !declaration_notes.contains_key(&index)
-                && declared_names.contains(&(
-                    normalize(&ingredient.display_name()),
-                    ingredient.modifiers().is_optional(),
-                ))
-            {
-                return None;
-            }
-            let name = ingredient.display_name().into_owned();
-            let note = match (
-                ingredient.note.as_deref(),
-                declaration_notes
-                    .get(&index)
-                    .filter(|note| !note.is_empty())
-                    .map(String::as_str),
-            ) {
-                (Some(existing), Some(declaration)) if !existing.is_empty() => {
-                    Some(format!("{existing}; {declaration}"))
-                }
-                (Some(existing), _) if !existing.is_empty() => Some(existing.to_owned()),
-                (_, Some(declaration)) => Some(declaration.to_owned()),
-                _ => None,
-            };
-            Some(ScaledIngredient {
-                name,
-                quantity: ingredient.quantity.as_ref().map(format_quantity),
-                note,
-                optional: ingredient.modifiers().is_optional(),
-            })
-        })
-        .collect();
-    // Cooklang parses a leading declaration block as a step; omit only one
-    // verified against standalone source lines.
-    let instructions: Vec<Vec<InstructionPart>> =
-        method_content(&recipe, !declaration_notes.is_empty())
-            .map(|(_, content)| match content {
-                cooklang::Content::Step(step) => step
-                    .items
-                    .iter()
-                    .map(|item| match item {
-                        cooklang::Item::Text { value } => InstructionPart::Text(value.clone()),
-                        cooklang::Item::Ingredient { index } => {
-                            let ingredient = &recipe.ingredients[*index];
-                            let name = ingredient.display_name().into_owned();
-                            if ingredient.modifiers().is_optional() {
-                                InstructionPart::OptionalIngredient(name)
-                            } else {
-                                InstructionPart::Ingredient(name)
-                            }
-                        }
-                        cooklang::Item::Cookware { index } => {
-                            InstructionPart::Text(recipe.cookware[*index].name.clone())
-                        }
-                        cooklang::Item::Timer { index } => {
-                            let timer = &recipe.timers[*index];
-                            InstructionPart::Text(match (&timer.name, &timer.quantity) {
-                                (Some(name), Some(quantity)) => {
-                                    format!("{name} ({})", format_quantity(quantity))
-                                }
-                                (Some(name), None) => name.clone(),
-                                (None, Some(quantity)) => format_quantity(quantity),
-                                (None, None) => String::new(),
-                            })
-                        }
-                        cooklang::Item::InlineQuantity { index } => InstructionPart::Text(
-                            format_quantity(&recipe.inline_quantities[*index]),
-                        ),
-                    })
-                    .collect(),
-                cooklang::Content::Text(value) => vec![InstructionPart::Text(value.clone())],
-            })
-            .collect();
-    let view = ScaledRecipe {
-        id: row.recipe_id.clone(),
-        title: row.title.clone(),
-        description: row.description.clone(),
+    let input = recipe_core::scaling::ScaleInput {
+        id: &row.recipe_id,
+        title: &row.title,
+        description: &row.description,
         base_servings: base,
-        servings: target,
-        tags: serde_json::from_str(&row.tags).unwrap_or_default(),
+        tags_json: &row.tags,
         image: row.image_ref.clone().map(|reference| ImageReference {
             url: format!("/images/{reference}"),
             r#ref: reference,
         }),
-        ingredients,
-        gather_ingredients: recipe_web::gather(
-            &recipe,
-            &declaration_notes,
-            state.parser.converter(),
-        ),
-        print_method: recipe_web::print_method(&recipe, &declaration_notes, &instructions),
-        instructions,
+        body: &row.body,
         notes: row.notes.clone(),
         source_url: row.source_url.clone(),
-        references: decode_references(&row.reference_json).map_err(internal_error)?,
+        references_json: &row.reference_json,
     };
-    let extra = render(&recipe, &declaration_notes, &view);
-    Ok((view, extra))
-}
-
-fn method_content(
-    recipe: &cooklang::Recipe,
-    has_declarations: bool,
-) -> impl Iterator<Item = (Option<&str>, &cooklang::Content)> {
-    recipe
-        .sections
-        .iter()
-        .enumerate()
-        .flat_map(move |(section_index, section)| {
-            let mut title = section
-                .name
-                .as_deref()
-                .filter(|name| !name.trim().is_empty());
-            section
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(move |(index, content)| {
-                    if has_declarations && section_index == 0 && index == 0 {
-                        return None;
-                    }
-                    let step_title = if matches!(content, cooklang::Content::Step(_)) {
-                        title.take()
-                    } else {
-                        None
-                    };
-                    Some((step_title, content))
-                })
-        })
-}
-
-fn leading_declaration_block(
-    parser: &CooklangParser,
-    body: &str,
-    recipe: &cooklang::Recipe,
-) -> Option<HashMap<usize, String>> {
-    let mut declarations = Vec::new();
-    for line in body.lines().take_while(|line| !line.trim().is_empty()) {
-        if line.trim() != line {
-            return None;
-        }
-        let parsed = parser.parse(line).into_output()?;
-        if parsed.sections.len() != 1
-            || parsed.sections[0].name.is_some()
-            || parsed.sections[0].content.len() != 1
-            || parsed.ingredients.len() != 1
-        {
-            return None;
-        }
-        let cooklang::Content::Step(step) = &parsed.sections[0].content[0] else {
-            return None;
-        };
-        let mut ingredient_index = None;
-        let mut note = None;
-        for item in &step.items {
-            match item {
-                cooklang::Item::Ingredient { index } if ingredient_index.is_none() => {
-                    ingredient_index = Some(*index);
-                }
-                cooklang::Item::Text { value } if note.is_none() && is_prep_annotation(value) => {
-                    let annotation = value.trim().strip_prefix(',')?.trim();
-                    if !annotation.is_empty() {
-                        note = Some(annotation.to_owned());
-                    }
-                }
-                _ => return None,
+    recipe_core::scaling::scaled_view_with(&state.parser, input, target, render).map_err(|error| {
+        match error {
+            recipe_core::scaling::ScaleError::InvalidServings => {
+                ApiError::new("invalid_request", "servings must be between 1 and 1000")
             }
+            recipe_core::scaling::ScaleError::InvalidCooklang => {
+                ApiError::new("cooklang_invalid", "Cooklang body could not be parsed")
+            }
+            recipe_core::scaling::ScaleError::InvalidReferences(error) => internal_error(error),
         }
-        let source_ingredient = &parsed.ingredients[ingredient_index?];
-        declarations.push((source_ingredient.display_name().into_owned(), note));
-    }
-    if declarations.len() < 2 {
-        return None;
-    }
-
-    let first_step = match recipe.sections.first()?.content.first()? {
-        cooklang::Content::Step(step) => step,
-        cooklang::Content::Text(_) => return None,
-    };
-    let mut recipe_indices = Vec::new();
-    for item in &first_step.items {
-        match item {
-            cooklang::Item::Ingredient { index } => recipe_indices.push(*index),
-            cooklang::Item::Text { value } if is_prep_annotation(value) => {}
-            _ => return None,
-        }
-    }
-    if recipe_indices.len() != declarations.len() {
-        return None;
-    }
-
-    let mut notes = HashMap::new();
-    for (index, (name, note)) in recipe_indices.into_iter().zip(declarations) {
-        if recipe.ingredients.get(index)?.display_name() != name {
-            return None;
-        }
-        notes.insert(index, note.unwrap_or_default());
-    }
-    Some(notes)
-}
-
-fn is_prep_annotation(value: &str) -> bool {
-    let value = value.trim();
-    let Some(note) = value.strip_prefix(',') else {
-        return value.is_empty();
-    };
-    matches!(
-        note.trim().to_ascii_lowercase().as_str(),
-        "diced" | "sliced" | "minced" | "bone-in" | "chopped"
-    )
-}
-
-fn format_quantity(quantity: &cooklang::quantity::Quantity) -> String {
-    use cooklang::quantity::Value;
-
-    let number = match quantity.value() {
-        Value::Number(number) => format_quantity_number(number),
-        Value::Range { start, end } => {
-            format!(
-                "{}-{}",
-                format_quantity_number(start),
-                format_quantity_number(end)
-            )
-        }
-        Value::Text(_) => return quantity.to_string(),
-    };
-    match quantity.unit() {
-        Some(unit) => format!("{number} {unit}"),
-        None => number,
-    }
-}
-
-fn format_quantity_number(number: &cooklang::quantity::Number) -> String {
-    let value = number.value();
-    // Four decimal places suppress floating point noise while keeping common
-    // fractions useful; never round a nonzero amount all the way to zero.
-    let rounded = format!("{value:.4}");
-    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
-    if (trimmed == "0" || trimmed == "-0") && value != 0.0 {
-        value.to_string()
-    } else {
-        trimmed.to_owned()
-    }
+    })
 }
 
 fn pdf_workers() -> &'static Arc<tokio::sync::Semaphore> {
@@ -2152,15 +1772,6 @@ async fn validate_recipe(
             "minimum_font_size_pt": 8
         }
     }))
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn query_component(value: &str) -> String {
@@ -3308,15 +2919,6 @@ struct IngredientSummary {
     redirected_names: Vec<String>,
 }
 
-fn normalize(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .case_fold()
-        .collect()
-}
-
 fn ingredient_names(body: &str) -> Vec<String> {
     CooklangParser::extended()
         .parse(body)
@@ -4002,41 +3604,18 @@ fn validate_defining_ingredients(
 }
 
 fn validate_body(parser: &CooklangParser, body: &str) -> Result<Vec<String>, ApiError> {
-    let result = parser.parse(body);
-    match result.into_result() {
-        Ok((recipe, warnings)) => {
-            if !recipe.metadata.map.is_empty() {
-                return Err(ApiError::new(
-                    "cooklang_metadata_forbidden",
-                    "Cooklang metadata/front matter is forbidden; use structured API fields",
-                ));
-            }
-            Ok(warnings.warnings().map(ToString::to_string).collect())
-        }
-        Err(report) => {
-            let diagnostics = report
-                .into_vec()
-                .into_iter()
-                .map(|diagnostic| {
-                    let offset = diagnostic
-                        .labels
-                        .first()
-                        .map(|label| label.0.start())
-                        .unwrap_or(0);
-                    let prefix = body.chars().take(offset).collect::<String>();
-                    Diagnostic {
-                        line: prefix.matches('\n').count() + 1,
-                        column: prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1,
-                        message: diagnostic.to_string(),
-                    }
-                })
-                .collect();
+    recipe_core::validation::validate_body(parser, body).map_err(|error| match error {
+        recipe_core::validation::ValidationError::MetadataForbidden => ApiError::new(
+            "cooklang_metadata_forbidden",
+            "Cooklang metadata/front matter is forbidden; use structured API fields",
+        ),
+        recipe_core::validation::ValidationError::Invalid(diagnostics) => {
             let mut api_error =
                 ApiError::new("cooklang_invalid", "Cooklang body could not be parsed");
             api_error.diagnostics = Some(diagnostics);
-            Err(api_error)
+            api_error
         }
-    }
+    })
 }
 
 async fn fetch_current(pool: &SqlitePool, id: &str) -> Result<RevisionRow, ApiError> {

@@ -1,4 +1,4 @@
-.PHONY: ci fmt clippy test test-python schema-check worker-check container-build clear-pdf-cache
+.PHONY: ci fmt clippy test test-python schema-check wasm-target worker-check container-build clear-pdf-cache
 
 # Keep CI and local runs on the same smaller debug profiles.
 export CARGO_PROFILE_DEV_DEBUG ?= 0
@@ -10,7 +10,7 @@ fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path recipe-worker/Cargo.toml -- --check
 
-clippy:
+clippy: wasm-target
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --manifest-path recipe-worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
@@ -23,7 +23,13 @@ test-python:
 schema-check:
 	python3 scripts/check_diesel_schema.py
 
-worker-check:
+# CI installs only the host toolchain, and workflow files need a token scope
+# that isn't always available. Installing the target here keeps the Worker
+# compile check in CI without duplicating it in the workflow.
+wasm-target:
+	rustup target add wasm32-unknown-unknown
+
+worker-check: wasm-target
 	cargo check --manifest-path recipe-worker/Cargo.toml --target wasm32-unknown-unknown
 
 clear-pdf-cache:

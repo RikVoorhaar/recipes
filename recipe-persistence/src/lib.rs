@@ -1,0 +1,11 @@
+//! Portable persistence components for the recipe application.
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod migrations;
+
+#[cfg(target_arch = "wasm32")]
+pub mod drafts;
+#[cfg(target_arch = "wasm32")]
+pub mod durable;
+#[cfg(target_arch = "wasm32")]
+pub mod tokens;

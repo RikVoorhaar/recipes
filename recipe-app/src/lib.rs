@@ -7,11 +7,13 @@ mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
 mod diesel_recipes;
+mod health;
 mod image_normalize;
 mod mcp;
 mod mcp_http;
 mod pdf;
 mod persistence;
+mod public_assets;
 mod recipe_web;
 pub mod schema;
 pub mod storage;
@@ -28,6 +30,10 @@ use axum::{
 use cooklang::CooklangParser;
 use cover::Generator;
 use image_normalize::normalize_generated_image;
+use public_assets::{
+    public_font, public_ingredient_filter, public_recipe_selection, public_recipe_sort,
+    public_stylesheet, INGREDIENT_FILTER_JS, PUBLIC_CSS, RECIPE_SELECTION_JS, RECIPE_SORT_JS,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
@@ -218,17 +224,8 @@ async fn log_request(request: axum::extract::Request, next: middleware::Next) ->
     next.run(request).await
 }
 
-#[derive(Serialize)]
-struct Health {
-    status: &'static str,
-    version: &'static str,
-}
-
-async fn health() -> Json<Health> {
-    Json(Health {
-        status: "ok",
-        version: option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    })
+async fn health() -> Json<health::Health> {
+    health::response(option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))
 }
 
 #[derive(Debug, Serialize)]
@@ -2191,55 +2188,9 @@ fn safe_source_url(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-const PUBLIC_CSS: &str = concat!(
-    include_str!("../assets/site.css"),
-    "\n",
-    include_str!("../assets/recipe-detail.css")
-);
-const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
-const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
-const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
-
 fn asset_version(content: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(content.as_bytes()))
-}
-
-async fn public_stylesheet() -> impl IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        PUBLIC_CSS,
-    )
-}
-
-async fn public_ingredient_filter() -> impl IntoResponse {
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
-        INGREDIENT_FILTER_JS,
-    )
-}
-
-async fn public_recipe_sort() -> impl IntoResponse {
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
-        RECIPE_SORT_JS,
-    )
-}
-
-async fn public_recipe_selection() -> impl IntoResponse {
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
-        RECIPE_SELECTION_JS,
-    )
 }
 
 fn browse_url(mut params: Vec<String>, q: &str, newest: bool) -> String {
@@ -2254,13 +2205,6 @@ fn browse_url(mut params: Vec<String>, q: &str, newest: bool) -> String {
     } else {
         format!("/recipes?{}", params.join("&"))
     }
-}
-
-async fn public_font() -> impl IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "font/ttf")],
-        include_bytes!("../assets/Lora.ttf").as_slice(),
-    )
 }
 
 fn public_page(title: &str, content: &str) -> Response {

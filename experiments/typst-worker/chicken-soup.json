@@ -1,0 +1,27 @@
+{
+  "title": "Chicken Soup",
+  "description": "A comforting chicken soup with vegetables, noodles, and fresh parsley.",
+  "servings": 4,
+  "image": null,
+  "gather_ingredients": [
+    {"name":"olive oil","quantity":"15 ml","steps":[1],"note":"","optional":false},
+    {"name":"onion","quantity":"1","steps":[1],"note":"diced","optional":false},
+    {"name":"carrot","quantity":"2","steps":[1],"note":"sliced","optional":false},
+    {"name":"celery stalk","quantity":"2","steps":[1],"note":"sliced","optional":false},
+    {"name":"garlic clove","quantity":"2","steps":[1],"note":"minced","optional":false},
+    {"name":"chicken thigh","quantity":"600 g","steps":[2],"note":"bone-in","optional":false},
+    {"name":"chicken stock","quantity":"1.5 l","steps":[2],"note":"","optional":false},
+    {"name":"bay leaf","quantity":"1","steps":[2],"note":"","optional":false},
+    {"name":"thyme","quantity":"2 sprigs","steps":[2],"note":"","optional":false},
+    {"name":"salt","quantity":"1 tsp","steps":[2],"note":"","optional":false},
+    {"name":"black pepper","quantity":"0.5 tsp","steps":[2],"note":"","optional":false},
+    {"name":"egg noodle","quantity":"150 g","steps":[3],"note":"","optional":false},
+    {"name":"parsley","quantity":"10 g","steps":[3],"note":"chopped","optional":false}
+  ],
+  "print_method": [
+    {"number":1,"title":null,"parts":[{"kind":"text","text":"Heat "},{"kind":"ingredient","text":"olive oil"},{"kind":"text","text":" in a large pot over medium heat. Add "},{"kind":"ingredient","text":"onion"},{"kind":"text","text":", "},{"kind":"ingredient","text":"carrot"},{"kind":"text","text":", and "},{"kind":"ingredient","text":"celery stalk"},{"kind":"text","text":"; cook until softened. Stir in "},{"kind":"ingredient","text":"garlic clove"},{"kind":"text","text":" briefly."}]},
+    {"number":2,"title":null,"parts":[{"kind":"text","text":"Add "},{"kind":"ingredient","text":"chicken thigh"},{"kind":"text","text":", "},{"kind":"ingredient","text":"chicken stock"},{"kind":"text","text":", "},{"kind":"ingredient","text":"bay leaf"},{"kind":"text","text":", "},{"kind":"ingredient","text":"thyme"},{"kind":"text","text":", "},{"kind":"ingredient","text":"salt"},{"kind":"text","text":", and "},{"kind":"ingredient","text":"black pepper"},{"kind":"text","text":". Bring to a boil, then reduce to a gentle simmer. Cover and cook until the chicken is tender and reaches 74°C at its thickest point."}]},
+    {"number":3,"title":null,"parts":[{"kind":"text","text":"Remove the chicken. Add "},{"kind":"ingredient","text":"egg noodle"},{"kind":"text","text":" to the pot and cook until tender according to the package directions. Discard the chicken skin and bones, shred the meat, and return it to the pot. Remove the bay leaf and thyme stems, stir in "},{"kind":"ingredient","text":"parsley"},{"kind":"text","text":", and adjust seasoning."}]}
+  ],
+  "notes": null
+}

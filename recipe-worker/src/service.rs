@@ -15,7 +15,7 @@ use recipe_storage::{r2::R2ImageStorage, ImageStorage};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
-use worker::{send::SendWrapper, Env, State};
+use worker::{send::SendWrapper, Env, Error, State};
 
 pub(crate) const RECIPE_GUIDELINES: &str =
     include_str!("../../recipe-app/guidelines/recipe-writing.md");
@@ -27,6 +27,8 @@ pub(crate) struct RecipeService {
     pub(crate) public_base_url: Option<url::Url>,
     pub(crate) allowed_origins: Arc<Vec<String>>,
     images: Arc<dyn ImageStorage>,
+    cover_generator: Option<Arc<crate::cover::Generator>>,
+    env: Env,
 }
 
 impl RecipeService {
@@ -56,16 +58,52 @@ impl RecipeService {
                 "invalid MCP allowed origin".into(),
             ));
         }
+        let cover_generator = crate::cover::Generator::from_env(env)
+            .map_err(|error| {
+                worker::Error::RustError(format!("invalid cover configuration: {error:?}"))
+            })?
+            .map(Arc::new);
         Ok(Self {
             state,
             public_base_url,
             allowed_origins: Arc::new(allowed_origins),
             images: Arc::new(R2ImageStorage::new(env.bucket("IMAGES")?)),
+            cover_generator,
+            env: env.clone(),
         })
     }
 
     pub(crate) fn sql(&self) -> worker::SqlStorage {
         self.state.storage().sql()
+    }
+
+    pub(crate) fn env(&self) -> &Env {
+        &self.env
+    }
+
+    pub(crate) async fn store_image(&self, reference: &str, bytes: &[u8]) -> Result<(), ApiError> {
+        if !(reference.starts_with("img_") || reference.starts_with("dimg_"))
+            || !reference
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(ApiError::new("not_found", "Image not found"));
+        }
+        self.images.put(reference, bytes).await.map_err(internal)
+    }
+
+    pub(crate) async fn image_exists(&self, reference: &str) -> Result<bool, ApiError> {
+        self.images.exists(reference).await.map_err(internal)
+    }
+
+    pub(crate) async fn load_image(&self, reference: &str) -> Result<Vec<u8>, ApiError> {
+        self.images.get(reference).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ApiError::new("not_found", "Image not found")
+            } else {
+                internal(error)
+            }
+        })
     }
 }
 
@@ -77,6 +115,8 @@ pub(crate) struct ApiError {
     current_revision_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<Vec<recipe_core::validation::Diagnostic>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -86,7 +126,12 @@ impl ApiError {
             message: message.into(),
             current_revision_id: None,
             diagnostics: None,
+            details: None,
         }
+    }
+
+    pub(crate) fn set_details(&mut self, details: serde_json::Value) {
+        self.details = Some(details);
     }
 }
 
@@ -116,10 +161,6 @@ pub(crate) fn now() -> String {
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
-fn not_implemented() -> ApiError {
-    ApiError::new("internal_error", "Worker operation is not implemented")
-}
-
 #[derive(Deserialize)]
 struct TokenCount {
     count: i64,
@@ -128,7 +169,7 @@ struct TokenCount {
 /// Initialize only an empty token database when an operator supplies a secret.
 /// Existing or revoked identities are never replaced or silently reactivated.
 pub(crate) fn bootstrap_token(state: &RecipeService, env: &Env) -> worker::Result<()> {
-    let Ok(secret) = env.secret("BOOTSTRAP_TOKEN") else {
+    let Ok(secret) = env.var("BOOTSTRAP_TOKEN") else {
         return Ok(());
     };
     let secret = secret.to_string();
@@ -794,27 +835,247 @@ pub(crate) async fn append_image_revision(
         history::HistoryError::Internal(message) => internal(message),
     })
 }
+fn cover_error(error: crate::cover::CoverError) -> ApiError {
+    match error {
+        crate::cover::CoverError::NotConfigured => {
+            ApiError::new("invalid_request", "Cover generation is not configured")
+        }
+        crate::cover::CoverError::Provider(message) => {
+            ApiError::new("cover_generation_failed", message)
+        }
+    }
+}
+
+/// Generate and normalize one image with exactly one provider attempt.
+async fn generated_image(
+    state: &RecipeService,
+    description: &str,
+) -> Result<(String, Vec<u8>), ApiError> {
+    let generator = state
+        .cover_generator
+        .as_ref()
+        .ok_or_else(|| ApiError::new("invalid_request", "Cover generation is not configured"))?;
+    let raw = generator.generate(description).await.map_err(cover_error)?;
+    let safe = crate::image_normalize::normalize_generated_image(raw)
+        .map_err(|message| ApiError::new("invalid_image", message))?;
+    Ok((new_id("dimg"), safe))
+}
+
+/// Insert the durable private guard before writing shared object storage.
+async fn guard_private(state: &RecipeService, reference: &str) -> Result<(), ApiError> {
+    let storage = state.state.storage();
+    let sql = storage.sql();
+    let reference = reference.to_owned();
+    storage
+        .transaction(move |_| {
+            let reference = reference.clone();
+            async move {
+                sql.exec(
+                    "INSERT OR IGNORE INTO private_image_refs(image_ref) VALUES(?)",
+                    vec![reference.as_str().into()],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct RevisionNumber {
+    revision: i64,
+}
+
 pub(crate) async fn generate_draft_cover(
-    _: &RecipeService,
-    _: &CallerIdentity,
-    _: &str,
-    _: GenerateDraftCover,
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    request: GenerateDraftCover,
 ) -> Result<DraftCoverCandidate, ApiError> {
-    Err(not_implemented())
+    if request.expected_revision <= 0 {
+        return Err(ApiError::new(
+            "invalid_request",
+            "expected_revision must be positive",
+        ));
+    }
+    let sql = state.sql();
+    let rows: Vec<RevisionNumber> = sql
+        .exec(
+            "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
+            vec![id.into(), caller.token_id.as_str().into()],
+        )
+        .map_err(internal)?
+        .to_array()
+        .map_err(internal)?;
+    match rows.first() {
+        None => return Err(ApiError::new("not_found", "Draft not found")),
+        Some(row) if row.revision != request.expected_revision => {
+            return Err(ApiError::new("conflict", "The draft changed"))
+        }
+        _ => {}
+    }
+    let (reference, safe) = generated_image(state, &request.dish_description).await?;
+    guard_private(state, &reference).await?;
+    state
+        .images
+        .put(&reference, &safe)
+        .await
+        .map_err(internal)?;
+    let storage = state.state.storage();
+    let sql = storage.sql();
+    let (owner, draft, expected, image, timestamp) = (
+        caller.token_id.clone(),
+        id.to_owned(),
+        request.expected_revision,
+        reference.clone(),
+        now(),
+    );
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let captured = outcome.clone();
+    let transaction = storage
+        .transaction(move |_| {
+            let (owner, draft, image, timestamp) = (
+                owner.clone(),
+                draft.clone(),
+                image.clone(),
+                timestamp.clone(),
+            );
+            let sql = sql.clone();
+            async move {
+                let rows: Vec<RevisionNumber> = sql
+                    .exec(
+                        "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
+                        vec![draft.as_str().into(), owner.as_str().into()],
+                    )?
+                    .to_array()?;
+                let stale = rows.first().is_none_or(|row| row.revision != expected);
+                *captured.borrow_mut() = Some(stale);
+                if stale {
+                    return Err(Error::RustError("draft changed during cover generation".into()));
+                }
+                sql.exec(
+                    "INSERT INTO draft_cover_candidates(image_ref,draft_id,owner_token_id,created_at) VALUES(?,?,?,?)",
+                    vec![image.as_str().into(), draft.as_str().into(), owner.as_str().into(), timestamp.into()],
+                )?;
+                Ok(())
+            }
+        })
+        .await;
+    let stale = outcome.borrow_mut().take().unwrap_or(true);
+    if stale || transaction.is_err() {
+        return Err(ApiError::new(
+            "conflict",
+            "The draft changed during cover generation",
+        ));
+    }
+    Ok(DraftCoverCandidate {
+        image_ref: reference,
+    })
 }
+
 pub(crate) async fn get_draft_cover(
-    _: &RecipeService,
-    _: &CallerIdentity,
-    _: &str,
-    _: &str,
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    reference: &str,
 ) -> Result<Vec<u8>, ApiError> {
-    Err(not_implemented())
+    #[derive(Deserialize)]
+    struct Owner {
+        owner_token_id: String,
+    }
+    let sql = state.sql();
+    let candidate: Vec<Owner> = sql
+        .exec(
+            "SELECT owner_token_id FROM draft_cover_candidates WHERE image_ref=? AND draft_id=?",
+            vec![reference.into(), id.into()],
+        )
+        .map_err(internal)?
+        .to_array()
+        .map_err(internal)?;
+    let draft: Vec<RevisionNumber> = sql
+        .exec(
+            "SELECT revision FROM recipe_drafts WHERE id=? AND owner_token_id=?",
+            vec![id.into(), caller.token_id.as_str().into()],
+        )
+        .map_err(internal)?
+        .to_array()
+        .map_err(internal)?;
+    if draft.is_empty()
+        || candidate
+            .first()
+            .is_none_or(|row| row.owner_token_id != caller.token_id)
+    {
+        return Err(ApiError::new(
+            "not_found",
+            "Draft cover candidate not found",
+        ));
+    }
+    state.load_image(reference).await
 }
+
 pub(crate) async fn generate_recipe_cover(
-    _: &RecipeService,
-    _: &CallerIdentity,
-    _: &str,
-    _: GenerateRecipeCover,
+    state: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    request: GenerateRecipeCover,
 ) -> Result<RecipeDocument, ApiError> {
-    Err(not_implemented())
+    if state.cover_generator.is_none() {
+        return Err(ApiError::new(
+            "invalid_request",
+            "Cover generation is not configured",
+        ));
+    }
+    let current = recipes::get(&state.sql(), id)
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))?;
+    if current.deleted {
+        return Err(ApiError::new("not_found", "Recipe not found"));
+    }
+    if current.revision.as_deref() != Some(request.base_revision.as_str()) {
+        return Err(ApiError::new(
+            "conflict",
+            "The recipe changed since this draft was started",
+        ));
+    }
+    if current.image.is_some() && !request.replace {
+        return Err(ApiError::new(
+            "conflict",
+            "Recipe already has a cover; set replace=true to replace it",
+        ));
+    }
+    let (reference, safe) = generated_image(state, &request.dish_description).await?;
+    guard_private(state, &reference).await?;
+    state
+        .images
+        .put(&reference, &safe)
+        .await
+        .map_err(internal)?;
+    history::change_image(
+        &state.state.storage(),
+        history::StateChange {
+            recipe_id: id.into(),
+            base_revision: request.base_revision,
+            source_revision: None,
+            new_revision: new_id("rev"),
+            deleted: false,
+            author: caller.label.clone(),
+            timestamp: now(),
+        },
+        Some(reference),
+        true,
+    )
+    .await
+    .map_err(|error| match error {
+        history::HistoryError::NotFound => ApiError::new("not_found", "Recipe not found"),
+        history::HistoryError::ImageNotFound => ApiError::new("not_found", "Image not found"),
+        history::HistoryError::Conflict { current_revision } => {
+            let mut error = ApiError::new(
+                "conflict",
+                "The recipe changed since this draft was started",
+            );
+            error.current_revision_id = current_revision;
+            error
+        }
+        history::HistoryError::Internal(message) => internal(message),
+    })
 }

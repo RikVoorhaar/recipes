@@ -3,10 +3,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 
-pub const DEFAULT_MODEL: &str = "black-forest-labs/flux-3-image-klein";
-pub const DEFAULT_PROMPT: &str = "A natural, unretouched photograph of a home-cooked dish, as it might appear in a good home-cooking magazine. Soft daylight from a window on the left, overcast and diffuse, with gentle shadows. True-to-life colours, slightly muted, with no colour grading. Realistic textures: some uneven browning, a few crumbs or drips, sauce that isn't perfectly placed. Food that looks cooked by a skilled home cook, not styled for an advert.\n\nSetting: the dish sits on a red-and-white gingham tablecloth with washed-out, slightly faded cotton and soft creases, on a rustic wooden table. Plain off-white or cream ceramic plate or bowl, simple cutlery. Little else in frame: at most one small, relevant ingredient or a linen napkin, slightly out of focus.\n\nCamera: 45-degree angle, 50mm lens, shallow depth of field, focus on the front of the dish. The whole dish sits within the centre of the frame, with space around it for cropping. No text, labels or watermarks.";
-pub const MAX_DISH_DESCRIPTION_CHARS: usize = 500;
-pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub use recipe_core::cover_prompt::{
+    DEFAULT_MODEL, DEFAULT_PROMPT, MAX_DISH_DESCRIPTION_CHARS, MAX_IMAGE_BYTES,
+};
 
 #[derive(Clone)]
 pub struct Generator {
@@ -55,7 +54,7 @@ impl Generator {
         prompt: Option<String>,
         endpoint: &str,
     ) -> Result<Self, &'static str> {
-        let parsed = reqwest::Url::parse(endpoint).map_err(|_| "invalid test endpoint")?;
+        let parsed = url::Url::parse(endpoint).map_err(|_| "invalid test endpoint")?;
         let loopback = parsed.host_str().is_some_and(|host| {
             host == "localhost"
                 || host

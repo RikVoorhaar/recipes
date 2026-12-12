@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 use unicode_casefold::UnicodeCaseFold;
 
 pub mod authentication;
+pub mod cover_prompt;
 pub mod drafts;
 pub mod mcp_protocol;
+pub mod pdf_meta;
 pub mod recipe_web;
 pub mod scaling;
 pub mod search;

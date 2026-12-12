@@ -106,10 +106,12 @@ fn change_inner(
     let image = match &image_change {
         Some((image, false)) => {
             if let Some(reference) = image {
-                let rows: Vec<Count> = sql.exec(
-                    "SELECT count(*) AS count FROM private_image_refs WHERE image_ref=?",
-                    vec![reference.as_str().into()],
-                )?.to_array()?;
+                let rows: Vec<Count> = sql
+                    .exec(
+                        "SELECT count(*) AS count FROM private_image_refs WHERE image_ref=?",
+                        vec![reference.as_str().into()],
+                    )?
+                    .to_array()?;
                 if rows.first().is_some_and(|row| row.count != 0) {
                     return Err(HistoryError::ImageNotFound);
                 }
@@ -164,7 +166,10 @@ fn change_inner(
     )
     .map_err(|error| HistoryError::Internal(format!("{error:?}")))?;
     if let Some((Some(reference), true)) = &image_change {
-        sql.exec("DELETE FROM private_image_refs WHERE image_ref=?", vec![reference.as_str().into()])?;
+        sql.exec(
+            "DELETE FROM private_image_refs WHERE image_ref=?",
+            vec![reference.as_str().into()],
+        )?;
     }
     let rows: Vec<Count> = sql
         .exec(

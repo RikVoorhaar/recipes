@@ -83,7 +83,7 @@ impl Settings {
     }
 }
 
-pub fn parse_public_base_url(value: &str) -> Option<reqwest::Url> {
+pub fn parse_public_base_url(value: &str) -> Option<url::Url> {
     if value.trim() != value || value.chars().any(char::is_whitespace) {
         return None;
     }
@@ -94,7 +94,7 @@ pub fn parse_public_base_url(value: &str) -> Option<reqwest::Url> {
     {
         return None;
     }
-    let mut url = reqwest::Url::parse(value).ok()?;
+    let mut url = url::Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()

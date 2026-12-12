@@ -62,7 +62,9 @@ See the [cover prompt](ai-docs/recipe-cover-image-prompt.md) and [operations gui
 Run `make ci` for the same format, Clippy, Rust, and Python checks as CI. Use
 `make container-build` to build the image locally; this does not publish it.
 Schema and migration authoring are documented in the
-[database schema guide](docs/database-schema.md).
+[database schema guide](docs/database-schema.md). A Cloudflare Worker version of
+the complete app is in progress; see the
+[Worker guide](docs/worker.md) for local checks and full-book migration.
 
 Recipe credits can include multiple named references, links, or other recipes.
 See [recipe references](docs/recipe-references.md) for authoring and archive compatibility.

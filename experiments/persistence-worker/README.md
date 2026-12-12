@@ -20,6 +20,7 @@ curl -fsS http://localhost:8787/auth
 curl -fsS http://localhost:8787/drafts
 curl -fsS http://localhost:8787/save
 curl -fsS http://localhost:8787/publish
+curl -fsS http://localhost:8787/history
 ```
 
 On 2026-12-12 all of these paths passed against Wrangler's local emulator.

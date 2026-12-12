@@ -558,8 +558,110 @@ impl DurableObject for Book {
                 return Err(Error::RustError("invalid Cooklang was published".into()));
             }
         }
+        if path == "/history" {
+            use recipe_persistence::history::{change, HistoryError, StateChange};
+            sql.exec("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_one','rev_one');
+                INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref,reference_json)
+                  VALUES('rev_one','rcp_one','2026','cook','Soup','',1,'[]','@salt','img_one','[]');
+                INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_one','salt','salt'),('ing_two','other','other');
+                INSERT INTO ingredient_occurrences(revision_id,ordinal,wording,normalized_wording,ingredient_id) VALUES('rev_one',0,'salt','salt','ing_one');
+                INSERT INTO ingredient_resolution_provenance(revision_id,ordinal,normalized_wording,ingredient_id) VALUES('rev_one',0,'salt','ing_two')",None)?;
+            let request = |base: &str, source: Option<&str>, revision: &str, deleted| StateChange {
+                recipe_id: "rcp_one".into(),
+                base_revision: base.into(),
+                source_revision: source.map(str::to_owned),
+                new_revision: revision.into(),
+                deleted,
+                author: "owner".into(),
+                timestamp: "2026-02".into(),
+            };
+            let deleted = change(&storage, request("rev_one", None, "rev_deleted", true))
+                .await
+                .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if !deleted.deleted
+                || deleted.image.as_ref().map(|image| image.r#ref.as_str()) != Some("img_one")
+                || !recipe_persistence::recipes::list(&sql)?.is_empty()
+            {
+                return Err(Error::RustError("delete revision incorrect".into()));
+            }
+            if !matches!(
+                change(&storage, request("rev_one", None, "rev_stale", false)).await,
+                Err(HistoryError::Conflict { .. })
+            ) {
+                return Err(Error::RustError("stale state change succeeded".into()));
+            }
+            let restored = change(
+                &storage,
+                request("rev_deleted", None, "rev_restored", false),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if restored.deleted || recipe_persistence::recipes::list(&sql)?.len() != 1 {
+                return Err(Error::RustError("restore revision incorrect".into()));
+            }
+            change(
+                &storage,
+                request("rev_restored", Some("rev_one"), "rev_history", false),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            let provenance: Vec<Count> = sql.exec("SELECT count(*) AS count FROM ingredient_occurrences o JOIN ingredient_resolution_provenance p ON p.revision_id=o.revision_id AND p.ordinal=o.ordinal WHERE o.revision_id='rev_history' AND o.ingredient_id='ing_two' AND p.ingredient_id='ing_two'",None)?.to_array()?;
+            if provenance[0].count != 1 {
+                return Err(Error::RustError(
+                    "historical ingredient identity changed".into(),
+                ));
+            }
+            sql.exec("CREATE TRIGGER fail_history AFTER INSERT ON ingredient_occurrences WHEN NEW.revision_id='rev_fail' BEGIN SELECT RAISE(FAIL,'injected failure'); END",None)?;
+            if !matches!(
+                change(&storage, request("rev_history", None, "rev_fail", true)).await,
+                Err(HistoryError::Internal(_))
+            ) {
+                return Err(Error::RustError(
+                    "injected history failure was accepted".into(),
+                ));
+            }
+            let intact: Vec<Count> = sql.exec("SELECT count(*) AS count FROM recipes WHERE id='rcp_one' AND current_revision_id='rev_history' AND deleted=0",None)?.to_array()?;
+            if intact[0].count != 1
+                || recipe_persistence::recipes::get_revision(&sql, "rcp_one", "rev_fail")?.is_some()
+            {
+                return Err(Error::RustError("history rollback failed".into()));
+            }
+            if !matches!(
+                change(
+                    &storage,
+                    request("rev_history", Some("missing"), "rev_missing", false)
+                )
+                .await,
+                Err(HistoryError::NotFound)
+            ) {
+                return Err(Error::RustError(
+                    "missing historical revision was accepted".into(),
+                ));
+            }
+            sql.exec("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_zero','rev_zero');
+                INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,reference_json)
+                VALUES('rev_zero','rcp_zero','2026','cook','Fallback','',1,'[]','@fresh','[]')",None)?;
+            let fallback = StateChange {
+                recipe_id: "rcp_zero".into(),
+                base_revision: "rev_zero".into(),
+                source_revision: None,
+                new_revision: "rev_fallback".into(),
+                deleted: false,
+                author: "owner".into(),
+                timestamp: "2026".into(),
+            };
+            change(&storage, fallback)
+                .await
+                .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            let derived: Vec<Count> = sql.exec("SELECT count(*) AS count FROM ingredient_occurrences o JOIN ingredients i ON i.id=o.ingredient_id WHERE o.revision_id='rev_fallback' AND i.normalized_name='fresh'",None)?.to_array()?;
+            if derived[0].count != 1 {
+                return Err(Error::RustError(
+                    "missing occurrence fallback failed".into(),
+                ));
+            }
+        }
         Response::ok(format!(
-            "{} contract passed v7",
+            "{} contract passed v9",
             path.trim_start_matches('/')
         ))
     }

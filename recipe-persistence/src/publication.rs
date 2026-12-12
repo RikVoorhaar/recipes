@@ -185,20 +185,16 @@ fn publish_inner(
         )?;
         request.new_recipe_id.clone()
     };
-    let tags = serde_json::to_string(&write.tags)
-        .map_err(|error| PublishError::Internal(error.to_string()))?;
-    let defining = write
-        .defining_ingredients
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| PublishError::Internal(error.to_string()))?;
-    let references = serde_json::to_string(&write.references)
-        .map_err(|error| PublishError::Internal(error.to_string()))?;
     let image = request.selected_image.clone().or(previous_image);
-    sql.exec(
-        "INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,defining_ingredients,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
-        vec![request.new_revision_id.as_str().into(),recipe_id.as_str().into(),request.timestamp.as_str().into(),request.author.as_str().into(),write.title.as_str().into(),write.description.as_str().into(),i64::from(write.servings).into(),tags.into(),defining.into(),write.source_url.clone().into(),references.into(),write.notes.clone().into(),write.body.as_str().into(),image.into()],
+    insert_revision(
+        sql,
+        &recipe_id,
+        &request.new_revision_id,
+        &request.timestamp,
+        &request.author,
+        &write,
+        false,
+        image.as_deref(),
     )?;
     if let Some(reference) = request.selected_image.as_deref() {
         sql.exec(
@@ -228,7 +224,35 @@ fn publish_inner(
     })
 }
 
-fn derive_ingredients(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_revision(
+    sql: &SqlStorage,
+    recipe_id: &str,
+    revision_id: &str,
+    timestamp: &str,
+    author: &str,
+    write: &RecipeWrite,
+    deleted: bool,
+    image: Option<&str>,
+) -> std::result::Result<(), PublishError> {
+    let tags = serde_json::to_string(&write.tags)
+        .map_err(|error| PublishError::Internal(error.to_string()))?;
+    let defining = write
+        .defining_ingredients
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| PublishError::Internal(error.to_string()))?;
+    let references = serde_json::to_string(&write.references)
+        .map_err(|error| PublishError::Internal(error.to_string()))?;
+    sql.exec(
+        "INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,defining_ingredients,source_url,reference_json,notes,body,deleted,image_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        vec![revision_id.into(),recipe_id.into(),timestamp.into(),author.into(),write.title.as_str().into(),write.description.as_str().into(),i64::from(write.servings).into(),tags.into(),defining.into(),write.source_url.clone().into(),references.into(),write.notes.clone().into(),write.body.as_str().into(),i64::from(deleted).into(),image.map(str::to_owned).into()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn derive_ingredients(
     sql: &SqlStorage,
     revision: &str,
     body: &str,

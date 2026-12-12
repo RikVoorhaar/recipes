@@ -94,6 +94,91 @@ fn assert_tool_error(result: &Value, code: &str) {
 }
 
 #[tokio::test]
+async fn ingredient_listing_includes_aliases_and_searches_multiple_terms() {
+    let app = support::TestApp::start().await;
+    create(&app, "tomato", "Tomato").await;
+    create(&app, "garlic", "Garlic").await;
+    create(&app, "rice", "Rice").await;
+    let all = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({}),
+    )
+    .await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    let tomato = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "tomato")
+        .unwrap();
+    assert_eq!(tomato["aliases"], json!([]));
+    let id = tomato["id"].as_str().unwrap();
+    assert_ne!(
+        call(
+            &app,
+            "add_ingredient_alias",
+            json!({"id":id,"alias":"Pomodoro"})
+        )
+        .await["isError"],
+        true
+    );
+    let all = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({}),
+    )
+    .await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "tomato")
+            .unwrap()["aliases"],
+        json!(["Pomodoro"])
+    );
+    let matches = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({"queries":["POMODORO","gar","tomato","no match"]}),
+    )
+    .await;
+    assert_eq!(
+        matches
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["garlic", "tomato"]
+    );
+    let single = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({"q":"pomodoro"}),
+    )
+    .await;
+    assert_eq!(single.as_array().unwrap().len(), 1);
+    assert_eq!(single[0]["name"], "tomato");
+    for args in [
+        json!({"queries":[]}),
+        json!({"queries":[1]}),
+        json!({"q":"x","queries":["y"]}),
+    ] {
+        assert_eq!(call(&app, "list_ingredients", args).await["isError"], true);
+    }
+}
+
+#[tokio::test]
 async fn ingredient_index_includes_escaped_aliases_for_live_filtering() {
     let app = support::TestApp::start().await;
     create(&app, "tomato", "Tomato supper").await;
@@ -262,6 +347,26 @@ async fn registry_alias_rename_merge_and_rebuild_keep_recipe_history_immutable()
     )
     .await;
     assert_ne!(merged["isError"], true);
+    let listing = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({}),
+    )
+    .await;
+    assert_eq!(listing.as_array().unwrap().len(), 1);
+    assert_eq!(listing[0]["redirected_names"], json!(["tomatoes"]));
+    let redirected = mcp::tool(
+        &app.client(),
+        &app.url(""),
+        "test-secret",
+        "list_ingredients",
+        json!({"queries":["TOMATOES"]}),
+    )
+    .await;
+    assert_eq!(redirected.as_array().unwrap().len(), 1);
+    assert_eq!(redirected[0]["id"], tomato);
     assert_eq!(app.ingredient_history_count(&tomato).await, 5);
     assert_eq!(app.ingredient_history_count(&tomatoes).await, 2);
     let removed_merge_alias = call(

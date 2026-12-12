@@ -51,7 +51,7 @@ define_tools! {
     RestoreRevision => ("restore_revision", "Restore a historical revision as a new current revision; base_revision is required.", "id,revision,base_revision"),
     AttachImage => ("attach_image", "Attach or replace an uploaded image, requiring base_revision.", "id,base_revision,image_ref"),
     DetachImage => ("detach_image", "Detach the image, requiring base_revision.", "id,base_revision"),
-    ListIngredients => ("list_ingredients", "List/search canonical ingredients.", ""),
+    ListIngredients => ("list_ingredients", "List canonical ingredients with aliases and merged names. Recommended: omit q and queries to return all ingredients; alternatively search names with q or multiple queries (union).", ""),
     GetIngredient => ("get_ingredient", "Get ingredient details and linked recipes.", "id"),
     AddIngredientAlias => ("add_ingredient_alias", "Add an alias to an ingredient.", "id,alias"),
     RemoveIngredientAlias => ("remove_ingredient_alias", "Remove an ingredient alias.", "id,alias"),
@@ -215,7 +215,10 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         }),
         Tool::ListIngredients => json!({
             "type":"object",
-            "properties":{"q":{"type":"string","description":"Optional canonical ingredient name search."}},
+            "properties":{
+                "q":{"type":"string","description":"Search canonical names, aliases and merged names."},
+                "queries":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Return the union of matches for these terms; cannot be combined with q."}
+            },
             "additionalProperties":false
         }),
         Tool::ListRecipes
@@ -333,15 +336,42 @@ fn ingredient_query(args: &Value) -> Result<IngredientQuery, String> {
     let fields = args
         .as_object()
         .ok_or("ingredient-list arguments must be an object")?;
-    if let Some(key) = fields.keys().find(|key| key.as_str() != "q") {
+    if let Some(key) = fields
+        .keys()
+        .find(|key| !matches!(key.as_str(), "q" | "queries"))
+    {
         return Err(format!("unsupported ingredient-list parameter: {key}"));
     }
     let q = args
         .get("q")
         .map(|value| value.as_str().ok_or("q must be a string"))
         .transpose()?;
+    let queries = args
+        .get("queries")
+        .map(|value| {
+            let values = value
+                .as_array()
+                .ok_or("queries must be an array of strings")?;
+            if values.is_empty() {
+                return Err("queries must not be empty");
+            }
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or("queries must be an array of strings")
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    if q.is_some() && queries.is_some() {
+        return Err("q and queries cannot be combined".into());
+    }
     Ok(IngredientQuery {
         q: q.map(str::to_owned),
+        queries,
     })
 }
 
@@ -921,6 +951,10 @@ mod tests {
         assert_eq!(
             resource["result"]["contents"][0]["text"],
             guidelines["content"][0]["text"]
+        );
+        assert_eq!(
+            guidelines["content"][0]["text"],
+            include_str!("../guidelines/recipe-writing.md")
         );
         let error = rpc(
             &service,

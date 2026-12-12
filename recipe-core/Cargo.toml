@@ -10,3 +10,5 @@ serde.workspace = true
 serde_json = "1"
 cooklang.workspace = true
 unicode-casefold.workspace = true
+sha2.workspace = true
+subtle.workspace = true

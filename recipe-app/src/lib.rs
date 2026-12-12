@@ -33,6 +33,9 @@ use public_assets::{
     public_font, public_ingredient_filter, public_recipe_selection, public_recipe_sort,
     public_stylesheet, INGREDIENT_FILTER_JS, PUBLIC_CSS, RECIPE_SELECTION_JS, RECIPE_SORT_JS,
 };
+use recipe_core::authentication::{matching_token, token_hash};
+use recipe_core::drafts::{DraftDocument, DraftWrite};
+use recipe_core::validation::safe_source_url;
 #[cfg(test)]
 use recipe_core::InstructionPart;
 use recipe_core::{escape_html, normalize, recipe_web, ScaledRecipe};
@@ -49,7 +52,6 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{FileImageStorage, ImageStorage};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -278,10 +280,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn token_hash(secret: &str) -> String {
-    format!("{:x}", Sha256::digest(secret.as_bytes()))
-}
-
 struct CallerIdentity {
     label: String,
     token_id: String,
@@ -300,14 +298,8 @@ async fn authorize_secret(state: &RecipeService, value: &str) -> Result<CallerId
     } else {
         diesel_auth::active_tokens(&state.pool).await?
     };
-    let mut matched = None;
-    for row in rows {
-        if row.token_hash.as_bytes().ct_eq(candidate.as_bytes()).into() {
-            matched = Some(row);
-        }
-    }
-    let row =
-        matched.ok_or_else(|| ApiError::new("unauthorized", "The bearer token is invalid"))?;
+    let row = matching_token(&candidate, rows, |row| &row.token_hash)
+        .ok_or_else(|| ApiError::new("unauthorized", "The bearer token is invalid"))?;
     // Last-use bookkeeping must not turn read-only requests into SQLite
     // writers. It is best effort and checks the hash again after rotation.
     record_token_activity(state, &row.id, &candidate);
@@ -382,16 +374,6 @@ struct SaveResult {
     warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DraftDocument {
-    id: String,
-    revision: i64,
-    base_recipe_id: Option<String>,
-    base_revision: Option<String>,
-    document: serde_json::Value,
-    updated_at: String,
-}
-
 #[derive(FromRow)]
 struct DraftRow {
     id: String,
@@ -413,17 +395,6 @@ impl DraftRow {
             updated_at: self.updated_at,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct DraftWrite {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    expected_revision: Option<i64>,
-    #[serde(default)]
-    recipe_id: Option<String>,
-    document: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -1832,19 +1803,6 @@ fn query_component(value: &str) -> String {
     })
 }
 
-fn safe_source_url(value: &str) -> Option<&str> {
-    let authority = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))?
-        .split(['/', '?', '#'])
-        .next()?;
-    (!authority.is_empty()
-        && !authority.starts_with('.')
-        && !authority.ends_with('.')
-        && !value.chars().any(char::is_whitespace))
-    .then_some(value)
-}
-
 fn asset_version(content: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(content.as_bytes()))
@@ -2969,17 +2927,7 @@ struct IngredientSummary {
 }
 
 fn ingredient_names(body: &str) -> Vec<String> {
-    CooklangParser::extended()
-        .parse(body)
-        .into_result()
-        .map(|(recipe, _)| {
-            recipe
-                .ingredients
-                .into_iter()
-                .map(|item| item.name)
-                .collect()
-        })
-        .unwrap_or_default()
+    recipe_core::validation::ingredient_names(body)
 }
 
 async fn canonical_id(
@@ -3601,55 +3549,16 @@ pub async fn ensure_derived(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 fn validate_write(write: &RecipeWrite) -> Result<(), ApiError> {
-    if write.title.trim().is_empty() || write.servings == 0 {
-        return Err(ApiError::new(
-            "invalid_request",
-            "title and positive servings are required",
-        ));
-    }
-    validate_defining_ingredients(write.defining_ingredients.as_deref(), &write.body)?;
-    for reference in &write.references {
-        if reference.name.trim().is_empty()
-            || reference
-                .url
-                .as_deref()
-                .is_some_and(|url| safe_source_url(url).is_none())
-            || reference.recipe_id.as_deref().is_some_and(|id| {
-                !id.starts_with("rcp_")
-                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-            || (reference.url.is_some() && reference.recipe_id.is_some())
-        {
-            return Err(ApiError::new(
-                "invalid_request",
-                "references need a name and at most one valid HTTP(S) URL or recipe ID",
-            ));
-        }
-    }
-    Ok(())
+    recipe_core::validation::validate_write(write)
+        .map_err(|message| ApiError::new("invalid_request", message))
 }
 
 fn validate_defining_ingredients(
     items: Option<&[DefiningIngredient]>,
     body: &str,
 ) -> Result<(), ApiError> {
-    let words: std::collections::HashSet<_> = ingredient_names(body)
-        .iter()
-        .map(|word| normalize(word))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    for item in items.unwrap_or_default() {
-        let ingredient = normalize(&item.ingredient);
-        let category = normalize(&item.category);
-        if ingredient.is_empty()
-            || category.is_empty()
-            || !words.contains(&ingredient)
-            || !seen.insert((ingredient, category))
-        {
-            return Err(ApiError::new("invalid_request", "Defining ingredients must name an ingredient in the recipe and a nonempty category, without duplicates"));
-        }
-    }
-    Ok(())
+    recipe_core::validation::validate_defining_ingredients(items, body)
+        .map_err(|message| ApiError::new("invalid_request", message))
 }
 
 fn validate_body(parser: &CooklangParser, body: &str) -> Result<Vec<String>, ApiError> {

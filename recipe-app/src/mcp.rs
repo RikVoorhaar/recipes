@@ -1,5 +1,7 @@
 //! Transport-independent JSON-RPC dispatch for an authenticated MCP caller.
 use base64::{engine::general_purpose::STANDARD, Engine};
+use recipe_core::mcp_protocol::{negotiate_protocol, PROTOCOLS};
+pub(crate) use recipe_core::mcp_protocol::{protocol_era, supported_protocols, ProtocolEra};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
@@ -701,49 +703,6 @@ fn handshake_version(message: &Value, result: &Value) -> Option<(&'static str, &
         }
         _ => None,
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProtocolEra {
-    Modern,
-    Legacy,
-}
-
-// Modern requests carry metadata on every POST; legacy versions use initialize.
-// Order within each era is newest first for legacy fallback and discovery.
-const PROTOCOLS: &[(&str, ProtocolEra)] = &[
-    ("2026-07-28", ProtocolEra::Modern),
-    ("2025-11-25", ProtocolEra::Legacy),
-    ("2025-06-18", ProtocolEra::Legacy),
-    ("2025-03-26", ProtocolEra::Legacy),
-    ("2024-11-05", ProtocolEra::Legacy),
-];
-
-pub(crate) fn protocol_era(version: &str) -> Option<ProtocolEra> {
-    PROTOCOLS
-        .iter()
-        .find(|(v, _)| *v == version)
-        .map(|(_, era)| *era)
-}
-
-pub(crate) fn supported_protocols() -> Vec<&'static str> {
-    PROTOCOLS.iter().map(|(version, _)| *version).collect()
-}
-
-fn negotiate_protocol(requested: Option<&Value>) -> &'static str {
-    let legacy = || {
-        PROTOCOLS
-            .iter()
-            .filter(|(_, era)| *era == ProtocolEra::Legacy)
-    };
-    requested
-        .and_then(Value::as_str)
-        .and_then(|version| {
-            legacy()
-                .find(|(supported, _)| *supported == version)
-                .map(|(version, _)| *version)
-        })
-        .unwrap_or_else(|| legacy().next().expect("at least one legacy protocol").0)
 }
 
 #[cfg(test)]

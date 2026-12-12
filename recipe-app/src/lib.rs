@@ -35,6 +35,7 @@ use public_assets::{
 };
 use recipe_core::authentication::{matching_token, token_hash};
 use recipe_core::drafts::{DraftDocument, DraftWrite};
+use recipe_core::search::SearchQuery;
 use recipe_core::validation::safe_source_url;
 #[cfg(test)]
 use recipe_core::InstructionPart;
@@ -3239,25 +3240,6 @@ async fn list_tags(s: &RecipeService) -> Result<Vec<serde_json::Value>, ApiError
         .into_iter()
         .map(|(tag, count)| serde_json::json!({"tag":tag,"count":count}))
         .collect())
-}
-
-#[derive(Deserialize, Default)]
-struct SearchQuery {
-    q: Option<String>,
-    ingredients: Option<String>,
-    ingredient_mode: Option<String>,
-    exclude_ingredients: Option<String>,
-    tags: Option<String>,
-    tag_mode: Option<String>,
-    exclude_tags: Option<String>,
-    min_servings: Option<u32>,
-    max_servings: Option<u32>,
-    has_image: Option<bool>,
-    include_deleted: Option<bool>,
-    updated_since: Option<String>,
-    sort: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
 }
 
 async fn search_recipes(

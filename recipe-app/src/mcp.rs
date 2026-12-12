@@ -2,6 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use recipe_core::mcp_protocol::{negotiate_protocol, PROTOCOLS};
 pub(crate) use recipe_core::mcp_protocol::{protocol_era, supported_protocols, ProtocolEra};
+use recipe_core::search::parse_mcp_query as search_query;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
@@ -12,7 +13,7 @@ use crate::{
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
     search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity,
     GenerateDraftCover, GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService,
-    SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
+    GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
 
 // Keep the wire name, description, and required fields together. The enum makes
@@ -304,34 +305,6 @@ fn linked_recipe(service: &RecipeService, recipe: impl Serialize) -> Result<Valu
     let mut value = serde_json::to_value(recipe).map_err(|_| "could not encode the tool result")?;
     add_public_links(service, &mut value);
     Ok(value)
-}
-
-fn search_query(value: Option<&Value>) -> Result<SearchQuery, String> {
-    let Some(value) = value else {
-        return Ok(SearchQuery::default());
-    };
-    let fields = value
-        .as_object()
-        .ok_or("query must be an object of named search filters")?;
-    for (key, value) in fields {
-        let valid = match key.as_str() {
-            "q"
-            | "ingredients"
-            | "exclude_ingredients"
-            | "tags"
-            | "exclude_tags"
-            | "updated_since" => value.is_string(),
-            "ingredient_mode" | "tag_mode" => matches!(value.as_str(), Some("all" | "any")),
-            "sort" => matches!(value.as_str(), Some("relevance" | "title" | "updated")),
-            "min_servings" | "max_servings" | "limit" | "offset" => value.is_u64(),
-            "has_image" | "include_deleted" => value.is_boolean(),
-            _ => return Err(format!("unsupported search filter: {key}")),
-        };
-        if !valid {
-            return Err(format!("invalid value for search filter: {key}"));
-        }
-    }
-    arguments(value)
 }
 
 fn ingredient_query(args: &Value) -> Result<IngredientQuery, String> {

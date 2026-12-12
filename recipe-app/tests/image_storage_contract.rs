@@ -6,8 +6,8 @@ mod storage_contract {
 use recipe_app::storage::FileImageStorage;
 use tempfile::TempDir;
 
-#[test]
-fn filesystem_backend_satisfies_shared_storage_contract() {
+#[tokio::test]
+async fn filesystem_backend_satisfies_shared_storage_contract() {
     let directory = TempDir::new().unwrap();
-    storage_contract::assert_image_storage_contract(&FileImageStorage::new(directory.path()));
+    storage_contract::assert_image_storage_contract(&FileImageStorage::new(directory.path())).await;
 }

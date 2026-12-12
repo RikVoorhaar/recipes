@@ -106,7 +106,7 @@ async fn attach_detach_retains_images_and_searches_current_attachment() {
         .thumbnail(1600, 1600)
         .write_to(&mut jpeg, ImageFormat::Jpeg)
         .unwrap();
-    app.install_image_fixture(reference, jpeg.get_ref());
+    app.install_image_fixture(reference, jpeg.get_ref()).await;
 
     let attached = mcp::tool(
         &client,
@@ -193,7 +193,7 @@ async fn attach_detach_retains_images_and_searches_current_attachment() {
     assert_eq!(restored["image"]["ref"], reference);
 
     let replacement = "img_replacement";
-    app.install_image_fixture(replacement, jpeg.get_ref());
+    app.install_image_fixture(replacement, jpeg.get_ref()).await;
     let replaced = mcp::tool(
         &client,
         &base,
@@ -247,8 +247,8 @@ async fn stale_unknown_bases_conflict_and_competing_attachment_is_atomic() {
         .unwrap()
         .write_to(&mut jpeg, ImageFormat::Jpeg)
         .unwrap();
-    app.install_image_fixture("img_one", jpeg.get_ref());
-    app.install_image_fixture("img_two", jpeg.get_ref());
+    app.install_image_fixture("img_one", jpeg.get_ref()).await;
+    app.install_image_fixture("img_two", jpeg.get_ref()).await;
     let client = app.client();
     let endpoint = app.url("");
     let attach_one = mcp::call(

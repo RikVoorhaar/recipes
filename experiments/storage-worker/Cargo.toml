@@ -1,0 +1,14 @@
+[package]
+name = "storage-worker-test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+recipe-storage = { path = "../../recipe-storage" }
+worker = "0.9"

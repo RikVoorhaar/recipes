@@ -123,9 +123,10 @@ impl TestApp {
         &self.pool
     }
 
-    pub fn install_image_fixture(&self, reference: &str, bytes: &[u8]) {
+    pub async fn install_image_fixture(&self, reference: &str, bytes: &[u8]) {
         FileImageStorage::new(&self.content_dir)
             .put(reference, bytes)
+            .await
             .expect("install image fixture");
     }
 

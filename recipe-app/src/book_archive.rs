@@ -125,8 +125,9 @@ pub fn safe_path(path: &Path) -> Result<()> {
 /// Read-only storage adapter which rejects symlinks in referenced objects.
 pub struct ExportImages(pub PathBuf);
 
+#[async_trait::async_trait]
 impl crate::storage::ImageStorage for ExportImages {
-    fn get(&self, key: &str) -> io::Result<Vec<u8>> {
+    async fn get(&self, key: &str) -> io::Result<Vec<u8>> {
         if !key
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
@@ -137,22 +138,26 @@ impl crate::storage::ImageStorage for ExportImages {
             ));
         }
         let path = self.0.join(key);
-        safe_path(&path).map_err(io::Error::other)?;
-        if !fs::symlink_metadata(&path)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "image is not a regular file",
-            ));
-        }
-        fs::read(path)
+        tokio::task::spawn_blocking(move || {
+            safe_path(&path).map_err(io::Error::other)?;
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "image is not a regular file",
+                ));
+            }
+            fs::read(path)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
-    fn put(&self, _: &str, _: &[u8]) -> io::Result<()> {
+    async fn put(&self, _: &str, _: &[u8]) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
     }
-    fn exists(&self, _: &str) -> io::Result<bool> {
+    async fn exists(&self, _: &str) -> io::Result<bool> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
     }
-    fn delete(&self, _: &str) -> io::Result<()> {
+    async fn delete(&self, _: &str) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
     }
 }

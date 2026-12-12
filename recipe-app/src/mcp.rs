@@ -1077,7 +1077,7 @@ mod tests {
         let id = &recipe["id"];
         let original = recipe["revision"].clone();
         let mut base = original.clone();
-        service.images.put("img_test", b"image").unwrap();
+        service.images.put("img_test", b"image").await.unwrap();
         for name in [
             "attach_image",
             "detach_image",
@@ -1301,7 +1301,11 @@ mod tests {
         );
         let id = draft["id"].as_str().unwrap();
         let reference = "dimg_test";
-        service.images.put(reference, b"private image").unwrap();
+        service
+            .images
+            .put(reference, b"private image")
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO private_image_refs(image_ref) VALUES(?)")
             .bind(reference)
             .execute(&service.pool)

@@ -247,14 +247,14 @@ fn reexport_removes_only_previously_managed_files() {
 }
 
 #[cfg(unix)]
-#[test]
-fn referenced_image_symlinks_are_rejected() {
+#[tokio::test]
+async fn referenced_image_symlinks_are_rejected() {
     use recipe_app::storage::ImageStorage;
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("outside"), b"secret").unwrap();
     std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("img_public")).unwrap();
     let images = book_archive::ExportImages(tmp.path().to_path_buf());
-    assert!(images.get("img_public").is_err());
+    assert!(images.get("img_public").await.is_err());
 }
 
 #[test]

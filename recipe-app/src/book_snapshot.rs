@@ -178,7 +178,7 @@ fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -
 }
 
 /// Capture database rows in one SQLite read transaction. Image objects are
-/// immutable, so reading referenced objects during that transaction preserves
+/// immutable, so fetching referenced objects after that transaction preserves
 /// the same published state even while the server accepts writes.
 ///
 /// The join, provenance and image queries stay as raw SQL because they are
@@ -194,17 +194,18 @@ pub(crate) async fn capture_for_format(
     images: Arc<dyn ImageStorage>,
     include_added: bool,
 ) -> Result<Snapshot> {
-    database::diesel_export(pool, move |conn| {
-        capture_rows(conn, images.as_ref(), include_added)
-    })
-    .await
+    let (mut snapshot, image_refs) =
+        database::diesel_export(pool, move |conn| capture_rows(conn, include_added)).await?;
+    for (path, reference) in image_refs {
+        insert(&mut snapshot.files, path, images.get(&reference).await?)?;
+    }
+    Ok(snapshot)
 }
 
 fn capture_rows(
     conn: &mut diesel::SqliteConnection,
-    images: &dyn ImageStorage,
     include_added: bool,
-) -> Result<Snapshot> {
+) -> Result<(Snapshot, Vec<(String, String)>)> {
     conn.transaction(|conn| {
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
@@ -244,6 +245,7 @@ fn capture_rows(
                 .or_insert_with(|| alias.ingredient_id.clone());
         }
         let mut files = BTreeMap::new();
+        let mut image_refs = Vec::new();
         let ingredient_count = ingredients.len();
         insert(
             &mut files,
@@ -285,7 +287,7 @@ fn capture_rows(
                     return Err(invalid("current recipe references a private image"));
                 }
                 let path = format!("images/{stem}.jpg");
-                insert(&mut files, path.clone(), images.get(reference)?)?;
+                image_refs.push((path.clone(), reference.clone()));
                 Some(if recipe.deleted == 0 {
                     format!("../{path}")
                 } else {
@@ -353,10 +355,13 @@ fn capture_rows(
                 contents.into_bytes(),
             )?;
         }
-        Ok(Snapshot {
-            files,
-            recipes: recipes.len(),
-            ingredients: ingredient_count,
-        })
+        Ok((
+            Snapshot {
+                files,
+                recipes: recipes.len(),
+                ingredients: ingredient_count,
+            },
+            image_refs,
+        ))
     })
 }

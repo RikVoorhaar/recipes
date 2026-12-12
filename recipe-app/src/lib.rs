@@ -15,7 +15,7 @@ mod pdf;
 mod persistence;
 mod public_assets;
 pub mod schema;
-pub mod storage;
+pub use recipe_storage as storage;
 pub mod token;
 
 use axum::{
@@ -957,7 +957,13 @@ async fn render_pdf_response(
     let disposition = single_pdf_disposition(&view.title);
     let permit = pdf_permit().await?;
     let image = match &view.image {
-        Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
+        Some(image) => Some(
+            state
+                .images
+                .get(&image.r#ref)
+                .await
+                .map_err(internal_error)?,
+        ),
         None => None,
     };
     let rendered = tokio::task::spawn_blocking(move || {
@@ -1126,7 +1132,7 @@ async fn collection_pdf(
         .as_deref()
         .map(parse_pdf_selection)
         .transpose()?;
-    let permit = pdf_permit().await?;
+    let mut permit = pdf_permit().await?;
     let recipes: Vec<_> = public_rows(&state, false)
         .await?
         .into_iter()
@@ -1142,37 +1148,59 @@ async fn collection_pdf(
     }
     let selected = selection.selected.is_some();
     let disposition = collection_pdf_disposition(&recipes);
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-        let _permit = permit;
-        if selected {
-            let mut pages = Vec::new();
-            let mut input_size = 0;
-            for row in recipes {
-                let page = match state.pdf_cache.get(&row.id) {
-                    Some(bytes) => bytes,
-                    None => {
-                        let (view, image) = pdf_input(&state, &row)?;
-                        state
-                            .pdf_cache
-                            .render(&row.id, &view, image.as_deref())
-                            .map_err(|error| render_error(error.with_recipe_title(&view.title)))?
-                    }
-                };
-                input_size =
-                    pdf::add_stitch_input_size(input_size, page.len()).map_err(render_error)?;
-                pages.push(page);
-            }
-            pdf::stitch(&pages).map_err(render_error)
-        } else {
-            let recipes = recipes
-                .iter()
-                .map(|row| pdf_input(&state, row))
-                .collect::<Result<Vec<_>, _>>()?;
-            pdf::render_collection(&recipes).map_err(render_error)
+    let bytes = if selected {
+        let mut pages = Vec::new();
+        let mut input_size = 0;
+        for row in &recipes {
+            let cache = state.pdf_cache.clone();
+            let revision = row.id.clone();
+            let (returned_permit, cached) = tokio::task::spawn_blocking(move || {
+                let cached = cache.get(&revision);
+                (permit, cached)
+            })
+            .await
+            .map_err(internal_error)?;
+            permit = returned_permit;
+            let page = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let (view, image) = pdf_input(&state, row).await?;
+                    let cache = state.pdf_cache.clone();
+                    let revision = row.id.clone();
+                    let (returned_permit, result) = tokio::task::spawn_blocking(move || {
+                        let result = cache
+                            .render(&revision, &view, image.as_deref())
+                            .map_err(|error| render_error(error.with_recipe_title(&view.title)));
+                        (permit, result)
+                    })
+                    .await
+                    .map_err(internal_error)?;
+                    permit = returned_permit;
+                    result?
+                }
+            };
+            input_size =
+                pdf::add_stitch_input_size(input_size, page.len()).map_err(render_error)?;
+            pages.push(page);
         }
-    })
-    .await
-    .map_err(internal_error)??;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pdf::stitch(&pages).map_err(render_error)
+        })
+        .await
+        .map_err(internal_error)??
+    } else {
+        let mut inputs = Vec::with_capacity(recipes.len());
+        for row in &recipes {
+            inputs.push(pdf_input(&state, row).await?);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pdf::render_collection(&inputs).map_err(render_error)
+        })
+        .await
+        .map_err(internal_error)??
+    };
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
@@ -1184,16 +1212,21 @@ async fn collection_pdf(
     Ok(response)
 }
 
-fn pdf_input(
+async fn pdf_input(
     state: &RecipeService,
     row: &RevisionRow,
 ) -> Result<(ScaledRecipe, Option<Vec<u8>>), ApiError> {
     let view = scaled_view(state, row, row.servings as u32)?;
-    let image = view
-        .image
-        .as_ref()
-        .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
-        .transpose()?;
+    let image = match view.image.as_ref() {
+        Some(image) => Some(
+            state
+                .images
+                .get(&image.r#ref)
+                .await
+                .map_err(internal_error)?,
+        ),
+        None => None,
+    };
     Ok((view, image))
 }
 
@@ -1302,6 +1335,7 @@ async fn warm_pass(state: &RecipeService, revision_set: String) {
             // would hold up foreground requests when only one slot is free.
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        let input = pdf_input(state, &row).await;
         let state = state.clone();
         let success = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1310,7 +1344,7 @@ async fn warm_pass(state: &RecipeService, revision_set: String) {
             if let Some(stored) = state.pdf_cache.warm_cached(&row.id) {
                 return if stored { Some(true) } else { None };
             }
-            if let Ok((view, image)) = pdf_input(&state, &row) {
+            if let Ok((view, image)) = input {
                 return match state.pdf_cache.warm(&row.id, &view, image.as_deref()) {
                     Ok(true) => Some(true),
                     Ok(false) => None,
@@ -1504,7 +1538,10 @@ mod warming_tests {
         image::DynamicImage::new_rgb8(2, 2)
             .write_to(&mut bytes, image::ImageFormat::Jpeg)
             .unwrap();
-        images.put("img_missing", &bytes.into_inner()).unwrap();
+        images
+            .put("img_missing", &bytes.into_inner())
+            .await
+            .unwrap();
         assert!(state.pdf_retry_after.lock().unwrap().is_some());
         warm_pdfs(state.clone(), "set".into());
         drop(state.pdf_warming.acquire().await.unwrap());
@@ -1693,7 +1730,11 @@ async fn validate_recipe(
     validate_write(&write)?;
     if let Some(image_ref) = request.image_ref.as_deref() {
         if !image_ref.starts_with("img_")
-            || !state.images.exists(image_ref).map_err(internal_error)?
+            || !state
+                .images
+                .exists(image_ref)
+                .await
+                .map_err(internal_error)?
         {
             return Err(ApiError::new("invalid_request", "image_ref does not exist"));
         }
@@ -1737,11 +1778,16 @@ async fn validate_recipe(
     let view = scaled_view(state, &row, target)?;
     let permit = pdf_permit().await?;
     let fit_view = view.clone();
-    let fit_image = fit_view
-        .image
-        .as_ref()
-        .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
-        .transpose()?;
+    let fit_image = match fit_view.image.as_ref() {
+        Some(image) => Some(
+            state
+                .images
+                .get(&image.r#ref)
+                .await
+                .map_err(internal_error)?,
+        ),
+        None => None,
+    };
     let fit = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         pdf::render(&fit_view, fit_image.as_deref())
@@ -2446,6 +2492,7 @@ async fn generate_draft_cover(
     state
         .images
         .put(&reference, &safe)
+        .await
         .map_err(internal_error)?;
     // Recheck after I/O; a changed/deleted draft leaves only a guarded orphan.
     if database::is_memory(&state.pool) {
@@ -2531,7 +2578,7 @@ async fn get_draft_cover(
             "Draft cover candidate not found",
         ));
     }
-    state.images.get(reference).map_err(|error| {
+    state.images.get(reference).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ApiError::new("not_found", "Image not found")
         } else {
@@ -2579,6 +2626,7 @@ async fn generate_recipe_cover(
     state
         .images
         .put(&reference, &safe)
+        .await
         .map_err(internal_error)?;
     append_image_revision(state, caller, id, &request.base_revision, Some(&reference)).await
 }
@@ -2734,7 +2782,7 @@ async fn get_image(
             return Err(ApiError::new("not_found", "Image not found"));
         }
     }
-    let bytes = state.images.get(&reference).map_err(|error| {
+    let bytes = state.images.get(&reference).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ApiError::new("not_found", "Image not found")
         } else {
@@ -2769,6 +2817,7 @@ async fn attach_image(
         || !state
             .images
             .exists(&request.image_ref)
+            .await
             .map_err(internal_error)?
     {
         return Err(ApiError::new("not_found", "Image not found"));

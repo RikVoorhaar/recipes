@@ -78,7 +78,9 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     image::DynamicImage::new_rgb8(16, 16)
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
-    source.install_image_fixture("img_roundtrip", jpeg.get_ref());
+    source
+        .install_image_fixture("img_roundtrip", jpeg.get_ref())
+        .await;
     let attached = call(
         &base,
         "attach_image",

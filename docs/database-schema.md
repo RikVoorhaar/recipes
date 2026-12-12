@@ -66,4 +66,6 @@ and aggregate or dynamic search queries where raw SQL with `COLLATE NOCASE`,
 `json_each` or variable filters is clearer. SQLite `:memory:` databases are
 private to one connection, so they use the SQLx implementations. The
 readable-book export takes a reader permit, opens a Diesel connection in
-read-only mode and keeps one read transaction while image bytes are captured.
+read-only mode and captures all database rows in one read transaction. It then
+reads the immutable referenced images asynchronously; a missing image fails
+the export instead of publishing an incomplete snapshot.

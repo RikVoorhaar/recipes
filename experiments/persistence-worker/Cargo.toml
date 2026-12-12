@@ -11,6 +11,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 recipe-persistence = { path = "../../recipe-persistence" }
+recipe-core = { path = "../../recipe-core" }
+futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 worker = "0.9"

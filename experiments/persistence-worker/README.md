@@ -18,6 +18,7 @@ curl -fsS http://localhost:8787/invalid
 curl -fsS http://localhost:8787/rollback
 curl -fsS http://localhost:8787/auth
 curl -fsS http://localhost:8787/drafts
+curl -fsS http://localhost:8787/save
 ```
 
 On 2026-12-12 all of these paths passed against Wrangler's local emulator.

@@ -483,6 +483,38 @@ impl DurableObject for Book {
                     "published edit lost image or identity".into(),
                 ));
             }
+            let current = recipe_persistence::recipes::get(&sql, "rcp_new")?
+                .ok_or_else(|| Error::RustError("current recipe missing".into()))?;
+            let history = recipe_persistence::recipes::list_revisions(&sql, "rcp_new")?;
+            if current.title != "Edited"
+                || current.revision.as_deref() != Some("rev_edit")
+                || recipe_persistence::recipes::list(&sql)?.len() != 1
+                || history.len() != 2
+                || history[0].revision.as_deref() != Some("rev_edit")
+                || history[1].revision.as_deref() != Some("rev_new")
+                || history[1].title != "Soup"
+                || recipe_persistence::recipes::get_revision(&sql, "rcp_new", "rev_new")?.is_none()
+                || recipe_persistence::recipes::get_revision(&sql, "other", "rev_new")?.is_some()
+            {
+                return Err(Error::RustError("recipe read contract failed".into()));
+            }
+            sql.exec("UPDATE recipes SET deleted=1 WHERE id='rcp_new'", None)?;
+            if !recipe_persistence::recipes::list(&sql)?.is_empty()
+                || recipe_persistence::recipes::get(&sql, "rcp_new")?.is_none()
+            {
+                return Err(Error::RustError(
+                    "deleted recipe visibility is wrong".into(),
+                ));
+            }
+            sql.exec(
+                "UPDATE recipe_revisions SET reference_json='invalid' WHERE id='rev_new'",
+                None,
+            )?;
+            if recipe_persistence::recipes::get_revision(&sql, "rcp_new", "rev_new").is_ok() {
+                return Err(Error::RustError(
+                    "corrupt references did not fail closed".into(),
+                ));
+            }
             save(
                 &storage,
                 "owner".into(),
@@ -527,7 +559,7 @@ impl DurableObject for Book {
             }
         }
         Response::ok(format!(
-            "{} contract passed v5",
+            "{} contract passed v7",
             path.trim_start_matches('/')
         ))
     }

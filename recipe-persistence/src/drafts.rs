@@ -1,8 +1,5 @@
 //! Owner-scoped draft reads and guarded deletion for Durable Object SQLite.
-use recipe_core::{
-    drafts::{DraftDocument, DraftWrite},
-    ImageReference, RecipeDocument,
-};
+use recipe_core::drafts::{DraftDocument, DraftWrite};
 use serde::Deserialize;
 use std::{cell::RefCell, rc::Rc};
 use worker::{durable::Storage, Error, Result, SqlStorage, SqlStorageValue};
@@ -73,56 +70,6 @@ pub enum SaveError {
 impl From<Error> for SaveError {
     fn from(error: Error) -> Self {
         Self::Internal(error.to_string())
-    }
-}
-
-#[derive(Deserialize)]
-struct RevisionRow {
-    id: String,
-    recipe_id: String,
-    created_at: String,
-    author_label: String,
-    title: String,
-    description: String,
-    servings: i64,
-    tags: String,
-    defining_ingredients: Option<String>,
-    source_url: Option<String>,
-    reference_json: String,
-    notes: Option<String>,
-    body: String,
-    deleted: i64,
-    image_ref: Option<String>,
-}
-
-impl RevisionRow {
-    fn document(self) -> std::result::Result<RecipeDocument, SaveError> {
-        let decode_error = |error: serde_json::Error| SaveError::Internal(error.to_string());
-        Ok(RecipeDocument {
-            id: Some(self.recipe_id),
-            revision: Some(self.id),
-            revision_created_at: Some(self.created_at),
-            title: self.title,
-            description: self.description,
-            servings: self.servings as u32,
-            tags: serde_json::from_str(&self.tags).unwrap_or_default(),
-            defining_ingredients: self
-                .defining_ingredients
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(decode_error)?,
-            source_url: self.source_url,
-            references: serde_json::from_str(&self.reference_json).map_err(decode_error)?,
-            notes: self.notes,
-            body: self.body,
-            deleted: self.deleted != 0,
-            image: self.image_ref.map(|reference| ImageReference {
-                url: format!("/images/{reference}"),
-                r#ref: reference,
-            }),
-            author_label: Some(self.author_label),
-        })
     }
 }
 
@@ -227,16 +174,13 @@ fn save_inner(
         )
     } else {
         let (base_recipe, base_revision) = if let Some(recipe_id) = write.recipe_id.as_deref() {
-            let rows: Vec<RevisionRow> = sql.exec(
-                "SELECT r.id,r.recipe_id,r.created_at,r.author_label,r.title,r.description,r.servings,r.tags,r.defining_ingredients,r.source_url,r.reference_json,r.notes,r.body,r.deleted,r.image_ref FROM recipes p JOIN recipe_revisions r ON r.id=p.current_revision_id WHERE p.id=?",
-                vec![recipe_id.into()],
-            )?.to_array()?;
-            let current = rows
-                .into_iter()
-                .next()
+            let current = crate::recipes::get(sql, recipe_id)?
                 .ok_or(SaveError::NotFound("Recipe not found"))?;
-            let revision = current.id.clone();
-            let mut base = serde_json::to_value(current.document()?)
+            let revision = current
+                .revision
+                .clone()
+                .ok_or_else(|| SaveError::Internal("revision has no identity".into()))?;
+            let mut base = serde_json::to_value(current)
                 .map_err(|error| SaveError::Internal(error.to_string()))?;
             if let (Some(target), Some(fields)) = (base.as_object_mut(), write.document.as_object())
             {

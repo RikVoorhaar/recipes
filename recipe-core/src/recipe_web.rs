@@ -1,26 +1,9 @@
 //! Shared gathering list and cooking view for scaled Cooklang recipes.
 use crate::{escape_html, format_quantity, method_content, normalize, ScaledRecipe};
+pub use crate::{GatherIngredient, PrintStep};
 use cooklang::{quantity::Quantity, Content, Converter, Ingredient, Item, Modifiers, Recipe};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
-
-#[derive(Clone, serde::Serialize)]
-pub(super) struct GatherIngredient {
-    pub name: String,
-    pub quantity: String,
-    #[serde(skip)]
-    pub(super) amount_html: String,
-    pub note: String,
-    pub optional: bool,
-    pub steps: Vec<usize>,
-}
-
-#[derive(Clone, serde::Serialize)]
-pub(super) struct PrintStep {
-    pub number: Option<usize>,
-    pub title: Option<String>,
-    pub parts: Vec<crate::InstructionPart>,
-}
 
 fn join_plain_parts(parts: Vec<crate::InstructionPart>) -> Vec<crate::InstructionPart> {
     let mut joined = Vec::new();
@@ -35,7 +18,7 @@ fn join_plain_parts(parts: Vec<crate::InstructionPart>) -> Vec<crate::Instructio
     joined
 }
 
-pub(super) fn print_method(
+pub fn print_method(
     recipe: &Recipe,
     declarations: &HashMap<usize, String>,
     instructions: &[Vec<crate::InstructionPart>],
@@ -154,7 +137,7 @@ fn gather_key(
     Some(index)
 }
 
-pub(super) fn gather(
+pub fn gather(
     recipe: &Recipe,
     declarations: &HashMap<usize, String>,
     converter: &Converter,
@@ -250,7 +233,7 @@ pub(super) fn gather(
         .collect()
 }
 
-pub(super) fn render(
+pub fn render(
     recipe: &Recipe,
     declarations: &HashMap<usize, String>,
     view: &ScaledRecipe,

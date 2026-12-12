@@ -1,5 +1,5 @@
 [workspace]
-members = ["recipe-app"]
+members = ["recipe-app", "recipe-core"]
 resolver = "2"
 
 [workspace.package]

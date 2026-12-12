@@ -420,7 +420,8 @@ async fn publishing_an_edit_draft_preserves_recipe_identity_cover_and_history() 
     image::RgbImage::from_pixel(12, 12, image::Rgb([120, 80, 40]))
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
-    app.install_image_fixture("img_edit_fixture", jpeg.get_ref());
+    app.install_image_fixture("img_edit_fixture", jpeg.get_ref())
+        .await;
     let attached = tool(
         &app,
         "attach_image",
@@ -2028,7 +2029,8 @@ async fn pdf_embeds_attached_picture() {
     image::RgbImage::from_pixel(24, 24, image::Rgb([220, 30, 40]))
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
-    app.install_image_fixture("img_pdf_fixture", jpeg.get_ref());
+    app.install_image_fixture("img_pdf_fixture", jpeg.get_ref())
+        .await;
     mcp::tool(
         &app.client(),
         &app.url(""),

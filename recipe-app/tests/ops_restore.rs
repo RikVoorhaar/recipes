@@ -123,6 +123,7 @@ async fn install_fixture_and_attach(
     use recipe_app::storage::{FileImageStorage, ImageStorage};
     FileImageStorage::new(content_dir)
         .put(reference, &bytes)
+        .await
         .unwrap();
     let attached = mcp::tool(
         client,

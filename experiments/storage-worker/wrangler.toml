@@ -1,0 +1,11 @@
+name = "recipes-storage-local-test"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+
+[build]
+command = "worker-build --release"
+
+[[r2_buckets]]
+binding = "IMAGES"
+bucket_name = "recipes-storage-local-test"

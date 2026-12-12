@@ -102,8 +102,9 @@ struct MemoryStorage {
     fail_put: bool,
 }
 
+#[async_trait::async_trait]
 impl ImageStorage for MemoryStorage {
-    fn put(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
+    async fn put(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
         self.keys.lock().unwrap().push(key.to_owned());
         if self.fail_put {
             return Err(io::Error::other("injected storage failure"));
@@ -114,7 +115,7 @@ impl ImageStorage for MemoryStorage {
             .insert(key.to_owned(), bytes.to_vec());
         Ok(())
     }
-    fn get(&self, key: &str) -> io::Result<Vec<u8>> {
+    async fn get(&self, key: &str) -> io::Result<Vec<u8>> {
         self.objects
             .lock()
             .unwrap()
@@ -122,10 +123,10 @@ impl ImageStorage for MemoryStorage {
             .cloned()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
-    fn exists(&self, key: &str) -> io::Result<bool> {
+    async fn exists(&self, key: &str) -> io::Result<bool> {
         Ok(self.objects.lock().unwrap().contains_key(key))
     }
-    fn delete(&self, key: &str) -> io::Result<()> {
+    async fn delete(&self, key: &str) -> io::Result<()> {
         self.objects.lock().unwrap().remove(key);
         Ok(())
     }
@@ -338,7 +339,10 @@ async fn published_preflight_and_failed_replacement_preserve_cover() {
     ImageBuffer::from_pixel(2, 2, Rgb::<u8>([10, 20, 30]))
         .write_to(&mut jpeg, ImageFormat::Jpeg)
         .unwrap();
-    storage.put("img_existing", &jpeg.into_inner()).unwrap();
+    storage
+        .put("img_existing", &jpeg.into_inner())
+        .await
+        .unwrap();
     let attached = mcp::tool(
         &client,
         &url,
@@ -763,7 +767,7 @@ async fn in_flight_published_replacement_conflict_preserves_current_cover() {
             .unwrap();
         buffer.into_inner()
     };
-    storage.put("img_existing", &jpeg).unwrap();
+    storage.put("img_existing", &jpeg).await.unwrap();
     let attached = mcp::tool(
         &client,
         &url,

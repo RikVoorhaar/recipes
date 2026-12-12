@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 recipe-core = { path = "../recipe-core" }
+recipe-storage = { path = "../recipe-storage" }
+async-trait = "0.1"
 axum.workspace = true
 config.workspace = true
 serde.workspace = true

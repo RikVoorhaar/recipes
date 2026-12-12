@@ -7,19 +7,26 @@ struct PausingImages {
     resume: Arc<Barrier>,
 }
 
+#[async_trait::async_trait]
 impl recipe_app::storage::ImageStorage for PausingImages {
-    fn get(&self, _: &str) -> std::io::Result<Vec<u8>> {
-        self.entered.wait();
-        self.resume.wait();
+    async fn get(&self, _: &str) -> std::io::Result<Vec<u8>> {
+        let entered = self.entered.clone();
+        let resume = self.resume.clone();
+        tokio::task::spawn_blocking(move || {
+            entered.wait();
+            resume.wait();
+        })
+        .await
+        .unwrap();
         Ok(b"image".to_vec())
     }
-    fn put(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+    async fn put(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
         unreachable!()
     }
-    fn exists(&self, _: &str) -> std::io::Result<bool> {
+    async fn exists(&self, _: &str) -> std::io::Result<bool> {
         unreachable!()
     }
-    fn delete(&self, _: &str) -> std::io::Result<()> {
+    async fn delete(&self, _: &str) -> std::io::Result<()> {
         unreachable!()
     }
 }
@@ -208,7 +215,7 @@ async fn snapshot_keeps_one_read_view_during_a_live_write() {
         .await
         .unwrap();
     let snapshot = task.await.unwrap().unwrap();
-    assert!(snapshot
-        .files
-        .contains_key("recipes/soup--rcp_12345678.cook"));
+    let recipe = std::str::from_utf8(&snapshot.files["recipes/soup--rcp_12345678.cook"]).unwrap();
+    assert!(recipe.ends_with("@salt{1%g}"));
+    assert!(!recipe.contains("changed"));
 }

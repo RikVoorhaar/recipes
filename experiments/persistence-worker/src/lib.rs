@@ -239,6 +239,125 @@ impl DurableObject for Book {
                 ));
             }
         }
-        Response::ok(format!("{} contract passed", path.trim_start_matches('/')))
+        if path == "/save" {
+            use recipe_core::drafts::DraftWrite;
+            use recipe_persistence::drafts::{save, SaveError};
+            use serde_json::json;
+            sql.exec("INSERT INTO api_tokens(token_hash,label,id,created_at,revoked) VALUES('hash','owner','owner','2026',0),('otherhash','other','other','2026',0)", None)?;
+            let request = |value| -> DraftWrite { serde_json::from_value(value).unwrap() };
+            let first = save(
+                &storage,
+                "owner".into(),
+                "d1".into(),
+                request(json!({"document":{"title":"Soup","body":"@salt"}})),
+                "2026-01".into(),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if first.revision != 1 || first.document["title"] != "Soup" {
+                return Err(Error::RustError("draft creation failed".into()));
+            }
+            let second = save(
+                &storage,
+                "owner".into(),
+                "unused".into(),
+                request(json!({"id":"d1","expected_revision":1,"document":{"title":"Stew"}})),
+                "2026-02".into(),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if second.revision != 2
+                || second.document["title"] != "Stew"
+                || second.document["body"] != "@salt"
+            {
+                return Err(Error::RustError("draft edit failed".into()));
+            }
+            let stale = save(
+                &storage,
+                "owner".into(),
+                "unused".into(),
+                request(json!({"id":"d1","expected_revision":1,"document":{"title":"lost"}})),
+                "2026-03".into(),
+            )
+            .await;
+            let private = save(
+                &storage,
+                "other".into(),
+                "unused".into(),
+                request(json!({"id":"d1","document":{}})),
+                "2026-03".into(),
+            )
+            .await;
+            if !matches!(stale, Err(SaveError::Conflict(_)))
+                || !matches!(private, Err(SaveError::Conflict(_)))
+            {
+                return Err(Error::RustError("draft conflict was not enforced".into()));
+            }
+            let saved = recipe_persistence::drafts::get(&sql, "owner", "d1")?.unwrap();
+            if saved.revision != 2 || saved.document["title"] != "Stew" {
+                return Err(Error::RustError("failed save changed draft".into()));
+            }
+            let first_write = save(
+                &storage,
+                "owner".into(),
+                "unused".into(),
+                request(json!({"id":"d1","expected_revision":2,"document":{"title":"First"}})),
+                "2026-03".into(),
+            );
+            let second_write = save(
+                &storage,
+                "owner".into(),
+                "unused".into(),
+                request(json!({"id":"d1","expected_revision":2,"document":{"title":"Second"}})),
+                "2026-03".into(),
+            );
+            let (left, right) = futures_util::join!(first_write, second_write);
+            if !matches!(
+                (&left, &right),
+                (Ok(_), Err(SaveError::Conflict(_))) | (Err(SaveError::Conflict(_)), Ok(_))
+            ) {
+                return Err(Error::RustError(
+                    "concurrent saves did not produce one winner".into(),
+                ));
+            }
+            sql.exec("CREATE TRIGGER fail_after_insert AFTER INSERT ON recipe_drafts WHEN NEW.id='fail' BEGIN SELECT RAISE(FAIL, 'injected failure'); END", None)?;
+            let failed = save(
+                &storage,
+                "owner".into(),
+                "fail".into(),
+                request(json!({"document":{"title":"not saved"}})),
+                "2026-03".into(),
+            )
+            .await;
+            if !matches!(failed, Err(SaveError::Internal(_)))
+                || recipe_persistence::drafts::get(&sql, "owner", "fail")?.is_some()
+            {
+                return Err(Error::RustError("draft failure was not rolled back".into()));
+            }
+            sql.exec("INSERT INTO recipes(id,current_revision_id) VALUES('rcp_test','rev_test');
+                INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,image_ref,reference_json)
+                VALUES('rev_test','rcp_test','2026','cook','Original','description',2,'[\"dinner\"]','@salt','img_test','[{\"name\":\"Book\"}]')", None)?;
+            let edit = save(
+                &storage,
+                "owner".into(),
+                "d2".into(),
+                request(json!({"recipe_id":"rcp_test","document":{"title":"Edited"}})),
+                "2026-04".into(),
+            )
+            .await
+            .map_err(|error| Error::RustError(format!("{error:?}")))?;
+            if edit.base_recipe_id.as_deref() != Some("rcp_test")
+                || edit.base_revision.as_deref() != Some("rev_test")
+                || edit.document["title"] != "Edited"
+                || edit.document["body"] != "@salt"
+                || edit.document["image"]["ref"] != "img_test"
+                || edit.document["references"][0]["name"] != "Book"
+            {
+                return Err(Error::RustError(
+                    "edit draft did not preserve base recipe".into(),
+                ));
+            }
+        }
+        Response::ok(format!("{} contract passed v2", path.trim_start_matches('/')))
     }
 }

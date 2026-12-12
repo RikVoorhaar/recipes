@@ -3390,6 +3390,10 @@ struct IngredientSummary {
     id: String,
     name: String,
     usage_count: i64,
+    #[sqlx(skip)]
+    aliases: Vec<String>,
+    #[sqlx(skip)]
+    redirected_names: Vec<String>,
 }
 
 fn normalize(value: &str) -> String {
@@ -3536,17 +3540,58 @@ async fn copy_revision_derived(
 #[derive(Deserialize)]
 struct IngredientQuery {
     q: Option<String>,
+    queries: Option<Vec<String>>,
 }
 
 async fn list_ingredients(
     s: &RecipeService,
     q: IngredientQuery,
 ) -> Result<Vec<IngredientSummary>, ApiError> {
-    // Aggregated usage counts and optional LIKE filtering stay in SQL, where
-    // the grouped query is clearer than a Diesel DSL equivalent.
-    let query = q.q.as_deref().map(normalize);
-    let rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 AND (? IS NULL OR i.normalized_name LIKE '%' || ? || '%') GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
-        .bind(&query).bind(&query).fetch_all(&s.pool).await.map_err(internal_error)?;
+    let mut rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
+        .fetch_all(&s.pool).await.map_err(internal_error)?;
+    let aliases: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ingredient_id, alias FROM ingredient_aliases ORDER BY alias COLLATE NOCASE",
+    )
+    .fetch_all(&s.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, alias) in aliases {
+        by_id.entry(id).or_default().push(alias);
+    }
+    for row in &mut rows {
+        row.aliases = by_id.remove(&row.id).unwrap_or_default();
+    }
+    let redirects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT redirect_to, name FROM ingredients WHERE redirect_to IS NOT NULL ORDER BY name COLLATE NOCASE",
+    )
+    .fetch_all(&s.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut by_survivor: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, name) in redirects {
+        by_survivor.entry(id).or_default().push(name);
+    }
+    for row in &mut rows {
+        row.redirected_names = by_survivor.remove(&row.id).unwrap_or_default();
+    }
+    let terms = q.queries.or_else(|| q.q.map(|term| vec![term]));
+    if let Some(terms) = terms {
+        let terms: Vec<_> = terms.iter().map(|term| normalize(term)).collect();
+        rows.retain(|row| {
+            terms.iter().any(|term| {
+                normalize(&row.name).contains(term)
+                    || row
+                        .aliases
+                        .iter()
+                        .any(|alias| normalize(alias).contains(term))
+                    || row
+                        .redirected_names
+                        .iter()
+                        .any(|name| normalize(name).contains(term))
+            })
+        });
+    }
     Ok(rows)
 }
 

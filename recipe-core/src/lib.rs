@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use unicode_casefold::UnicodeCaseFold;
 
+pub mod authentication;
+pub mod drafts;
+pub mod mcp_protocol;
 pub mod recipe_web;
 pub mod scaling;
 pub mod validation;

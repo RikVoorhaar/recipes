@@ -3035,7 +3035,6 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "sqlx",
- "subtle",
  "tempfile",
  "tokio",
  "tracing",
@@ -3054,6 +3053,8 @@ dependencies = [
  "cooklang",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "unicode-casefold",
 ]
 

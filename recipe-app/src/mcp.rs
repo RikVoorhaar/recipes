@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: f3c5cab7b0a64299b275e656627df35ff1b70edd)
 //! Transport-independent JSON-RPC dispatch for an authenticated MCP caller.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Serialize};

@@ -8,9 +8,9 @@ use crate::{
     generate_draft_cover, generate_recipe_cover, get_draft, get_draft_cover, get_ingredient,
     get_recipe, get_revision, list_drafts, list_ingredients, list_recipes, list_revisions,
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
-    search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity,
+    search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity, DraftWrite,
     GenerateDraftCover, GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService,
-    DraftWrite, SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
+    SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
 
 // Keep the wire name, description, and required fields together. The enum makes

@@ -42,7 +42,7 @@ define_tools! {
     GetDraft => ("get_draft", "Read one of your private drafts.", "id"),
     ListDrafts => ("list_drafts", "List your private drafts.", ""),
     DiscardDraft => ("discard_draft", "Discard a draft using its expected_revision.", "id,expected_revision"),
-    PublishDraft => ("publish_draft", "Validate and explicitly publish a draft using its expected_revision; optionally select its generated image_ref. Publishing consumes it. After success, share the returned public_url with the user when present.", "id,expected_revision"),
+    PublishDraft => ("publish_draft", "Validate and explicitly publish a draft using its expected_revision; optionally select its generated image_ref. Publishing consumes it. After success, share the returned public_url with the user.", "id,expected_revision"),
     GenerateCover => ("generate_cover", "By default make one cover attempt for a new dish unless the user opts out. Provide exactly one target: draft_id with expected_revision for a private candidate, or recipe_id with base_revision and optional replace for immediate attachment. Inspect a draft preview before explicitly publishing; if generation fails, report it and proceed without a cover when publication was requested.", ""),
     DeleteRecipe => ("delete_recipe", "Soft-delete a recipe using its current base_revision.", "id,base_revision"),
     RestoreRecipe => ("restore_recipe", "Restore a soft-deleted recipe using its current base_revision.", "id,base_revision"),

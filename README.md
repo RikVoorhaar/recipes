@@ -41,8 +41,7 @@ Through MCP, first read `get_guidelines`, save the recipe as a draft, read it
 back and validate it, and only then call `publish_draft` when publication is
 explicitly requested. Drafts are private to the token owner and persist across
 MCP sessions. After publishing, confirm success in chat and share the returned
-`public_url`; if it is absent, say that a public link is unavailable rather
-than guessing.
+`public_url`.
 
 ### Cover generation (server configuration)
 

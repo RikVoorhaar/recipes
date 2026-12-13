@@ -40,7 +40,8 @@ Config reloads automatically; if needed run `/reload`. In that session, use `/mc
 Through MCP, first read `get_guidelines`, save the recipe as a draft, read it
 back and validate it, and only then call `publish_draft` when publication is
 explicitly requested. Drafts are private to the token owner and persist across
-MCP sessions.
+MCP sessions. After publishing, confirm success in chat and share the returned
+`public_url`.
 
 ### Cover generation (server configuration)
 

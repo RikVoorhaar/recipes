@@ -8,7 +8,7 @@ use crate::{
     generate_draft_cover, generate_recipe_cover, get_draft, get_draft_cover, get_ingredient,
     get_recipe, get_revision, list_drafts, list_ingredients, list_recipes, list_revisions,
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
-    search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity,
+    search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity, DraftWrite,
     GenerateDraftCover, GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService,
     SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
@@ -254,6 +254,34 @@ fn arguments<T: DeserializeOwned>(args: &Value) -> Result<T, String> {
     serde_json::from_value(args.clone()).map_err(|error| format!("invalid arguments: {error}"))
 }
 
+fn draft_arguments(args: &Value) -> Result<DraftWrite, String> {
+    let mut normalized = args.clone();
+    let object = normalized
+        .as_object_mut()
+        .ok_or_else(|| "invalid arguments: expected an object".to_owned())?;
+    let document = object
+        .entry("document")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let document = document
+        .as_object_mut()
+        .ok_or_else(|| "invalid arguments: document must be an object".to_owned())?;
+    for field in [
+        "title",
+        "description",
+        "servings",
+        "tags",
+        "source_url",
+        "references",
+        "notes",
+        "body",
+    ] {
+        if let Some(value) = args.get(field) {
+            document.insert(field.to_owned(), value.clone());
+        }
+    }
+    arguments(&normalized)
+}
+
 fn required_text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -385,7 +413,7 @@ async fn invoke(
     let base = || required_text(args, "base_revision");
     match tool {
         Tool::GetGuidelines => Ok(RECIPE_GUIDELINES.into()),
-        Tool::SaveDraft => result_text(save_draft(service, caller, arguments(args)?).await),
+        Tool::SaveDraft => result_text(save_draft(service, caller, draft_arguments(args)?).await),
         Tool::GetDraft => result_text(get_draft(service, caller, id()?).await),
         Tool::ListDrafts => result_text(list_drafts(service, caller).await),
         Tool::DiscardDraft => {
@@ -1045,6 +1073,32 @@ mod tests {
         )
         .await;
         assert_eq!(invalid["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn save_draft_applies_top_level_recipe_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path(), None).await;
+        let owner = caller(&service, "Bearer owner-secret").await;
+        let draft = result_json(
+            &tool(
+                &service,
+                &owner,
+                "save_draft",
+                json!({
+                    "title":"Beef tantanmen",
+                    "description":"Creamy peanut ramen",
+                    "servings":2,
+                    "body":"Heat @water{1%l}.",
+                    "document":{}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(draft["document"]["title"], "Beef tantanmen");
+        assert_eq!(draft["document"]["description"], "Creamy peanut ramen");
+        assert_eq!(draft["document"]["servings"], 2);
+        assert_eq!(draft["document"]["body"], "Heat @water{1%l}.");
     }
 
     #[tokio::test]

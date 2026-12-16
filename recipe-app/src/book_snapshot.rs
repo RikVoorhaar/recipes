@@ -170,7 +170,23 @@ fn slug(title: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -> Result<()> {
+fn insert(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    path: String,
+    bytes: Vec<u8>,
+    bounded: bool,
+) -> Result<()> {
+    const MAX_FILES: usize = 9_990;
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    if bounded
+        && (files.len() >= MAX_FILES
+            || files
+                .values()
+                .try_fold(bytes.len(), |sum, item| sum.checked_add(item.len()))
+                .is_none_or(|sum| sum > MAX_BYTES))
+    {
+        return Err(invalid("book snapshot exceeds resource limit"));
+    }
     if files.insert(path, bytes).is_some() {
         return Err(invalid("export filename collision"));
     }
@@ -189,13 +205,21 @@ pub async fn capture(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result
     capture_for_format(pool, images, true).await
 }
 
+/// Resource-limited variant used by the network backup endpoint.
+pub async fn capture_bounded(pool: &SqlitePool, images: Arc<dyn ImageStorage>) -> Result<Snapshot> {
+    database::diesel_export(pool, move |conn| {
+        capture_rows(conn, images.as_ref(), true, true)
+    })
+    .await
+}
+
 pub(crate) async fn capture_for_format(
     pool: &SqlitePool,
     images: Arc<dyn ImageStorage>,
     include_added: bool,
 ) -> Result<Snapshot> {
     database::diesel_export(pool, move |conn| {
-        capture_rows(conn, images.as_ref(), include_added)
+        capture_rows(conn, images.as_ref(), include_added, false)
     })
     .await
 }
@@ -204,8 +228,47 @@ fn capture_rows(
     conn: &mut diesel::SqliteConnection,
     images: &dyn ImageStorage,
     include_added: bool,
+    bounded: bool,
 ) -> Result<Snapshot> {
     conn.transaction(|conn| {
+        if bounded {
+            for query in [
+                "SELECT COUNT(*) AS count FROM recipes",
+                "SELECT COUNT(*) AS count FROM ingredients",
+                "SELECT COUNT(*) AS count FROM ingredient_aliases",
+                "SELECT COUNT(*) AS count FROM ingredient_resolution_provenance",
+            ] {
+                let count: Count = diesel::sql_query(query).get_result(conn)?;
+                if count.count > 100_000 {
+                    return Err(invalid("book row count exceeds resource limit"));
+                }
+            }
+            for (table, columns) in [
+                ("recipes r JOIN recipe_revisions v ON v.id=r.current_revision_id AND v.recipe_id=r.id",
+                 "r.id r.current_revision_id r.added_at v.created_at v.author_label v.title v.description v.tags v.defining_ingredients v.source_url v.reference_json v.notes v.body v.image_ref"),
+                ("ingredients", "id name normalized_name redirect_to"),
+                ("ingredient_aliases", "normalized_alias alias ingredient_id"),
+                ("ingredient_resolution_provenance", "normalized_wording ingredient_id"),
+            ] {
+                let lengths = columns.split_whitespace()
+                    .map(|column| format!("coalesce(length(CAST({column} AS BLOB)),0)"))
+                    .collect::<Vec<_>>().join("+");
+                let query = format!("SELECT COALESCE(SUM({lengths}),0) AS count FROM {table}");
+                let bytes: Count = diesel::sql_query(query).get_result(conn)?;
+                if bytes.count > 64 * 1024 * 1024 {
+                    return Err(invalid("book row bytes exceed resource limit"));
+                }
+            }
+            let fallback_bytes: Count = diesel::sql_query(
+                "SELECT COALESCE(SUM(COALESCE(length(CAST((\
+                 SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id\
+                 ) AS BLOB)),0)),0) AS count FROM recipes r WHERE r.added_at IS NULL",
+            )
+            .get_result(conn)?;
+            if fallback_bytes.count > 64 * 1024 * 1024 {
+                return Err(invalid("book row bytes exceed resource limit"));
+            }
+        }
         let recipes: Vec<Recipe> = diesel::sql_query(
             "SELECT r.id, r.current_revision_id AS revision_id, r.deleted, \
              v.created_at AS updated_at, COALESCE(r.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=r.id)) AS added_at, v.author_label AS author, v.title, v.description, \
@@ -253,6 +316,7 @@ fn capture_rows(
                 aliases,
             })?
             .into_bytes(),
+            bounded,
         )?;
         for recipe in &recipes {
             if !recipe.id.starts_with("rcp_")
@@ -285,7 +349,7 @@ fn capture_rows(
                     return Err(invalid("current recipe references a private image"));
                 }
                 let path = format!("images/{stem}.jpg");
-                insert(&mut files, path.clone(), images.get(reference)?)?;
+                insert(&mut files, path.clone(), images.get(reference)?, bounded)?;
                 Some(if recipe.deleted == 0 {
                     format!("../{path}")
                 } else {
@@ -351,6 +415,7 @@ fn capture_rows(
                 &mut files,
                 format!("{directory}/{stem}.cook"),
                 contents.into_bytes(),
+                bounded,
             )?;
         }
         Ok(Snapshot {

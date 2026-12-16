@@ -55,6 +55,7 @@ impl RunningApp {
             .env_remove("APP__DATABASE_PATH")
             .env_remove("APP__CONTENT_DIR")
             .env_remove("APP__API_TOKENS")
+            .env("APP__BACKUP_TOKEN", "integration-backup-secret")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -208,6 +209,123 @@ async fn documented_backup_restore_recovers_actual_app_history_and_image_bytes()
     assert_eq!(revisions[1]["image"]["ref"], historical["image"]["ref"]);
     assert_eq!(revisions[2]["image"]["ref"], current["image"]["ref"]);
 
+    // Exercise the cutover with a real legacy CLI export of this populated
+    // running database, not a hand-written approximation of its manifest.
+    let checkout = root.path().join("data");
+    let remote = root.path().join("data.git");
+    run(Command::new("git")
+        .args(["init", "--bare", "--initial-branch=main"])
+        .arg(&remote));
+    run(Command::new("git")
+        .args(["init", "--initial-branch=main"])
+        .arg(&checkout));
+    std::fs::create_dir(checkout.join("book")).unwrap();
+    let legacy = checkout.join("book/current");
+    run(Command::new(env!("CARGO_BIN_EXE_recipe-app"))
+        .env("APP_CONFIG_FILE", live.join("config.toml"))
+        .args(["export", "--dest"])
+        .arg(&legacy));
+    let (_, original_files) = recipe_app::book_archive::read_tree(&legacy).unwrap();
+    assert!(original_files
+        .values()
+        .any(|bytes| bytes == &current_image_bytes));
+    std::fs::write(legacy.join("unrelated.txt"), b"keep unrelated data").unwrap();
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["add", "."]));
+    run(Command::new("git").arg("-C").arg(&checkout).args([
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@localhost",
+        "commit",
+        "-m",
+        "legacy",
+    ]));
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["remote", "add", "origin"])
+        .arg(&remote));
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["push", "origin", "main"]));
+    let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+    run(Command::new("python3")
+        .arg(scripts.join("migrate_backup_index.py"))
+        .arg(&checkout));
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["add", "book/current/.backup-files.json"]));
+    run(Command::new("git").arg("-C").arg(&checkout).args([
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@localhost",
+        "commit",
+        "-m",
+        "adopt",
+    ]));
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["push", "origin", "main"]));
+
+    let response = client
+        .get(format!("{base}/backup"))
+        .bearer_auth("integration-backup-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let archive = root.path().join("endpoint.tar");
+    let headers = root.path().join("endpoint.headers");
+    save_response(response, &archive, &headers).await;
+    run(Command::new("python3")
+        .arg(scripts.join("apply_book_archive.py"))
+        .arg(&checkout)
+        .arg(&archive)
+        .arg(&headers));
+    assert_eq!(
+        std::fs::read(legacy.join("unrelated.txt")).unwrap(),
+        b"keep unrelated data"
+    );
+    let (_, legacy_files) = recipe_app::book_archive::read_tree(&legacy).unwrap();
+    assert_eq!(
+        legacy_files, original_files,
+        "cutover changed exported book data"
+    );
+    run(Command::new("bash")
+        .arg(scripts.join("push_book_backup.sh"))
+        .current_dir(&checkout)
+        .env("BRANCH", "main"));
+    let head = git_head(&checkout);
+    let response = client
+        .get(format!("{base}/backup"))
+        .bearer_auth("integration-backup-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    save_response(response, &archive, &headers).await;
+    run(Command::new("python3")
+        .arg(scripts.join("apply_book_archive.py"))
+        .arg(&checkout)
+        .arg(&archive)
+        .arg(&headers));
+    run(Command::new("bash")
+        .arg(scripts.join("push_book_backup.sh"))
+        .current_dir(&checkout)
+        .env("BRANCH", "main"));
+    assert_eq!(
+        git_head(&checkout),
+        head,
+        "unchanged endpoint backup must not commit"
+    );
+
     source_app.stop();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/ops.py");
     let output = Command::new("python3")
@@ -276,4 +394,34 @@ async fn documented_backup_restore_recovers_actual_app_history_and_image_bytes()
             .unwrap();
         assert_eq!(actual.as_ref(), expected);
     }
+}
+
+async fn save_response(response: reqwest::Response, archive: &Path, headers: &Path) {
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-backup-sha256: {}\r\n\r\n",
+        response.headers()["content-length"].to_str().unwrap(),
+        response.headers()["x-backup-sha256"].to_str().unwrap()
+    );
+    std::fs::write(headers, raw).unwrap();
+    std::fs::write(archive, response.bytes().await.unwrap()).unwrap();
+}
+
+fn run(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_head(checkout: &Path) -> Vec<u8> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout
 }

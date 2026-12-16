@@ -1,9 +1,16 @@
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, io::Read, path::PathBuf};
 
 /// Backend-independent access to immutable image objects.
 pub trait ImageStorage: Send + Sync {
     fn put(&self, key: &str, bytes: &[u8]) -> io::Result<()>;
     fn get(&self, key: &str) -> io::Result<Vec<u8>>;
+    fn get_limited(&self, key: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.get(key)?;
+        if bytes.len() > limit {
+            return Err(io::Error::other("image exceeds read limit"));
+        }
+        Ok(bytes)
+    }
     fn exists(&self, key: &str) -> io::Result<bool>;
     /// Only maintenance tooling may call this; recipe writes never delete assets.
     fn delete(&self, key: &str) -> io::Result<()>;
@@ -53,6 +60,17 @@ impl ImageStorage for FileImageStorage {
 
     fn get(&self, key: &str) -> io::Result<Vec<u8>> {
         fs::read(self.path(key)?)
+    }
+
+    fn get_limited(&self, key: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        fs::File::open(self.path(key)?)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(io::Error::other("image exceeds read limit"));
+        }
+        Ok(bytes)
     }
 
     fn exists(&self, key: &str) -> io::Result<bool> {

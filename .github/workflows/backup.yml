@@ -4,32 +4,59 @@ on:
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
+    inputs:
+      branch:
+        description: Existing data branch (default main)
+        required: false
+        default: main
+        type: string
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  backup:
-    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' }}
+  trusted-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require trusted workflow ref
+        env:
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          if [ "$WORKFLOW_REF" != refs/heads/main ]; then
+            echo '::error::Run this workflow from the main application branch'
+            exit 1
+          fi
+  legacy-backup:
+    needs: trusted-ref
+    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' && vars.RECIPES_APP_BACKUP_ENABLED != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
+    concurrency:
+      group: recipes-backup-deploy
+      cancel-in-progress: false
     env:
       SSH_KEY: ${{ secrets.RECIPES_BACKUP_SSH_KEY }}
       KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
       HOST: ${{ vars.RECIPES_SSH_HOST }}
       USER: ${{ vars.RECIPES_SSH_USER }}
       MONITOR_URL: ${{ secrets.RECIPES_BACKUP_MONITOR_URL }}
+      BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || 'main' }}
     steps:
-      - name: Back up and report success
+      - name: Back up using installed legacy helper
         shell: bash
         run: |
           set -eu
+          if [ "$BRANCH" != main ]; then
+            echo '::error::Legacy backup supports main only'
+            exit 1
+          fi
           if ! [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
             echo '::error::Invalid RECIPES_SSH_HOST or RECIPES_SSH_USER'
             exit 1
           fi
           if ! [[ "$MONITOR_URL" =~ ^https://[^[:space:]\"\\]+$ ]]; then
-            echo '::error::RECIPES_BACKUP_MONITOR_URL must be a bare HTTPS URL without whitespace, quotes, or backslashes'
+            echo '::error::Invalid success monitor URL'
             exit 1
           fi
           install -d -m 700 ~/.ssh
@@ -37,7 +64,47 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_backup ~/.ssh/known_hosts
           ssh -F /dev/null -i ~/.ssh/id_backup -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" backup
-          if ! printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - > /dev/null; then
-            echo '::error::Backup succeeded, but the external monitor did not acknowledge the success ping'
+          if ! status=$(printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - --output /dev/null --write-out '%{http_code}') ||
+             [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+            echo '::error::Backup succeeded, but the success monitor did not acknowledge the ping'
             exit 1
           fi
+  backup:
+    needs: trusted-ref
+    if: ${{ vars.RECIPES_AUTOMATION_ENABLED == 'true' && vars.RECIPES_APP_BACKUP_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: recipes-backup-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Fence prior deployment
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.RECIPES_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RECIPES_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.RECIPES_SSH_HOST }}
+          USER: ${{ vars.RECIPES_SSH_USER }}
+        run: |
+          set -eu
+          [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ && "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          install -d -m 700 ~/.ssh
+          trap 'rm -f ~/.ssh/id_deploy' EXIT
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
+          if ! ssh -F /dev/null -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=~/.ssh/known_hosts "$USER@$HOST" check; then
+            echo '::error::Prior deployment has not completed cleanly; inspect host recovery state'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/book-backup
+        with:
+          branch: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || 'main' }}
+          data-token: ${{ secrets.RECIPES_DATA_TOKEN }}
+          backup-token: ${{ secrets.RECIPES_BACKUP_TOKEN }}
+          monitor-url: ${{ secrets.RECIPES_BACKUP_MONITOR_URL }}
+          report-success: ${{ github.event_name != 'workflow_dispatch' || inputs.branch == '' || inputs.branch == 'main' }}

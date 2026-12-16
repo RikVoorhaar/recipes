@@ -1,3 +1,4 @@
+mod backup;
 pub mod book_archive;
 pub mod book_snapshot;
 pub mod config;
@@ -49,6 +50,8 @@ pub(crate) struct RecipeService {
     mcp_allowed_origins: Arc<Vec<String>>,
     public_base_url: Option<reqwest::Url>,
     token_activity: Arc<TokenActivity>,
+    backup_token_hash: Option<[u8; 32]>,
+    backup_permit: Arc<tokio::sync::Semaphore>,
     pdf_cache: Arc<pdf::PdfCache>,
     pdf_warming: Arc<tokio::sync::Semaphore>,
     pdf_pending: Arc<Mutex<Option<String>>>,
@@ -79,6 +82,8 @@ impl RecipeService {
             cover_generator,
             mcp_allowed_origins: Arc::new(Vec::new()),
             public_base_url: None,
+            backup_token_hash: None,
+            backup_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             token_activity: Arc::new(TokenActivity {
                 last_attempt: Mutex::new(HashMap::new()),
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -128,12 +133,31 @@ pub fn app_with_public_base_url(
     allowed_origins: Vec<String>,
     public_base_url: Option<reqwest::Url>,
 ) -> Router {
+    app_with_backup_token(
+        pool,
+        images,
+        cover_generator,
+        allowed_origins,
+        public_base_url,
+        None,
+    )
+}
+
+pub fn app_with_backup_token(
+    pool: SqlitePool,
+    images: Arc<dyn ImageStorage>,
+    cover_generator: Option<Arc<Generator>>,
+    allowed_origins: Vec<String>,
+    public_base_url: Option<reqwest::Url>,
+    backup_token: Option<String>,
+) -> Router {
     app_router(
         pool,
         images,
         cover_generator,
         allowed_origins,
         public_base_url,
+        backup_token,
     )
 }
 
@@ -172,10 +196,14 @@ fn app_router(
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
     public_base_url: Option<reqwest::Url>,
+    backup_token: Option<String>,
 ) -> Router {
     let mut state = RecipeService::new(pool, images, cover_generator);
     state.mcp_allowed_origins = Arc::new(allowed_origins);
     state.public_base_url = public_base_url;
+    state.backup_token_hash = backup_token
+        .filter(|s| !s.is_empty())
+        .map(|s| Sha256::digest(s.as_bytes()).into());
     let mcp_router = Router::new()
         .route(
             "/mcp",
@@ -189,6 +217,10 @@ fn app_router(
     Router::new()
         .merge(mcp_router)
         .route("/health", get(health))
+        .route(
+            "/backup",
+            get(backup::download).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .route("/", get(public_index))
         .route("/recipes", get(public_index))
         .route(

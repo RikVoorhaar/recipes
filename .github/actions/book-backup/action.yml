@@ -1,0 +1,84 @@
+name: Back up readable book
+description: Fetch the running app archive and push it to a data branch
+inputs:
+  branch:
+    required: true
+    description: Existing data repository branch
+  data-token:
+    required: true
+    description: Data repository write token
+  backup-token:
+    required: true
+    description: Endpoint bearer token
+  monitor-url:
+    required: true
+    description: Success monitor URL
+  report-success:
+    required: true
+    description: Whether this is a production backup
+runs:
+  using: composite
+  steps:
+    - name: Validate backup configuration
+      shell: bash
+      env:
+        BRANCH: ${{ inputs.branch }}
+        BACKUP_TOKEN: ${{ inputs.backup-token }}
+        MONITOR_URL: ${{ inputs.monitor-url }}
+      run: |
+        set -eu
+        if ! git check-ref-format --branch "$BRANCH" >/dev/null ||
+           ! [[ "$BACKUP_TOKEN" =~ ^[A-Za-z0-9_-]{32,128}$ ]] ||
+           ! [[ "$MONITOR_URL" =~ ^https://[^[:space:]\"\\]+$ ]]; then
+          echo '::error::Invalid backup branch, endpoint token, or monitor URL'
+          exit 1
+        fi
+    - name: Check out private data
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: RikVoorhaar/recipes-data
+        ref: ${{ inputs.branch }}
+        token: ${{ inputs.data-token }}
+        path: backup-data
+        fetch-depth: 1
+    - name: Download backup archive
+      shell: bash
+      env:
+        BACKUP_TOKEN: ${{ inputs.backup-token }}
+      run: |
+        set -eu
+        # Limit the file even when the response has no Content-Length.
+        ulimit -f 262144
+        if ! status=$(printf 'header = "Authorization: Bearer %s"\n' "$BACKUP_TOKEN" |
+          curl --fail --silent --max-time 180 --max-filesize 268435456 \
+            --config - --dump-header "$RUNNER_TEMP/recipes-book.headers" --write-out '%{http_code}' \
+            --output "$RUNNER_TEMP/recipes-book.tar" https://recipes.rikvoorhaar.com/backup) ||
+            [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+          echo '::error::Backup archive download failed'
+          exit 1
+        fi
+    - name: Validate and apply backup archive
+      shell: bash
+      run: |
+        if ! python3 scripts/apply_book_archive.py backup-data "$RUNNER_TEMP/recipes-book.tar" "$RUNNER_TEMP/recipes-book.headers"; then
+          echo '::error::Backup archive validation or application failed'
+          exit 1
+        fi
+    - name: Push backup or verify no change
+      shell: bash
+      working-directory: backup-data
+      env:
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        bash ../scripts/push_book_backup.sh
+    - name: Report backup success
+      if: ${{ inputs.report-success == 'true' }}
+      shell: bash
+      env:
+        MONITOR_URL: ${{ inputs.monitor-url }}
+      run: |
+        if ! status=$(printf 'url = "%s"\n' "$MONITOR_URL" | curl --fail --silent --retry 3 --max-time 30 --config - --output /dev/null --write-out '%{http_code}') ||
+           [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+          echo '::error::Backup succeeded, but the success monitor did not acknowledge the ping'
+          exit 1
+        fi

@@ -187,7 +187,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
             "properties":{
                 "slug":{"type":["string","null"],"description":"Optional explicit slug to check; defaults to the one derived from the title."},
                 "recipe_id":{"type":["string","null"],"description":"Existing recipe being edited, so its own slug is not a conflict."},
-                "draft_id":{"type":["string","null"],"description":"Draft being validated, so its own slug is not a conflict."},
+                "draft_id":{"type":["string","null"],"description":"Draft being validated, so its own slug is not a conflict; a draft of an existing recipe also implies its recipe_id."},
                 "title":{"type":"string"},
                 "description":{"type":"string"},
                 "servings":{"type":"integer","minimum":1},

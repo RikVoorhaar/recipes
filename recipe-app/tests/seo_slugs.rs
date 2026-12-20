@@ -64,6 +64,17 @@ async fn slug_comes_from_the_title_and_stays_fixed() {
     )
     .await;
     assert_eq!(edit["document"]["slug"], "creme-brulee");
+    // Validating the edit by draft alone keeps the recipe's slug and does not
+    // conflict with the recipe itself, with or without a title change.
+    for title in ["Vanilla custard", "Crème brûlée"] {
+        let validation = tool(
+            &app,
+            "validate_recipe",
+            json!({"title": title, "servings": 2, "body": "@egg", "draft_id": edit["id"]}),
+        )
+        .await;
+        assert_eq!(validation["slug"], "creme-brulee", "{validation}");
+    }
     let edited = tool(&app, "publish_draft", publish_args(&edit)).await["recipe"].clone();
     assert_eq!(edited["title"], "Vanilla custard");
     assert_eq!(edited["slug"], "creme-brulee");

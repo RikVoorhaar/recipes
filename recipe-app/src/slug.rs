@@ -28,16 +28,33 @@ const RESERVED: &[&str] = &[
 pub(crate) fn slugify(title: &str) -> String {
     let mut slug = String::new();
     let mut pending_dash = false;
-    for c in title.nfd().filter(|c| !is_combining_mark(*c)) {
-        if c.is_ascii_alphanumeric() {
-            if pending_dash && !slug.is_empty() {
-                slug.push('-');
-            }
-            pending_dash = false;
-            slug.push(c.to_ascii_lowercase());
+    // NFKD also splits ligatures and fractions (`ﬁ`, `½`); letters that do not
+    // decompose get a conventional ASCII spelling.
+    for c in title.nfkd().filter(|c| !is_combining_mark(*c)) {
+        let spelled = match c {
+            'ß' => "ss",
+            'æ' | 'Æ' => "ae",
+            'œ' | 'Œ' => "oe",
+            'ø' | 'Ø' => "o",
+            'ł' | 'Ł' => "l",
+            'đ' | 'Đ' | 'ð' | 'Ð' => "d",
+            'þ' | 'Þ' => "th",
+            _ => "",
+        };
+        let ascii = if spelled.is_empty() && c.is_ascii_alphanumeric() {
+            c.encode_utf8(&mut [0; 4]).to_owned()
         } else {
+            spelled.to_owned()
+        };
+        if ascii.is_empty() {
             pending_dash = true;
+            continue;
         }
+        if pending_dash && !slug.is_empty() {
+            slug.push('-');
+        }
+        pending_dash = false;
+        slug.push_str(&ascii.to_ascii_lowercase());
     }
     slug.truncate(MAX_LEN);
     slug.trim_end_matches('-').to_owned()
@@ -166,7 +183,10 @@ pub(crate) async fn resolve(
     ensure_free(conn, &slug, recipe, draft)
         .await
         .map_err(|mut error| {
-            error.message.push_str("; set a different explicit slug");
+            error.message.push_str(
+                "; when editing an existing recipe pass its recipe_id or draft_id, \
+                 otherwise choose a different title or explicit slug",
+            );
             error
         })?;
     Ok(slug)
@@ -184,6 +204,9 @@ mod tests {
         assert_eq!(slugify("Tarte 2 (large)"), "tarte-2-large");
         assert_eq!(slugify("🍕🍕"), "");
         assert_eq!(slugify("---"), "");
+        assert_eq!(slugify("Grießbrei"), "griessbrei");
+        assert_eq!(slugify("Smørrebrød"), "smorrebrod");
+        assert_eq!(slugify("Œufs ﬁns ½"), "oeufs-fins-1-2");
     }
 
     #[test]

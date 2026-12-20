@@ -550,8 +550,10 @@ async fn slug_migration_backfills_titles_and_suffixes_only_collisions() {
         .run(&pool)
         .await
         .unwrap();
-    // (id, title, added_at, deleted); three recipes collide on "creme-brulee".
+    // (id, title, added_at, deleted); three recipes collide on "creme-brulee",
+    // and an older soft-deleted recipe collides with a live one on "soup".
     let recipes = [
+        ("rcp_0", "Soup", "2019-01-01T00:00:00Z", 1),
         ("rcp_a", "Crème brûlée", "2020-01-01T00:00:00Z", 0),
         ("rcp_b", "Creme Brulee!", "2020-02-01T00:00:00Z", 0),
         ("rcp_c", "Soup", "2020-03-01T00:00:00Z", 0),
@@ -585,6 +587,7 @@ async fn slug_migration_backfills_titles_and_suffixes_only_collisions() {
         .await
         .unwrap();
     let expected = [
+        ("rcp_0", "soup-2"),
         ("rcp_a", "creme-brulee"),
         ("rcp_b", "creme-brulee-2"),
         ("rcp_c", "soup"),

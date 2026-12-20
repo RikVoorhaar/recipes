@@ -56,7 +56,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::migrate::MigrateErro
 
 /// Give every recipe without a slug the default slug for its title. Idempotent.
 /// Unlike ordinary publishing, a collision never fails here: the later recipe
-/// (by date added) gets `-2`, `-3`, ... so that existing data always migrates.
+/// (live recipes before soft-deleted ones, then by date added) gets `-2`, `-3`,
+/// ... so that existing data always migrates.
 pub async fn backfill_slugs(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let missing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recipes WHERE slug IS NULL")
         .fetch_one(pool)
@@ -74,7 +75,7 @@ pub async fn backfill_slugs(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT p.id, r.title FROM recipes p JOIN recipe_revisions r ON r.id = p.current_revision_id
          WHERE p.slug IS NULL
-         ORDER BY COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id = p.id)), p.id",
+         ORDER BY p.deleted, COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id = p.id)), p.id",
     )
     .fetch_all(&mut *tx)
     .await?;

@@ -2130,10 +2130,24 @@ async fn validate_recipe(
     validate_write(&write)?;
     let slug = {
         let mut conn = state.pool.acquire().await.map_err(internal_error)?;
+        // A draft of an existing recipe validates as that recipe, so it keeps
+        // its current slug and does not conflict with itself.
+        let recipe_id = match (&request.recipe_id, &request.draft_id) {
+            (Some(recipe_id), _) => Some(recipe_id.clone()),
+            (None, Some(draft_id)) => {
+                sqlx::query_scalar("SELECT base_recipe_id FROM recipe_drafts WHERE id = ?")
+                    .bind(draft_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(internal_error)?
+                    .flatten()
+            }
+            (None, None) => None,
+        };
         slug::resolve(
             &mut conn,
             &write,
-            request.recipe_id.as_deref(),
+            recipe_id.as_deref(),
             request.draft_id.as_deref(),
         )
         .await?

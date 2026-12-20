@@ -853,7 +853,8 @@ async fn complete_workflow_for_both_headers_and_private_drafts() {
             tool(&client, &url, header, value, "get_guidelines", json!({})).await["isError"],
             true
         );
-        let document = json!({"title":"Tomato soup","servings":2,"body":"Cook @tomato{2}."});
+        let title = format!("Tomato soup {value}");
+        let document = json!({"title":title,"servings":2,"body":"Cook @tomato{2}."});
         let draft = tool_json(
             &tool(
                 &client,
@@ -881,7 +882,15 @@ async fn complete_workflow_for_both_headers_and_private_drafts() {
         .await;
         assert_eq!(other["isError"], true);
         assert_ne!(
-            tool(&client, &url, header, value, "validate_recipe", document).await["isError"],
+            tool(
+                &client,
+                &url,
+                header,
+                value,
+                "validate_recipe",
+                json!({"title":title,"servings":2,"body":"Cook @tomato{2}.","draft_id":draft["id"]})
+            )
+            .await["isError"],
             true
         );
         let cover = tool(&client, &url, header, value, "generate_cover", json!({"draft_id":draft["id"],"expected_revision":draft["revision"],"dish_description":"Tomato soup"})).await;

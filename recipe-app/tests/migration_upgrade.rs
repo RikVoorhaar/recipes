@@ -528,3 +528,85 @@ async fn upgrade_defaults_existing_ingredients_to_not_countable() {
             .unwrap();
     assert_eq!(countable, 0);
 }
+
+#[tokio::test]
+async fn slug_migration_backfills_titles_and_suffixes_only_collisions() {
+    let temp = TempDir::new().unwrap();
+    let migrations = temp.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("0014_") {
+            continue;
+        }
+        std::fs::copy(entry.path(), migrations.join(entry.file_name())).unwrap();
+    }
+    let pool = database::connect(&temp.path().join("slugs.sqlite"))
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    // (id, title, added_at, deleted); three recipes collide on "creme-brulee".
+    let recipes = [
+        ("rcp_a", "Crème brûlée", "2020-01-01T00:00:00Z", 0),
+        ("rcp_b", "Creme Brulee!", "2020-02-01T00:00:00Z", 0),
+        ("rcp_c", "Soup", "2020-03-01T00:00:00Z", 0),
+        ("rcp_d", "creme brulee", "2020-04-01T00:00:00Z", 1),
+        ("rcp_e", "🍰", "2020-05-01T00:00:00Z", 0),
+        ("rcp_f", "Appeltaart", "2020-06-01T00:00:00Z", 0),
+    ];
+    for (id, title, added, deleted) in recipes {
+        let revision = format!("rev_{id}");
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,deleted,added_at) VALUES(?,?,?,?)")
+            .bind(id)
+            .bind(&revision)
+            .bind(deleted)
+            .bind(added)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body,deleted) VALUES (?,?,?,'cook',?,'',1,'[]','water',?)")
+            .bind(&revision)
+            .bind(id)
+            .bind(added)
+            .bind(title)
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    database::migrate(&pool).await.unwrap();
+    let slugs: Vec<(String, String)> = sqlx::query_as("SELECT id, slug FROM recipes ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let expected = [
+        ("rcp_a", "creme-brulee"),
+        ("rcp_b", "creme-brulee-2"),
+        ("rcp_c", "soup"),
+        ("rcp_d", "creme-brulee-3"),
+        ("rcp_e", "recipe"),
+        ("rcp_f", "appeltaart"),
+    ];
+    assert_eq!(
+        slugs,
+        expected.map(|(id, slug)| (id.to_owned(), slug.to_owned()))
+    );
+    // Re-running is a no-op, and live slugs are unique by index.
+    database::migrate(&pool).await.unwrap();
+    let again: Vec<(String, String)> = sqlx::query_as("SELECT id, slug FROM recipes ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(again, slugs);
+    assert!(
+        sqlx::query("UPDATE recipes SET slug='soup' WHERE id='rcp_a'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}

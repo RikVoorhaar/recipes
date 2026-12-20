@@ -6,6 +6,10 @@ of truth for creating and upgrading databases. **Do not edit an applied
 migration**, delete `_sqlx_migrations`, or run Diesel's migration runner against
 an application database. SQLx validates the existing migration checksums.
 
+Backfills that SQL cannot express run as Rust right after the SQLx migrations in
+`database::migrate` (recipe slugs, migration 14, via `database::backfill_slugs`),
+and must be idempotent.
+
 Run `make schema-check` after schema changes. It applies all SQLx migrations to
 an empty in-memory SQLite database and compares table names, primary keys,
 column order, types and nullability with the Diesel declarations. It does not

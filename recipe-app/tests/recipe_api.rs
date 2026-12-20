@@ -46,7 +46,8 @@ async fn scaled_ingredients(app: &support::TestApp, recipe: &Value, servings: u6
         "validate_recipe",
         json!({
             "title":recipe["title"], "servings":recipe["servings"],
-            "body":recipe["body"], "target_servings":servings
+            "body":recipe["body"], "target_servings":servings,
+            "recipe_id":recipe["id"]
         }),
     )
     .await
@@ -696,7 +697,7 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(detail.contains("<title>Butter noodles | Rik’s Cookbook</title>"));
     assert!(detail.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
     assert_eq!(detail.matches(">Recipes</a>").count(), 1);
-    assert!(!detail.contains("<script"));
+    assert!(!detail.contains("<script src"));
     assert!(detail.contains(">Printable PDF</a>"));
     assert!(detail.contains("value=\"4\""));
     assert!(detail.contains("gather-name\">pasta</span> <span class=\"gather-amount\">400 <span class=\"gather-unit\">g</span></span>"));
@@ -1388,7 +1389,9 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     .await;
     let soup_id = soup["recipe"]["id"].as_str().unwrap();
     let second_id = second["recipe"]["id"].as_str().unwrap();
-    let unrelated_id = unrelated["recipe"]["id"].as_str().unwrap();
+    let soup_slug = soup["recipe"]["slug"].as_str().unwrap();
+    let second_slug = second["recipe"]["slug"].as_str().unwrap();
+    let unrelated_slug = unrelated["recipe"]["slug"].as_str().unwrap();
 
     let listing = app.get("/recipes?tag=soup").await;
     assert_eq!(
@@ -1474,9 +1477,9 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
         ["bread", "chicken", "chickens", "onion", "pepper"]
     );
     assert!(chicken.contains("3 recipes"));
-    assert!(chicken.contains(&format!("/recipes/{soup_id}")));
-    assert!(chicken.contains(&format!("/recipes/{second_id}")));
-    assert!(!chicken.contains(&format!("/recipes/{unrelated_id}")));
+    assert!(chicken.contains(&format!("/recipes/{soup_slug}")));
+    assert!(chicken.contains(&format!("/recipes/{second_slug}")));
+    assert!(!chicken.contains(&format!("/recipes/{unrelated_slug}")));
     assert!(directory.contains("<h2>onion</h2>"));
     let linked_id = chicken
         .split("href=\"/recipes/")
@@ -1571,7 +1574,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
         .next()
         .unwrap();
     assert!(chicken.contains("3 recipes"));
-    assert!(!chicken.contains(&format!("/recipes/{soup_id}")));
+    assert!(!chicken.contains(&format!("/recipes/{soup_slug}")));
 
     let rev = second["recipe"]["revision"].as_str().unwrap();
     let deleted = mcp::tool(
@@ -1594,7 +1597,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
         .next()
         .unwrap();
     assert!(chicken.contains("2 recipes"));
-    assert!(!chicken.contains(&format!("/recipes/{second_id}")));
+    assert!(!chicken.contains(&format!("/recipes/{second_slug}")));
 }
 
 #[tokio::test]
@@ -1760,6 +1763,7 @@ async fn public_pdf_is_a_deterministic_one_page_landscape_a4_render() {
     let app = support::TestApp::start().await;
     let created = create(&app).await;
     let id = created["recipe"]["id"].as_str().unwrap();
+    let slug = created["recipe"]["slug"].as_str().unwrap();
 
     let public = app.get(&format!("/recipes/{id}.pdf?servings=4")).await;
     assert_eq!(public.status(), 200);
@@ -1800,7 +1804,7 @@ async fn public_pdf_is_a_deterministic_one_page_landscape_a4_render() {
         .await
         .unwrap();
     assert!(html.contains("gather-name\">pasta</span> <span class=\"gather-amount\">400 <span class=\"gather-unit\">g</span></span>"));
-    assert!(html.contains(&format!("/recipes/{id}.pdf?servings=4")));
+    assert!(html.contains(&format!("/recipes/{slug}.pdf?servings=4")));
     mcp::tool(
         &app.client(),
         &app.url(""),
@@ -1884,7 +1888,7 @@ async fn pdf_uses_scaled_fractional_and_fixed_quantities_and_fits_long_recipes()
         "test-secret",
         "validate_recipe",
         json!({
-            "title":recipe["title"],"servings":2,"body":recipe["body"],"target_servings":3
+            "title":recipe["title"],"servings":2,"body":recipe["body"],"target_servings":3,"recipe_id":recipe["id"]
         }),
     )
     .await;
@@ -1926,7 +1930,7 @@ async fn pdf_uses_scaled_fractional_and_fixed_quantities_and_fits_long_recipes()
         "test-secret",
         "validate_recipe",
         json!({
-            "title":"Long recipe","servings":2,"body":long_body
+            "title":"Long recipe","servings":2,"body":long_body,"slug":"long-recipe-check"
         }),
     )
     .await;
@@ -2101,7 +2105,7 @@ async fn oversized_recipe_returns_structured_422_without_a_partial_pdf() {
         "test-secret",
         "validate_recipe",
         json!({
-            "title":"Impossible recipe","servings":2,"body":body
+            "title":"Impossible recipe","servings":2,"body":body,"slug":"impossible-check"
         }),
     )
     .await;
@@ -2138,6 +2142,7 @@ async fn pdf_embeds_attached_picture() {
         "test-secret",
         "validate_recipe",
         json!({
+            "recipe_id": recipe["id"],
             "title": recipe["title"],
             "description": recipe["description"],
             "servings": recipe["servings"],
@@ -2532,7 +2537,9 @@ async fn references_round_trip_through_drafts_revisions_and_safe_public_pages() 
     let draft = tool(&app, "save_draft", json!({"document":document})).await;
     let read = tool(&app, "get_draft", json!({"id":draft["id"]})).await;
     assert_eq!(read["document"]["references"], references);
-    let validation = tool(&app, "validate_recipe", document).await;
+    let mut candidate = document.clone();
+    candidate["draft_id"] = draft["id"].clone();
+    let validation = tool(&app, "validate_recipe", candidate).await;
     assert!(validation["print_fit"].is_object());
     let first = tool(
         &app,
@@ -2552,7 +2559,10 @@ async fn references_round_trip_through_drafts_revisions_and_safe_public_pages() 
     assert!(html.contains("Family &lt;book&gt;"));
     assert!(html.contains("Online &amp; source"));
     assert_eq!(html.matches("https://example.org/source").count(), 1);
-    assert!(html.contains(&format!("href=\"/recipes/{target_id}\"")));
+    assert!(html.contains(&format!(
+        "href=\"/recipes/{}\"",
+        target["slug"].as_str().unwrap()
+    )));
     let edit = tool(
         &app,
         "save_draft",

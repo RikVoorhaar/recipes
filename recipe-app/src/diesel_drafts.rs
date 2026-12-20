@@ -173,7 +173,7 @@ pub(crate) async fn publish_write(
     owner: String,
     id: String,
     expected: i64,
-) -> Result<crate::RecipeWrite, ApiError> {
+) -> Result<(crate::RecipeWrite, Option<String>), ApiError> {
     database::diesel_read(pool, move |conn| {
         let draft = recipe_drafts::table
             .filter(recipe_drafts::id.eq(id))
@@ -213,7 +213,7 @@ pub(crate) async fn publish_write(
             )
         })?;
         crate::validate_write(&write)?;
-        Ok(write)
+        Ok((write, draft.0))
     })
     .await
 }

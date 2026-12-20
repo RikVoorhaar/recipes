@@ -64,14 +64,15 @@ async fn links_only_for_current_public_recipes() {
         .await;
         let recipe = &saved["recipe"];
         let id = recipe["id"].as_str().unwrap();
+        let slug = recipe["slug"].as_str().unwrap();
         let revision = recipe["revision"].as_str().unwrap();
         let get = call("get_recipe", json!({"id":id})).await;
         let list = call("list_recipes", json!({})).await;
         let search = call("search_recipes", json!({})).await;
         for item in [recipe, &get, &list[0], &search[0]] {
             if configured {
-                assert_eq!(item["public_url"], format!("{base}/recipes/{id}"));
-                assert_eq!(item["pdf_url"], format!("{base}/recipes/{id}.pdf"));
+                assert_eq!(item["public_url"], format!("{base}/recipes/{slug}"));
+                assert_eq!(item["pdf_url"], format!("{base}/recipes/{slug}.pdf"));
             } else {
                 no_links(item);
             }

@@ -3023,6 +3023,7 @@ dependencies = [
  "typst-layout",
  "typst-pdf",
  "unicode-casefold",
+ "unicode-normalization",
  "uuid",
 ]
 

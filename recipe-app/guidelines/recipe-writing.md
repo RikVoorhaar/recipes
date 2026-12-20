@@ -25,6 +25,7 @@
 - Keep title, description, servings, tags and other metadata in the JSON API fields, not Cooklang metadata. Both YAML front matter and legacy `>> key: value` metadata are rejected.
 - Use the tags `Main dish`, `Side dish`, `Dessert`, `Bread`, `Drink`, and `Condiment` for applicable dish types. A recipe can have more than one; cakes are Dessert, Bread means bread rather than baked goods in general, Drink covers coffee, cocktails and other beverages, and Condiment covers sauces, dressings, pickles and similar accompaniments. Use `Drink` rather than a free-form drink tag.
 - `Quick` is a separate qualitative effort tag, not a dish type or cuisine. Apply it when obvious or already implied by the owner; if plausible but uncertain, ask the owner. Do not invent cooking-time estimates or use a numerical threshold.
+- Give every recipe a distinct title: the title becomes its public URL (`/recipes/<slug>`, for example `creme-brulee`) and two recipes or drafts cannot share one. Validation and publishing fail on a conflict instead of adding a suffix. Set an optional `slug` (lowercase letters and digits separated by single dashes) in the draft only when the title-derived one is unsuitable, for example for a title without letters; the slug stays fixed when the title later changes.
 - Source URL and adaptation notes are optional.
 - Never invent times, temperatures, or other precision when importing a recipe. Add only temperatures you are confident are correct; proposed temperatures should be clearly identified as suggestions.
 

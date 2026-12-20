@@ -14,11 +14,13 @@ mod pdf;
 mod persistence;
 mod recipe_web;
 pub mod schema;
+mod seo;
+mod slug;
 pub mod storage;
 pub mod token;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{HeaderValue, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -197,6 +199,8 @@ fn app_router(
             get(public_collection_pdf).post(public_selected_pdf),
         )
         .route("/ingredients", get(public_ingredients))
+        .route("/sitemap.xml", get(seo::sitemap))
+        .route("/robots.txt", get(seo::robots))
         .route("/assets/site.css", get(public_stylesheet))
         .route("/assets/recipe-sort.js", get(public_recipe_sort))
         .route("/assets/recipe-selection.js", get(public_recipe_selection))
@@ -406,6 +410,9 @@ pub struct RecipeDocument {
     pub revision: Option<String>,
     #[serde(default)]
     pub revision_created_at: Option<String>,
+    /// Readable public URL segment; stable across revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -437,6 +444,10 @@ pub struct ImageReference {
 
 #[derive(Deserialize)]
 pub struct RecipeWrite {
+    /// Explicit slug; when absent a new recipe gets one from its title and an
+    /// existing recipe keeps its current slug.
+    #[serde(default)]
+    pub slug: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -533,6 +544,7 @@ struct RevisionRow {
     body: String,
     deleted: i64,
     image_ref: Option<String>,
+    slug: Option<String>,
 }
 
 fn decode_references(json: &str) -> Result<Vec<RecipeReference>, serde_json::Error> {
@@ -545,6 +557,7 @@ impl RevisionRow {
             id: Some(self.recipe_id),
             revision: Some(self.id),
             revision_created_at: Some(self.created_at),
+            slug: self.slug,
             title: self.title,
             description: self.description,
             servings: self.servings as u32,
@@ -569,7 +582,7 @@ impl RevisionRow {
     }
 }
 
-const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label, r.title, r.description, r.servings, r.tags, r.defining_ingredients, r.source_url, r.reference_json, r.notes, r.body, r.deleted, r.image_ref";
+const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label, r.title, r.description, r.servings, r.tags, r.defining_ingredients, r.source_url, r.reference_json, r.notes, r.body, r.deleted, r.image_ref, (SELECT slug FROM recipes WHERE id = r.recipe_id) AS slug";
 
 async fn save_draft(
     state: &RecipeService,
@@ -794,7 +807,7 @@ async fn publish_draft(
             "expected_revision must be positive",
         ));
     }
-    let write = diesel_drafts::publish_write(
+    let (write, base_recipe) = diesel_drafts::publish_write(
         &state.pool,
         caller.token_id.clone(),
         id.to_owned(),
@@ -802,14 +815,18 @@ async fn publish_draft(
     )
     .await?;
     let warnings = state.parse_body(&write.body)?;
-    let (recipe_id, revision_id, warnings) = persistence::publish_draft(
+    let slug = {
+        let mut conn = state.pool.acquire().await.map_err(internal_error)?;
+        slug::resolve(&mut conn, &write, base_recipe.as_deref(), Some(id)).await?
+    };
+    let (recipe_id, revision_id) = persistence::publish_draft(
         &state.pool,
         caller.token_id.clone(),
         caller.label.clone(),
         id.to_owned(),
         expected.expected_revision,
         expected.image_ref,
-        warnings,
+        slug,
     )
     .await?;
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
@@ -826,6 +843,27 @@ async fn append_state_revision(
     deleted: bool,
     restore: Option<&str>,
 ) -> Result<RecipeDocument, ApiError> {
+    if !deleted {
+        // Restoring brings the recipe's slug back into use.
+        let mut conn = state.pool.acquire().await.map_err(internal_error)?;
+        let slug: Option<Option<String>> =
+            sqlx::query_scalar("SELECT slug FROM recipes WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(internal_error)?;
+        if let Some(slug) = slug.flatten() {
+            slug::ensure_free(&mut conn, &slug, Some(id), None)
+                .await
+                .map_err(|mut error| {
+                    error.message = format!(
+                        "Cannot restore this recipe: {}. Rename or delete the other one first",
+                        error.message
+                    );
+                    error
+                })?;
+        }
+    }
     if database::is_memory(&state.pool) {
         return in_memory_append_state_revision(state, caller, id, base, deleted, restore).await;
     }
@@ -840,6 +878,7 @@ async fn append_state_revision(
     let revision_id = new_id("rev");
     let created_at = now();
     let write = RecipeWrite {
+        slug: None,
         title: source.title,
         description: source.description,
         servings: source.servings as u32,
@@ -2059,6 +2098,15 @@ struct ValidationRequest {
     defining_ingredients: Option<Vec<DefiningIngredient>>,
     #[serde(default)]
     image_ref: Option<String>,
+    /// Explicit slug to check; defaults to the one derived from the title.
+    #[serde(default)]
+    slug: Option<String>,
+    /// Existing recipe or draft this candidate belongs to, so that it does not
+    /// conflict with itself.
+    #[serde(default)]
+    recipe_id: Option<String>,
+    #[serde(default)]
+    draft_id: Option<String>,
 }
 
 async fn validate_recipe(
@@ -2068,6 +2116,7 @@ async fn validate_recipe(
     let mut warnings = state.parse_body(&request.body)?;
     warnings.extend(countable_weight_warnings(state, &request.body).await?);
     let write = RecipeWrite {
+        slug: request.slug.clone(),
         title: request.title.clone(),
         description: request.description.clone(),
         servings: request.servings,
@@ -2079,6 +2128,30 @@ async fn validate_recipe(
         body: request.body.clone(),
     };
     validate_write(&write)?;
+    let slug = {
+        let mut conn = state.pool.acquire().await.map_err(internal_error)?;
+        // A draft of an existing recipe validates as that recipe, so it keeps
+        // its current slug and does not conflict with itself.
+        let recipe_id = match (&request.recipe_id, &request.draft_id) {
+            (Some(recipe_id), _) => Some(recipe_id.clone()),
+            (None, Some(draft_id)) => {
+                sqlx::query_scalar("SELECT base_recipe_id FROM recipe_drafts WHERE id = ?")
+                    .bind(draft_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(internal_error)?
+                    .flatten()
+            }
+            (None, None) => None,
+        };
+        slug::resolve(
+            &mut conn,
+            &write,
+            recipe_id.as_deref(),
+            request.draft_id.as_deref(),
+        )
+        .await?
+    };
     if let Some(image_ref) = request.image_ref.as_deref() {
         if !image_ref.starts_with("img_")
             || !state.images.exists(image_ref).map_err(internal_error)?
@@ -2121,6 +2194,7 @@ async fn validate_recipe(
         body: request.body,
         deleted: 0,
         image_ref: request.image_ref,
+        slug: None,
     };
     let view = scaled_view(state, &row, target)?;
     let permit = pdf_permit().await?;
@@ -2150,6 +2224,7 @@ async fn validate_recipe(
         }
     };
     Ok(serde_json::json!({
+        "slug": slug,
         "ingredients": view.ingredients,
         "resolutions": resolutions,
         "warnings": warnings,
@@ -2268,15 +2343,16 @@ async fn public_font() -> impl IntoResponse {
     )
 }
 
-fn public_page(title: &str, content: &str) -> Response {
-    let page_title = if title == "Rik’s Cookbook" {
-        escape_html(title)
+fn public_page(state: &RecipeService, meta: seo::PageMeta, content: &str) -> Response {
+    let page_title = if meta.title == "Rik’s Cookbook" {
+        escape_html(&meta.title)
     } else {
-        format!("{} | Rik’s Cookbook", escape_html(title))
+        format!("{} | Rik’s Cookbook", escape_html(&meta.title))
     };
+    let head_meta = seo::head_tags(state, &meta);
     html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a></nav></header><main id=\"main\">{}</main></body></html>",
-        page_title, asset_version(PUBLIC_CSS), content
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title>{head_meta}<link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a>{}</nav></header><main id=\"main\">{}</main><footer class=\"site-footer\">{}</footer></body></html>",
+        page_title, asset_version(PUBLIC_CSS), seo::HOME_LINK, content, seo::HOME_LINK
     ))
 }
 
@@ -2472,14 +2548,20 @@ async fn public_index(
         "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script>",
         asset_version(RECIPE_SELECTION_JS)
     );
-    Ok(public_page("Rik’s Cookbook", &content))
+    // Search, filter and sort variants all share the canonical /recipes URL.
+    let meta = seo::PageMeta::new(
+        "Rik’s Cookbook",
+        "Rik’s personal collection of tried and tested recipes, with ingredients, method and a printable PDF for each.",
+        "/recipes",
+    );
+    Ok(public_page(&state, meta, &content))
 }
 
 async fn public_ingredients(
     State(state): State<RecipeService>,
 ) -> Result<impl IntoResponse, ApiError> {
     let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT i.id, i.name, p.id, r.title
+        "SELECT i.id, i.name, COALESCE(p.slug, p.id), r.title
          FROM ingredients i
          LEFT JOIN ingredient_occurrences o ON o.ingredient_id = i.id
          LEFT JOIN recipes p ON p.current_revision_id = o.revision_id AND p.deleted = 0
@@ -2554,7 +2636,12 @@ async fn public_ingredients(
         &entries
     };
     let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js?v={}\" defer></script>", asset_version(INGREDIENT_FILTER_JS));
-    Ok(public_page("Ingredients", &content))
+    let meta = seo::PageMeta::new(
+        "Ingredients",
+        "Every ingredient used in Rik’s Cookbook, with the recipes that use it.",
+        "/ingredients",
+    );
+    Ok(public_page(&state, meta, &content))
 }
 
 #[derive(Deserialize, Default)]
@@ -2578,20 +2665,54 @@ async fn public_tag(
 
 async fn public_recipe(
     State(state): State<RecipeService>,
-    Path(id): Path<String>,
+    Path(segment): Path<String>,
     Query(query): Query<ServingQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (id, is_pdf) = id
+    let (segment, is_pdf) = segment
         .strip_suffix(".pdf")
-        .map_or((id.as_str(), false), |id| (id, true));
+        .map_or((segment.as_str(), false), |segment| (segment, true));
+    let id: String = if segment.starts_with("rcp_") {
+        // Old ID-based links (shared before slugs existed) redirect permanently.
+        let slug: Option<Option<String>> =
+            sqlx::query_scalar("SELECT slug FROM recipes WHERE id=? AND deleted=0")
+                .bind(segment)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+        if let Some(Some(slug)) = slug {
+            let mut location = format!("/recipes/{slug}{}", if is_pdf { ".pdf" } else { "" });
+            if let Some(raw_query) = raw_query.filter(|q| !q.is_empty()) {
+                location.push('?');
+                location.push_str(&raw_query);
+            }
+            return Ok((
+                StatusCode::MOVED_PERMANENTLY,
+                [(axum::http::header::LOCATION, location)],
+            )
+                .into_response());
+        }
+        segment.to_owned()
+    } else {
+        sqlx::query_scalar("SELECT id FROM recipes WHERE slug=? AND deleted=0")
+            .bind(segment)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))?
+    };
+    let id = id.as_str();
     let row = fetch_current(&state.pool, id).await?;
     if row.deleted != 0 {
         return Err(ApiError::new("not_found", "Recipe not found"));
     }
+    let slug_path = format!("/recipes/{}", row.slug.as_deref().unwrap_or(id));
     let target = query.servings.unwrap_or(row.servings as u32);
     if is_pdf {
         let view = scaled_view(&state, &row, target)?;
-        return render_pdf_response(&state, view).await;
+        return render_pdf_response(&state, view)
+            .await
+            .map(IntoResponse::into_response);
     }
     let added: String =
         sqlx::query_scalar("SELECT COALESCE(p.added_at, (SELECT MIN(created_at) FROM recipe_revisions WHERE recipe_id=p.id)) FROM recipes p WHERE p.id=?")
@@ -2609,8 +2730,9 @@ async fn public_recipe(
         .as_ref()
         .map(|image| {
             format!(
-                "<img class=\"recipe-cover\" src=\"{}\" alt=\"\">",
-                escape_html(&image.url)
+                "<img class=\"recipe-cover\" src=\"{}\" alt=\"{}\">",
+                escape_html(&image.url),
+                escape_html(&view.title)
             )
         })
         .unwrap_or_default();
@@ -2629,13 +2751,14 @@ async fn public_recipe(
     let mut entries = Vec::new();
     for reference in &view.references {
         let link = if let Some(id) = &reference.recipe_id {
-            let visible: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM recipes WHERE id=? AND deleted=0")
-                    .bind(id)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(internal_error)?;
-            visible.map(|_| format!("/recipes/{}", query_component(id)))
+            let visible: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE(slug, id) FROM recipes WHERE id=? AND deleted=0",
+            )
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            visible.map(|target| format!("/recipes/{}", query_component(&target)))
         } else {
             reference
                 .url
@@ -2691,10 +2814,27 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"/recipes/{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"/recipes/{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
-        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(id), escape_html(id)
+        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
+        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(&slug_path), escape_html(&slug_path)
     );
-    Ok(public_page(&view.title, &content))
+    let mut meta = seo::PageMeta::new(
+        &view.title,
+        &if view.description.is_empty() {
+            format!("{} recipe from Rik’s Cookbook.", view.title)
+        } else {
+            view.description.clone()
+        },
+        &slug_path,
+    );
+    meta.og_type = "article";
+    meta.image = view.image.as_ref().map(|image| image.r#ref.clone());
+    meta.json_ld = Some(seo::recipe_json_ld(
+        &state,
+        &view,
+        &slug_path,
+        added.get(..10).unwrap_or(&added),
+    ));
+    Ok(public_page(&state, meta, &content).into_response())
 }
 
 fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
@@ -2704,7 +2844,13 @@ fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
     let image = row
         .image_ref
         .as_ref()
-        .map(|reference| format!("<img src=\"/images/{}\" alt=\"\">", escape_html(reference)))
+        .map(|reference| {
+            format!(
+                "<img src=\"/images/{}\" alt=\"{}\">",
+                escape_html(reference),
+                escape_html(&row.title)
+            )
+        })
         .unwrap_or_else(|| {
             "<div class=\"placeholder\" role=\"img\" aria-label=\"No picture\">No picture</div>"
                 .to_owned()
@@ -2729,7 +2875,7 @@ fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
         "<article class=\"recipe-card\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time></p></div></a><div class=\"tag-list\">{tags}</div></article>",
         public.title_rank,
         public.added_rank,
-        escape_html(&row.recipe_id),
+        escape_html(row.slug.as_deref().unwrap_or(&row.recipe_id)),
         escape_html(&row.title),
         escape_html(&added),
         escape_html(added.get(..10).unwrap_or(&added))
@@ -3296,6 +3442,7 @@ async fn append_image_revision(
     let created_at = now();
     if !database::is_memory(&state.pool) {
         let write = RecipeWrite {
+            slug: None,
             title: source.title,
             description: source.description,
             servings: source.servings as u32,
@@ -3354,6 +3501,7 @@ async fn append_image_revision(
         .await?);
     }
     let write = RecipeWrite {
+        slug: None,
         title: source.title.clone(),
         description: source.description.clone(),
         servings: source.servings as u32,
@@ -4069,7 +4217,7 @@ async fn search_recipes(
     }
     let offset = q.offset.unwrap_or(0) as usize;
     let limit = q.limit.unwrap_or(50).min(200) as usize;
-    let result=found.into_iter().skip(offset).take(limit).map(|(doc,linked,needle)|{let matched:Vec<String>=linked.into_iter().filter(|(id,word)|if has_requested_ingredients { want.contains(id) } else { !needle.is_empty() && normalize(word).contains(&normalize(&needle)) }).map(|(_,word)|word).collect();let snippet=doc.body.chars().take(180).collect::<String>();serde_json::json!({"id":doc.id,"title":doc.title,"tags":doc.tags,"matched_ingredients":matched,"snippet":snippet})}).collect();
+    let result=found.into_iter().skip(offset).take(limit).map(|(doc,linked,needle)|{let matched:Vec<String>=linked.into_iter().filter(|(id,word)|if has_requested_ingredients { want.contains(id) } else { !needle.is_empty() && normalize(word).contains(&normalize(&needle)) }).map(|(_,word)|word).collect();let snippet=doc.body.chars().take(180).collect::<String>();serde_json::json!({"id":doc.id,"slug":doc.slug,"title":doc.title,"tags":doc.tags,"matched_ingredients":matched,"snippet":snippet})}).collect();
     Ok(result)
 }
 
@@ -4450,6 +4598,7 @@ async fn in_memory_publish_draft(
     })?;
     validate_write(&write)?;
     let warnings = state.parse_body(&write.body)?;
+    let slug = slug::resolve(&mut tx, &write, row.base_recipe_id.as_deref(), Some(id)).await?;
     if let Some(reference) = expected.image_ref.as_deref() {
         let candidate: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM draft_cover_candidates WHERE image_ref=? AND draft_id=? AND owner_token_id=?",
@@ -4481,8 +4630,8 @@ async fn in_memory_publish_draft(
             .map_err(internal_error)?
             .ok_or_else(|| ApiError::new("not_found", "Recipe revision not found"))?;
         let revision = new_id("rev");
-        let result = sqlx::query("UPDATE recipes SET current_revision_id=? WHERE id=? AND current_revision_id=? AND deleted=0")
-            .bind(&revision).bind(recipe).bind(base).execute(&mut *tx).await.map_err(internal_error)?;
+        let result = sqlx::query("UPDATE recipes SET current_revision_id=?, slug=? WHERE id=? AND current_revision_id=? AND deleted=0")
+            .bind(&revision).bind(&slug).bind(recipe).bind(base).execute(&mut *tx).await.map_err(internal_error)?;
         if result.rows_affected() == 0 {
             let latest: Option<String> =
                 sqlx::query_scalar("SELECT current_revision_id FROM recipes WHERE id=?")
@@ -4503,9 +4652,10 @@ async fn in_memory_publish_draft(
     } else {
         let recipe = new_id("rcp");
         let revision = new_id("rev");
-        sqlx::query("INSERT INTO recipes(id,current_revision_id) VALUES(?,?)")
+        sqlx::query("INSERT INTO recipes(id,current_revision_id,slug) VALUES(?,?,?)")
             .bind(&recipe)
             .bind(&revision)
+            .bind(&slug)
             .execute(&mut *tx)
             .await
             .map_err(internal_error)?;
@@ -4572,6 +4722,7 @@ async fn in_memory_append_state_revision(
         return Err(conflict_error(&state.pool, id, "The recipe changed or does not exist").await?);
     }
     let write = RecipeWrite {
+        slug: None,
         title: source.title,
         description: source.description,
         servings: source.servings as u32,

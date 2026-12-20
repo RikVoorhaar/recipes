@@ -462,7 +462,7 @@ async fn failed_candidate_binding_keeps_written_draft_image_private_and_unattach
         &url,
         "test-secret",
         "save_draft",
-        json!({"document":{"title":"Soup"}}),
+        json!({"document":{"title":"Draft soup"}}),
     )
     .await;
     let id = draft["id"].as_str().unwrap();
@@ -523,7 +523,7 @@ async fn failed_candidate_binding_keeps_written_draft_image_private_and_unattach
         "test-secret",
         "validate_recipe",
         json!({
-            "title":"Soup","servings":2,"body":"@tomato{200%g}","image_ref":reference
+            "title":"Another soup","servings":2,"body":"@tomato{200%g}","image_ref":reference
         }),
     )
     .await;

@@ -5,4 +5,6 @@ content_dir = "data/content"
 # An empty list denies requests with Origin; requests without Origin are allowed.
 mcp_allowed_origins = ["https://recipes.rikvoorhaar.com"]
 # Optional externally reachable HTTP(S) base URL for published recipe links.
+# Also the base of canonical, og:url and sitemap URLs; defaults to
+# https://recipes.rikvoorhaar.com when unset.
 # public_base_url = "https://recipes.example.com"

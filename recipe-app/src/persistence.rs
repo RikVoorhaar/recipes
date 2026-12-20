@@ -73,6 +73,7 @@ struct NewRevision<'a> {
 struct NewRecipe<'a> {
     id: &'a str,
     current_revision_id: &'a str,
+    slug: &'a str,
 }
 
 #[derive(Insertable)]
@@ -490,8 +491,8 @@ pub(crate) async fn publish_draft(
     draft_id: String,
     expected: i64,
     selected_image: Option<String>,
-    warnings: Vec<String>,
-) -> Result<(String, String, Vec<String>), ApiError> {
+    slug: String,
+) -> Result<(String, String), ApiError> {
     database::diesel_call(pool, move |conn| {
         conn.immediate_transaction(|conn| {
             let draft = recipe_drafts::table
@@ -557,7 +558,10 @@ pub(crate) async fn publish_draft(
                     .optional()?
                     .ok_or_else(|| ApiError::new("not_found", "Recipe revision not found"))?;
                 diesel::update(recipes::table.filter(recipes::id.eq(recipe)))
-                    .set(recipes::current_revision_id.eq(&revision))
+                    .set((
+                        recipes::current_revision_id.eq(&revision),
+                        recipes::slug.eq(&slug),
+                    ))
                     .execute(conn)?;
                 (recipe.clone(), selected_image.clone().or(previous_image))
             } else {
@@ -566,6 +570,7 @@ pub(crate) async fn publish_draft(
                     .values(&NewRecipe {
                         id: &recipe,
                         current_revision_id: &revision,
+                        slug: &slug,
                     })
                     .execute(conn)?;
                 (recipe, selected_image.clone())
@@ -594,7 +599,7 @@ pub(crate) async fn publish_draft(
                     .filter(recipe_drafts::revision.eq(expected)),
             )
             .execute(conn)?;
-            Ok((recipe, revision, warnings))
+            Ok((recipe, revision))
         })
     })
     .await

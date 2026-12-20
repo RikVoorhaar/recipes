@@ -65,6 +65,7 @@ h2 { font-size: clamp(1.4rem, 3vw, 2rem); }
 .site-header { display: flex; justify-content: flex-end; width: min(calc(100% - 2rem), var(--content-width)); margin: auto; padding: var(--space-3) 0; border-bottom: 1px solid var(--color-line); }
 .site-nav { display: flex; flex-wrap: wrap; gap: clamp(1rem, 3vw, 2rem); font-family: var(--font-ui); font-size: var(--text-small); font-weight: 650; }
 .site-nav a { padding: .35rem 0; }
+.site-footer { width: min(calc(100% - 2rem), var(--content-width)); margin: 0 auto; padding: var(--space-4) 0 var(--space-5); border-top: 1px solid var(--color-line); font-family: var(--font-ui); font-size: var(--text-small); }
 main { width: min(calc(100% - 2rem), var(--content-width)); min-height: 60vh; margin: 0 auto; padding: var(--space-6) 0 var(--space-7); }
 .intro { margin-bottom: var(--space-6); }
 .collection-title { margin: 0 0 var(--space-3); font-size: clamp(2rem, 4vw, 3rem); }

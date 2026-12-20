@@ -25,9 +25,18 @@ struct RevisionRecord {
     defining_ingredients: Option<String>,
 }
 
+impl RevisionRecord {
+    fn into_row(self, slug: Option<String>) -> RevisionRow {
+        let mut row = RevisionRow::from(self);
+        row.slug = slug;
+        row
+    }
+}
+
 impl From<RevisionRecord> for RevisionRow {
     fn from(record: RevisionRecord) -> Self {
         Self {
+            slug: None,
             id: record.id,
             recipe_id: record.recipe_id,
             created_at: record.created_at,
@@ -47,6 +56,19 @@ impl From<RevisionRecord> for RevisionRow {
     }
 }
 
+/// The recipe's current slug, if it has one.
+pub(crate) fn recipe_slug_on(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<String>, ApiError> {
+    Ok(recipes::table
+        .filter(recipes::id.eq(id))
+        .select(recipes::slug)
+        .first::<Option<String>>(conn)
+        .optional()?
+        .flatten())
+}
+
 /// Load the current revision on an existing connection, for callers that
 /// already hold a transaction.
 pub(crate) fn fetch_current_on(
@@ -58,10 +80,10 @@ pub(crate) fn fetch_current_on(
             recipe_revisions::table.on(recipe_revisions::id.eq(recipes::current_revision_id)),
         )
         .filter(recipes::id.eq(id))
-        .select(RevisionRecord::as_select())
-        .first::<RevisionRecord>(conn)
+        .select((RevisionRecord::as_select(), recipes::slug))
+        .first::<(RevisionRecord, Option<String>)>(conn)
         .optional()?
-        .map(Into::into)
+        .map(|(record, slug)| record.into_row(slug))
         .ok_or_else(|| ApiError::new("not_found", "Recipe not found"))
 }
 
@@ -78,13 +100,14 @@ pub(crate) async fn fetch_revision(
     revision: String,
 ) -> Result<RevisionRow, ApiError> {
     database::diesel_read(pool, move |conn| {
+        let slug = recipe_slug_on(conn, &id)?;
         recipe_revisions::table
             .filter(recipe_revisions::recipe_id.eq(id))
             .filter(recipe_revisions::id.eq(revision))
             .select(RevisionRecord::as_select())
             .first::<RevisionRecord>(conn)
             .optional()?
-            .map(Into::into)
+            .map(|record| record.into_row(slug))
             .ok_or_else(|| ApiError::new("not_found", "Recipe revision not found"))
     })
     .await
@@ -95,12 +118,13 @@ pub(crate) async fn list_revisions(
     id: String,
 ) -> Result<Vec<RevisionRow>, ApiError> {
     database::diesel_read(pool, move |conn| {
+        let slug = recipe_slug_on(conn, &id)?;
         recipe_revisions::table
             .filter(recipe_revisions::recipe_id.eq(id))
             .order((recipe_revisions::created_at, recipe_revisions::id))
             .select(RevisionRecord::as_select())
             .load::<RevisionRecord>(conn)
-            .map(|rows| rows.into_iter().map(Into::into).collect())
+            .map(|rows| rows.into_iter().map(|r| r.into_row(slug.clone())).collect())
             .map_err(ApiError::from)
     })
     .await

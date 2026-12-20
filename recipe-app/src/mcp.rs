@@ -135,6 +135,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "document":{"type":"object","description":"Draft fields; incomplete documents are allowed.","properties":{"defining_ingredients":defining_ingredients}},
         "revision":{"type":"string"},
         "base_revision":{"type":"string"},
+        "slug":{"type":"string","description":"Optional readable URL segment (lowercase letters, digits, single dashes). Defaults to the title; unique across recipes and drafts, never reused or suffixed; stays fixed once assigned."},
         "title":{"type":"string"},
         "description":{"type":"string"},
         "servings":{"type":"integer","minimum":1},
@@ -184,6 +185,9 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         Tool::ValidateRecipe => json!({
             "type":"object",
             "properties":{
+                "slug":{"type":["string","null"],"description":"Optional explicit slug to check; defaults to the one derived from the title."},
+                "recipe_id":{"type":["string","null"],"description":"Existing recipe being edited, so its own slug is not a conflict."},
+                "draft_id":{"type":["string","null"],"description":"Draft being validated, so its own slug is not a conflict; a draft of an existing recipe also implies its recipe_id."},
                 "title":{"type":"string"},
                 "description":{"type":"string"},
                 "servings":{"type":"integer","minimum":1},
@@ -270,6 +274,7 @@ fn draft_arguments(args: &Value) -> Result<DraftWrite, String> {
         .as_object_mut()
         .ok_or_else(|| "invalid arguments: document must be an object".to_owned())?;
     for field in [
+        "slug",
         "title",
         "description",
         "servings",
@@ -307,7 +312,10 @@ fn result_text<T: Serialize>(result: Result<T, ApiError>) -> Result<String, Stri
 fn add_public_links(service: &RecipeService, value: &mut Value) {
     let (Some(base), Some(id)) = (
         service.public_base_url.as_ref(),
-        value.get("id").and_then(Value::as_str),
+        value
+            .get("slug")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("id").and_then(Value::as_str)),
     ) else {
         return;
     };
@@ -1229,7 +1237,9 @@ mod tests {
         let owner = caller(&service, "Bearer owner-secret").await;
         let args = json!({"document":{"title":"Soup","servings":2,"body":"Heat @water."}});
         let first = result_json(&tool(&service, &owner, "save_draft", args.clone()).await);
-        let second = result_json(&tool(&service, &owner, "save_draft", args).await);
+        let mut other = args;
+        other["document"]["title"] = json!("Other soup");
+        let second = result_json(&tool(&service, &owner, "save_draft", other).await);
         assert_ne!(first["id"], second["id"]);
         result_json(
             &tool(

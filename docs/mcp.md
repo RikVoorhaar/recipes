@@ -44,6 +44,35 @@ These are marked destructive. Recipe deletion is soft and restorable, recipe
 revisions preserve prior content, and ingredient aliases can be added back.
 Hints describe the most consequential supported use of a tool.
 
+## Recipe slugs and public URLs
+
+Public pages live at `/recipes/<slug>` (and `/recipes/<slug>.pdf`). API and MCP
+tools keep using recipe IDs (`rcp_...`); old `/recipes/rcp_...` and
+`/recipes/rcp_....pdf` URLs redirect permanently (301) to the slug URL and keep
+their query string. Recipes returned by MCP include `slug`, and `public_url` and
+`pdf_url` use it.
+
+A slug is derived from the title when a recipe is first published: lowercase,
+accents stripped, every run of other characters replaced by one dash, trimmed
+and cut to 80 characters (`Crème brûlée` becomes `creme-brulee`). A title with no
+letters or digits needs an explicit slug. Set one with the `slug` field of a
+`save_draft` document (or top-level argument); it must be 1-80 lowercase letters
+and digits separated by single dashes, and may not be a reserved path word
+(`new`, `search`, ...) or look like an ID (`rcp-...`).
+
+Slugs are unique. `validate_recipe` and `publish_draft` fail with a `conflict`
+error when another live recipe or another draft would use the same slug; no
+suffix is added, so choose a different title or explicit slug. Soft-deleted
+recipes do not block reuse, and `restore_recipe` fails if the slug has since been
+taken. The slug stays fixed when the title changes; to change it, save a draft of
+the recipe with a new `slug` and publish it. Old slugs are not remembered and do
+not redirect. `validate_recipe` accepts optional `slug`, `recipe_id` and
+`draft_id` so a candidate is not checked against itself, and returns the
+resolved `slug`.
+
+The readable-book export does not carry slugs; importing derives them from the
+titles again.
+
 ## Countable ingredients
 
 Each canonical ingredient has a `countable` flag (default false) meaning cooks
@@ -108,7 +137,9 @@ that value when deploying elsewhere.
 Set `public_base_url` in `config.toml` or `APP__PUBLIC_BASE_URL` to the
 externally reachable HTTP(S) base URL to include public recipe and PDF links in
 MCP results. A deployment path prefix is supported. Without it, links are
-omitted; request Host headers are never used. URLs with credentials, query
+omitted; request Host headers are never used. The same setting is the base of
+canonical, Open Graph and sitemap URLs on the public pages, where it defaults to
+`https://recipes.rikvoorhaar.com` when unset. URLs with credentials, query
 strings, or fragments are rejected at startup.
 
 See [operations](operations.md) for token management and deployment.

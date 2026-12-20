@@ -86,6 +86,7 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     )
     .await;
     let id = attached["id"].as_str().unwrap();
+    let slug = attached["slug"].as_str().unwrap();
     let old = publish(
         &base,
         json!({"title":"Retired soup","servings":1,"body":"Heat water."}),
@@ -197,7 +198,7 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         }
         if path == "/ingredients" {
             let html = String::from_utf8_lossy(&bytes);
-            assert!(html.contains("tomato") && html.contains(id));
+            assert!(html.contains("tomato") && html.contains(slug));
         }
         if path.contains(".pdf") {
             assert!(bytes.starts_with(b"%PDF-"));

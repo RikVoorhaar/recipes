@@ -151,7 +151,8 @@ async fn configured_public_base_url_is_used_by_binary() {
         serde_json::json!({"id":draft["id"],"expected_revision":1}),
     )
     .await;
-    let id = published["recipe"]["id"].as_str().unwrap();
+    let id = published["recipe"]["slug"].as_str().unwrap();
+    assert_eq!(id, "soup");
     assert_eq!(
         published["recipe"]["public_url"],
         format!("https://recipes.example/prefix/recipes/{id}")

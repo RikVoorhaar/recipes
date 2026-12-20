@@ -20,6 +20,7 @@ uuid.workspace = true
 cooklang.workspace = true
 chrono.workspace = true
 unicode-casefold.workspace = true
+unicode-normalization = "0.1"
 image.workspace = true
 typst-as-lib.workspace = true
 typst.workspace = true

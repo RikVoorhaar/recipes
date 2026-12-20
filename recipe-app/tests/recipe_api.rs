@@ -1029,6 +1029,35 @@ async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware(
 }
 
 #[tokio::test]
+async fn method_highlights_references_without_quantity() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Butter chicken",
+            "servings": 2,
+            "body": "Brown @chicken thigh|chicken{500%g} in @butter{20%g} with @salt{1%g}.\n\nAdd @&chicken thigh|chicken{} and @&butter{} to the pan, then season with @&salt{}."
+        }),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("<span class=\"ingredient-name\">chicken</span> and <span class=\"ingredient-name\">butter</span> to the pan"),
+        "{html}"
+    );
+    assert!(
+        html.contains("then season with <span class=\"ingredient-name\">salt</span>"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
 async fn print_gathering_tracks_unmeasured_references_and_spaces_highlights() {
     let app = support::TestApp::start().await;
     let body = "Whisk @egg{1} and @milk{100%ml}.\n\nAdd @&egg{} and @&milk{} to the pan.\n\nWhisk @flour{16%g}.";
@@ -1378,7 +1407,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
     assert!(!browse.contains("Printable cookbook"));
-    for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
+    for label in [
+        "Main dish",
+        "Side dish",
+        "Dessert",
+        "Bread",
+        "Drink",
+        "Condiment",
+        "Quick",
+    ] {
         assert!(browse.contains(label));
     }
     assert!(browse.contains("type=\"search\" name=\"q\""));
@@ -1395,6 +1432,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert_eq!(matching.matches("aria-current=\"page\"").count(), 2);
     let bread = app.get("/recipes?tag=bread").await.text().await.unwrap();
     assert!(bread.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    publish(
+        &app,
+        json!({"title":"AeroPress Coffee","servings":1,"tags":["drink"],"body":"@bread{1%slice}"}),
+    )
+    .await;
+    let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
+    assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
+    assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    assert!(drinks.contains("href=\"/recipes?tag=condiment\""));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await

@@ -74,10 +74,7 @@ pub(super) fn print_method(
                         .as_ref()
                         .map(|q| format!("{} {}", format_quantity(q), part.text()))
                         .unwrap_or_else(|| part.text().to_owned());
-                    if ingredient.relation.is_intermediate_reference()
-                        || (ingredient.relation.is_regular_reference()
-                            && ingredient.quantity.is_none())
-                    {
+                    if ingredient.relation.is_intermediate_reference() {
                         result.push(crate::InstructionPart::Text(phrase));
                     } else {
                         result.push(crate::InstructionPart::Ingredient(phrase));
@@ -317,10 +314,7 @@ pub(super) fn render(
                         Some(amount) => format!("{} {}", format_quantity(amount), part.text()),
                         None => part.text().to_owned(),
                     };
-                    if ingredient.relation.is_intermediate_reference()
-                        || (ingredient.relation.is_regular_reference()
-                            && ingredient.quantity.is_none())
-                    {
+                    if ingredient.relation.is_intermediate_reference() {
                         method.push_str(&escape_html(&phrase));
                     } else {
                         let _ = write!(

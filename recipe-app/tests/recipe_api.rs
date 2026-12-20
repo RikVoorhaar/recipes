@@ -983,6 +983,35 @@ async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware(
 }
 
 #[tokio::test]
+async fn method_highlights_references_without_quantity() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Butter chicken",
+            "servings": 2,
+            "body": "Brown @chicken thigh|chicken{500%g} in @butter{20%g} with @salt{1%g}.\n\nAdd @&chicken thigh|chicken{} and @&butter{} to the pan, then season with @&salt{}."
+        }),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("<span class=\"ingredient-name\">chicken</span> and <span class=\"ingredient-name\">butter</span> to the pan"),
+        "{html}"
+    );
+    assert!(
+        html.contains("then season with <span class=\"ingredient-name\">salt</span>"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
 async fn print_gathering_tracks_unmeasured_references_and_spaces_highlights() {
     let app = support::TestApp::start().await;
     let body = "Whisk @egg{1} and @milk{100%ml}.\n\nAdd @&egg{} and @&milk{} to the pan.\n\nWhisk @flour{16%g}.";

@@ -1361,7 +1361,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
     assert!(!browse.contains("Printable cookbook"));
-    for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
+    for label in [
+        "Main dish",
+        "Side dish",
+        "Dessert",
+        "Bread",
+        "Drink",
+        "Condiment",
+        "Quick",
+    ] {
         assert!(browse.contains(label));
     }
     assert!(browse.contains("type=\"search\" name=\"q\""));
@@ -1378,6 +1386,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert_eq!(matching.matches("aria-current=\"page\"").count(), 2);
     let bread = app.get("/recipes?tag=bread").await.text().await.unwrap();
     assert!(bread.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    publish(
+        &app,
+        json!({"title":"AeroPress Coffee","servings":1,"tags":["drink"],"body":"@bread{1%slice}"}),
+    )
+    .await;
+    let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
+    assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
+    assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    assert!(drinks.contains("href=\"/recipes?tag=condiment\""));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await

@@ -2362,6 +2362,8 @@ async fn public_index(
         ("Side dish", Some("side dish")),
         ("Dessert", Some("dessert")),
         ("Bread", Some("bread")),
+        ("Drink", Some("drink")),
+        ("Condiment", Some("condiment")),
     ] {
         let selected = tag.as_deref() == value;
         let mut params = Vec::new();

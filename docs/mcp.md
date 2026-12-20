@@ -44,6 +44,22 @@ These are marked destructive. Recipe deletion is soft and restorable, recipe
 revisions preserve prior content, and ingredient aliases can be added back.
 Hints describe the most consequential supported use of a tool.
 
+## Countable ingredients
+
+Each canonical ingredient has a `countable` flag (default false) meaning cooks
+buy and count it in pieces, such as onion, carrot, egg or garlic clove, rather
+than only by weight. `list_ingredients` and `get_ingredient` report it, and
+`set_ingredient_countable` (`id`, `countable`) sets it; the change is recorded
+in ingredient history and is idempotent. Renaming keeps the flag. Merging keeps
+the survivor's flag, so set it on the survivor if the merged-away ingredient
+was countable. The flag is part of the readable-book export and import.
+
+`validate_recipe` adds a warning (never an error) for a countable ingredient
+whose first use is a weight with no natural-unit note. A note such as
+`@onion{300%g}(about 2 onions)` satisfies it, as does a count (`@egg{2}`). The
+note appears in the ingredient list next to the amount, like the optional
+marker. Because notes are fixed text, they do not scale with the serving count.
+
 Annotations are advisory, not a security boundary or a promise that a client
 will skip confirmation. Authentication, draft ownership and revision checks
 remain the controls. Perplexity's actual use of hints is unverified.

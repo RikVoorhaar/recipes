@@ -8,9 +8,9 @@ use crate::{
     generate_draft_cover, generate_recipe_cover, get_draft, get_draft_cover, get_ingredient,
     get_recipe, get_revision, list_drafts, list_ingredients, list_recipes, list_revisions,
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
-    search_recipes, validate_recipe, AliasBody, ApiError, AttachImage, CallerIdentity, DraftWrite,
-    GenerateDraftCover, GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService,
-    SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
+    search_recipes, set_ingredient_countable, validate_recipe, AliasBody, ApiError, AttachImage,
+    CallerIdentity, DraftWrite, GenerateDraftCover, GenerateRecipeCover, IngredientQuery,
+    MergeBody, NameBody, RecipeService, SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
 
 // Keep the wire name, description, and required fields together. The enum makes
@@ -56,6 +56,7 @@ define_tools! {
     AddIngredientAlias => ("add_ingredient_alias", "Add an alias to an ingredient.", "id,alias"),
     RemoveIngredientAlias => ("remove_ingredient_alias", "Remove an ingredient alias.", "id,alias"),
     RenameIngredient => ("rename_ingredient", "Rename a canonical ingredient.", "id,name"),
+    SetIngredientCountable => ("set_ingredient_countable", "Mark whether an ingredient is countable (bought and counted in pieces, such as onion, carrot, egg or garlic clove; not sugar or flour). Validation warns when a countable ingredient is given by weight only, without a natural-unit note.", "id,countable"),
     MergeIngredients => ("merge_ingredients", "Merge this ingredient into a survivor.", "id,survivor"),
     ListTags => ("list_tags", "List tags with recipe counts.", ""),
     ValidateRecipe => ("validate_recipe", "Dry-run Cooklang validation and print-fit check without saving.", "title,servings,body"),
@@ -82,7 +83,8 @@ impl Tool {
             | AttachImage
             | DetachImage
             | AddIngredientAlias
-            | RemoveIngredientAlias => (false, false, true, false),
+            | RemoveIngredientAlias
+            | SetIngredientCountable => (false, false, true, false),
         };
         json!({
             "readOnlyHint": read_only,
@@ -148,7 +150,8 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "replace":{"type":"boolean","default":false},
         "alias":{"type":"string"},
         "name":{"type":"string"},
-        "survivor":{"type":"string"}
+        "survivor":{"type":"string"},
+        "countable":{"type":"boolean","description":"Whether the ingredient is bought and counted in pieces."}
     });
     let search_filters = json!({
         "q":{"type":"string","description":"Substring search across title, description, notes and body."},
@@ -239,6 +242,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         | Tool::AddIngredientAlias
         | Tool::RemoveIngredientAlias
         | Tool::RenameIngredient
+        | Tool::SetIngredientCountable
         | Tool::MergeIngredients
         | Tool::ListTags
         | Tool::GetGuidelines => json!({
@@ -514,6 +518,16 @@ async fn invoke(
             )
             .await
             .map_err(service_error)?;
+            Ok(String::new())
+        }
+        Tool::SetIngredientCountable => {
+            let countable = args
+                .get("countable")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "countable must be a boolean".to_owned())?;
+            set_ingredient_countable(service, caller, id()?, countable)
+                .await
+                .map_err(service_error)?;
             Ok(String::new())
         }
         Tool::MergeIngredients => {
@@ -900,7 +914,7 @@ mod tests {
 
         let listed = rpc(&service, &owner, "tools/list", json!({})).await;
         let catalog = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(catalog.len(), 25);
+        assert_eq!(catalog.len(), 26);
         let mut names = std::collections::HashSet::new();
         for (entry, tool) in catalog.iter().zip(Tool::ALL) {
             let name = entry["name"].as_str().unwrap();

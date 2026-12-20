@@ -2627,3 +2627,179 @@ async fn corrupt_reference_metadata_fails_closed_in_reads_and_edits() {
     .await
     .is_err());
 }
+
+async fn ok(app: &support::TestApp, name: &str, arguments: Value) {
+    let result = call(app, "test-secret", name, arguments).await;
+    assert_ne!(result["isError"], true, "{result}");
+}
+
+async fn ingredient_id(app: &support::TestApp, name: &str) -> String {
+    let listed = tool(app, "list_ingredients", json!({})).await;
+    listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not listed: {listed}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn warnings_for(app: &support::TestApp, body: &str) -> Vec<String> {
+    let result = tool(
+        app,
+        "validate_recipe",
+        json!({"title":"Curry","servings":2,"body":body}),
+    )
+    .await;
+    result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn countable_ingredients_default_off_and_can_be_toggled_by_mcp() {
+    let app = support::TestApp::start().await;
+    publish(
+        &app,
+        json!({"title":"Soup","servings":2,"body":"@onion{300%g}\n@sugar{10%g}"}),
+    )
+    .await;
+    let onion = ingredient_id(&app, "onion").await;
+    let listed = tool(&app, "list_ingredients", json!({})).await;
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["countable"] == false));
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["countable"],
+        false
+    );
+
+    ok(
+        &app,
+        "set_ingredient_countable",
+        json!({"id":onion,"countable":true}),
+    )
+    .await;
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["countable"],
+        true
+    );
+
+    // The flag survives renaming.
+    ok(
+        &app,
+        "rename_ingredient",
+        json!({"id":onion,"name":"yellow onion"}),
+    )
+    .await;
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["countable"],
+        true
+    );
+
+    let bad = call(
+        &app,
+        "test-secret",
+        "set_ingredient_countable",
+        json!({"id":onion,"countable":"yes"}),
+    )
+    .await;
+    assert_eq!(bad["isError"], true);
+    let missing = call(
+        &app,
+        "test-secret",
+        "set_ingredient_countable",
+        json!({"id":"ing_missing","countable":true}),
+    )
+    .await;
+    assert_eq!(error(&missing)["code"], "not_found");
+}
+
+#[tokio::test]
+async fn validation_warns_when_a_countable_ingredient_is_weight_only() {
+    let app = support::TestApp::start().await;
+    publish(
+        &app,
+        json!({"title":"Soup","servings":2,"body":"@onion{300%g}\n@sugar{10%g}\n@egg{2}"}),
+    )
+    .await;
+    let onion = ingredient_id(&app, "onion").await;
+    let egg = ingredient_id(&app, "egg").await;
+    // Not flagged yet: no warning, so the flag is the only trigger.
+    assert!(warnings_for(&app, "@onion{300%g}").await.is_empty());
+    for id in [&onion, &egg] {
+        ok(
+            &app,
+            "set_ingredient_countable",
+            json!({"id":id,"countable":true}),
+        )
+        .await;
+    }
+
+    let warnings = warnings_for(&app, "@onion{300%g}\n@sugar{10%g}\n@egg{2}").await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("onion is countable"),
+        "{warnings:?}"
+    );
+
+    // A natural-unit note, a count, or a bare later reference satisfies it.
+    assert!(warnings_for(&app, "@onion{300%g}(about 2 onions)")
+        .await
+        .is_empty());
+    assert!(warnings_for(&app, "@onion{2}").await.is_empty());
+    assert!(warnings_for(
+        &app,
+        "Chop @onion{300%g}(about 2 onions).\n\nFry @&onion{}."
+    )
+    .await
+    .is_empty());
+    // A note without a count does not help.
+    assert_eq!(warnings_for(&app, "@onion{300%g}(diced)").await.len(), 1);
+    // Aliases resolve to the flagged ingredient.
+    ok(
+        &app,
+        "add_ingredient_alias",
+        json!({"id":onion,"alias":"brown onion"}),
+    )
+    .await;
+    assert_eq!(warnings_for(&app, "@brown onion{300%g}").await.len(), 1);
+
+    // Warnings never block saving or publishing.
+    let published = publish(
+        &app,
+        json!({"title":"Weighty","servings":2,"body":"@onion{300%g}"}),
+    )
+    .await;
+    assert!(published["recipe"]["id"].is_string(), "{published}");
+}
+
+#[tokio::test]
+async fn natural_amount_note_is_shown_in_the_ingredient_list_like_optional() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({"title":"Onion soup","servings":2,"body":"Fry @onion{300%g}(about 2 onions).\n\nAdd @&onion{}."}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("<span class=\"gather-note\">about 2 onions</span>"),
+        "{html}"
+    );
+    let scaled = scaled_ingredients(&app, &created["recipe"], 2).await;
+    assert_eq!(scaled["ingredients"][0]["note"], "about 2 onions");
+}

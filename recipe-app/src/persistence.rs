@@ -737,6 +737,37 @@ pub(crate) async fn rename_ingredient(
     .await
 }
 
+pub(crate) async fn set_ingredient_countable(
+    pool: &sqlx::SqlitePool,
+    ingredient_id: String,
+    countable: bool,
+    author: String,
+) -> Result<(), ApiError> {
+    database::diesel_call(pool, move |conn| {
+        conn.immediate_transaction(|conn| {
+            let name = ingredients::table
+                .filter(ingredients::id.eq(&ingredient_id))
+                .filter(ingredients::deleted.eq(0))
+                .select(ingredients::name)
+                .first::<String>(conn)
+                .optional()?
+                .ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+            diesel::update(ingredients::table.filter(ingredients::id.eq(&ingredient_id)))
+                .set(ingredients::countable.eq(i32::from(countable)))
+                .execute(conn)?;
+            write_history(
+                conn,
+                &ingredient_id,
+                "countable",
+                &name,
+                &serde_json::json!({"countable": countable}).to_string(),
+                &author,
+            )
+        })
+    })
+    .await
+}
+
 pub(crate) async fn merge_ingredient(
     pool: &sqlx::SqlitePool,
     source_id: String,

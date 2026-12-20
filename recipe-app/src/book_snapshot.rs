@@ -67,6 +67,8 @@ struct Ingredient {
     redirect_to: Option<String>,
     #[diesel(sql_type = BigInt)]
     deleted: i64,
+    #[diesel(sql_type = BigInt)]
+    countable: i64,
 }
 
 #[derive(QueryableByName, Serialize)]
@@ -220,7 +222,7 @@ fn capture_rows(
             return Err(invalid("recipe has no current revision"));
         }
         let ingredients: Vec<Ingredient> = diesel::sql_query(
-            "SELECT id,name,normalized_name,redirect_to,deleted FROM ingredients ORDER BY id",
+            "SELECT id,name,normalized_name,redirect_to,deleted,countable FROM ingredients ORDER BY id",
         )
         .load(conn)?;
         let aliases: Vec<Alias> = diesel::sql_query(

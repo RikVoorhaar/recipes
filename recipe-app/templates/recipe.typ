@@ -4,6 +4,7 @@
 #let step-color(number) = rgb(colors.at(calc.rem(number - 1, colors.len())))
 #set page(paper: "a4", flipped: true, margin: (x: 14mm, y: 13mm))
 #set text(font: "Lora", lang: "en", fill: rgb("#25251f"))
+#let strong-text(value) = text(weight: "bold", stroke: 0.1pt + rgb("#25251f"), value)
 #let section(title, size) = block(sticky: true)[#text(size: size * 1.3pt, weight: "bold", stroke: 0.2pt + rgb("#25251f"), title) #line(length: 100%, stroke: 0.5pt + rgb("#d8d3c8")) #v(if size >= 10 { 2.5mm } else { 1.5mm })]
 #let badge(number, size) = box(fill: step-color(number), radius: 2pt, inset: (x: 2pt, y: 1pt), text(size: size * 0.9pt, fill: white, weight: "bold", stroke: 0.1pt + white, str(number)))
 #let step-badge(number, size) = box(width: 6mm, height: 6mm, fill: step-color(number), radius: 2pt, align(center + horizon, text(size: size * 1.1pt, fill: white, weight: "bold", stroke: 0.1pt + white, str(number))))
@@ -55,14 +56,14 @@
 #section("Method", size)
 #for step in recipe.instructions [
   #if step.number == none [
-    #step.parts.map(part => text(part.text)).join()
+    #step.parts.map(part => if part.kind == "strong" { strong-text(part.text) } else { text(part.text) }).join()
   ] else [
     #grid(columns: (6mm, 1fr), gutter: 3mm,
       [#step-badge(step.number, size)],
       [#if step.title != none [#block(below: size * 0.5pt, sticky: true)[#text(weight: "semibold", stroke: 0.1pt + rgb("#25251f"), step.title)]]
        #step.parts.map(part => if part.kind == "ingredient" or part.kind == "optional_ingredient" {
          highlight(fill: step-color(step.number).lighten(88%), top-edge: "cap-height", bottom-edge: "baseline", text(weight: "semibold", fill: step-color(step.number), part.text))
-       } else { spaced(part.text) }).join()],
+       } else if part.kind == "strong" { strong-text(part.text) } else { spaced(part.text) }).join()],
     )
   ]
   #v(if size >= 11 and recipe.instructions.len() <= 3 { 5mm } else if size >= 10 { 3mm } else { 2mm })

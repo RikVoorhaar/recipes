@@ -816,6 +816,52 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
 }
 
 #[tokio::test]
+async fn times_and_temperatures_are_bold_with_degree_signs_on_web_and_pdf() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Key numbers",
+            "servings": 2,
+            "body": "Marinate @chicken thigh{500%g} for at least 30 minutes, or overnight.\n\nRoast at 200°C for 10–12 minutes until 74°C in the thickest piece."
+        }),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    for bold in [
+        "<strong>at least 30 minutes</strong>",
+        "<strong>overnight</strong>",
+        "<strong>200\u{a0}°C</strong>",
+        "<strong>10–12 minutes</strong>",
+        "<strong>74\u{a0}°C</strong>",
+    ] {
+        assert!(html.contains(bold), "missing {bold}");
+    }
+
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("200 °C"), "PDF lost the degree sign: {text}");
+    assert!(text.contains("74 °C"), "PDF lost the degree sign: {text}");
+    assert!(text.contains("10–12 minutes"));
+    assert!(text.contains("at least 30 minutes"));
+}
+
+#[tokio::test]
 async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
     let app = support::TestApp::start().await;
     let created = publish(
@@ -980,6 +1026,35 @@ async fn method_highlights_cooklang_ingredients_but_not_plain_words_or_cookware(
     )));
     assert_eq!(html.matches(salt).count(), 1);
     assert!(html.contains("<a href=\"#step-1\" aria-label=\"Step 1\" class=\"step-color-1\">1</a>"));
+}
+
+#[tokio::test]
+async fn method_highlights_references_without_quantity() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Butter chicken",
+            "servings": 2,
+            "body": "Brown @chicken thigh|chicken{500%g} in @butter{20%g} with @salt{1%g}.\n\nAdd @&chicken thigh|chicken{} and @&butter{} to the pan, then season with @&salt{}."
+        }),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("<span class=\"ingredient-name\">chicken</span> and <span class=\"ingredient-name\">butter</span> to the pan"),
+        "{html}"
+    );
+    assert!(
+        html.contains("then season with <span class=\"ingredient-name\">salt</span>"),
+        "{html}"
+    );
 }
 
 #[tokio::test]
@@ -1332,7 +1407,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     publish(&app, json!({"title":"Quick Bread","servings":2,"tags":["Bread","Side dish","Quick"],"body":"@bread{1%slice}"})).await;
     let browse = app.get("/recipes").await.text().await.unwrap();
     assert!(!browse.contains("Printable cookbook"));
-    for label in ["Main dish", "Side dish", "Dessert", "Bread", "Quick"] {
+    for label in [
+        "Main dish",
+        "Side dish",
+        "Dessert",
+        "Bread",
+        "Drink",
+        "Condiment",
+        "Quick",
+    ] {
         assert!(browse.contains(label));
     }
     assert!(browse.contains("type=\"search\" name=\"q\""));
@@ -1349,6 +1432,15 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert_eq!(matching.matches("aria-current=\"page\"").count(), 2);
     let bread = app.get("/recipes?tag=bread").await.text().await.unwrap();
     assert!(bread.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    publish(
+        &app,
+        json!({"title":"AeroPress Coffee","servings":1,"tags":["drink"],"body":"@bread{1%slice}"}),
+    )
+    .await;
+    let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
+    assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
+    assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
+    assert!(drinks.contains("href=\"/recipes?tag=condiment\""));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await
@@ -1884,7 +1976,7 @@ async fn shared_outputs_preserve_timers_tiny_quantities_ranges_notes_tags_and_so
     );
     assert!(html.contains("0.0004-0.0008 g"), "{html}");
     assert!(html.contains("1 hour"), "{html}");
-    assert!(html.contains("rest (2 minutes)"), "{html}");
+    assert!(html.contains("rest (<strong>2 minutes</strong>)"), "{html}");
     assert!(html.contains("Rest before serving."));
     assert!(html.contains("https://example.com/recipe"));
     assert!(html.contains("/recipes?tag=baking%2Fsweet%3Fyes%23later"));

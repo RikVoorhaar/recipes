@@ -6,7 +6,7 @@ A personal recipe collection organized around deciding what to cook.
 
 **Dish type**:
 A controlled category for what kind of dish a recipe makes, such as Main dish,
-Side dish, Dessert, or Bread. Cakes are desserts; Bread is not a catch-all for
+Side dish, Dessert, Bread, Drink, or Condiment. Cakes are desserts; Bread is not a catch-all for
 baked goods.
 _Avoid_: Using free-form tags as dish types.
 

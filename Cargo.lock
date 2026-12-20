@@ -3006,6 +3006,7 @@ dependencies = [
  "libsqlite3-sys",
  "lopdf",
  "pdf-extract",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

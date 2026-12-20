@@ -7,6 +7,7 @@ mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
 mod diesel_recipes;
+mod key_numbers;
 mod mcp;
 mod mcp_http;
 mod pdf;
@@ -70,7 +71,7 @@ impl RecipeService {
     ) -> Self {
         Self {
             pool,
-            parser: Arc::new(CooklangParser::extended()),
+            parser: Arc::new(recipe_parser()),
             pdf_cache: Arc::new(pdf::PdfCache::new(
                 images.derived_cache_dir(),
                 option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
@@ -915,12 +916,17 @@ enum InstructionPart {
     Text(String),
     Ingredient(String),
     OptionalIngredient(String),
+    /// A detected time or temperature, shown in bold.
+    Strong(String),
 }
 
 impl InstructionPart {
     fn text(&self) -> &str {
         match self {
-            Self::Text(text) | Self::Ingredient(text) | Self::OptionalIngredient(text) => text,
+            Self::Text(text)
+            | Self::Ingredient(text)
+            | Self::OptionalIngredient(text)
+            | Self::Strong(text) => text,
         }
     }
 }
@@ -3405,8 +3411,19 @@ fn normalize(value: &str) -> String {
         .collect()
 }
 
+/// The Cooklang parser for recipe bodies. Inline quantities are disabled: that
+/// extension turns text such as `74°C` or `30 minutes,` into a structured
+/// quantity, dropping the degree sign and any punctuation that follows. Times
+/// and temperatures stay plain text, found by [`key_numbers`] when rendering.
+fn recipe_parser() -> CooklangParser {
+    CooklangParser::new(
+        cooklang::Extensions::all() - cooklang::Extensions::INLINE_QUANTITIES,
+        cooklang::Converter::bundled(),
+    )
+}
+
 fn ingredient_names(body: &str) -> Vec<String> {
-    CooklangParser::extended()
+    recipe_parser()
         .parse(body)
         .into_result()
         .map(|(recipe, _)| {

@@ -35,6 +35,19 @@ fn join_plain_parts(parts: Vec<crate::InstructionPart>) -> Vec<crate::Instructio
     joined
 }
 
+/// Escapes method text, bolding detected times and temperatures.
+fn highlight_html(text: &str) -> String {
+    crate::key_numbers::split(text)
+        .into_iter()
+        .map(|span| match span {
+            crate::InstructionPart::Strong(text) => {
+                format!("<strong>{}</strong>", escape_html(&text))
+            }
+            span => escape_html(span.text()),
+        })
+        .collect()
+}
+
 pub(super) fn print_method(
     recipe: &Recipe,
     declarations: &HashMap<usize, String>,
@@ -48,7 +61,7 @@ pub(super) fn print_method(
                 return PrintStep {
                     number: None,
                     title: None,
-                    parts: parts.clone(),
+                    parts: crate::key_numbers::highlight(parts.clone()),
                 };
             };
             number += 1;
@@ -85,7 +98,7 @@ pub(super) fn print_method(
             PrintStep {
                 number: Some(number),
                 title: title.map(str::to_owned),
-                parts: join_plain_parts(result),
+                parts: crate::key_numbers::highlight(join_plain_parts(result)),
             }
         })
         .collect()
@@ -271,7 +284,7 @@ pub(super) fn render(
                 let _ = write!(
                     method,
                     "<p class=\"method-note\">{}</p>",
-                    escape_html(part.text())
+                    highlight_html(part.text())
                 );
             }
             continue;
@@ -323,7 +336,7 @@ pub(super) fn render(
                         method.push_str(" (optional)");
                     }
                 }
-                _ => method.push_str(&escape_html(part.text())),
+                _ => method.push_str(&highlight_html(part.text())),
             }
         }
         method.push_str("</p></li>");

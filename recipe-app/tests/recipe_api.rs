@@ -816,6 +816,52 @@ async fn ingredient_prologue_does_not_duplicate_rows_or_render_as_a_method_step(
 }
 
 #[tokio::test]
+async fn times_and_temperatures_are_bold_with_degree_signs_on_web_and_pdf() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({
+            "title": "Key numbers",
+            "servings": 2,
+            "body": "Marinate @chicken thigh{500%g} for at least 30 minutes, or overnight.\n\nRoast at 200°C for 10–12 minutes until 74°C in the thickest piece."
+        }),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    let html = app
+        .get(&format!("/recipes/{id}"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    for bold in [
+        "<strong>at least 30 minutes</strong>",
+        "<strong>overnight</strong>",
+        "<strong>200\u{a0}°C</strong>",
+        "<strong>10–12 minutes</strong>",
+        "<strong>74\u{a0}°C</strong>",
+    ] {
+        assert!(html.contains(bold), "missing {bold}");
+    }
+
+    let pdf = app
+        .get(&format!("/recipes/{id}.pdf"))
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let text = pdf_extract::extract_text_from_mem(&pdf)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("200 °C"), "PDF lost the degree sign: {text}");
+    assert!(text.contains("74 °C"), "PDF lost the degree sign: {text}");
+    assert!(text.contains("10–12 minutes"));
+    assert!(text.contains("at least 30 minutes"));
+}
+
+#[tokio::test]
 async fn optional_ingredients_remain_distinct_when_scaled_and_printed() {
     let app = support::TestApp::start().await;
     let created = publish(
@@ -1884,7 +1930,7 @@ async fn shared_outputs_preserve_timers_tiny_quantities_ranges_notes_tags_and_so
     );
     assert!(html.contains("0.0004-0.0008 g"), "{html}");
     assert!(html.contains("1 hour"), "{html}");
-    assert!(html.contains("rest (2 minutes)"), "{html}");
+    assert!(html.contains("rest (<strong>2 minutes</strong>)"), "{html}");
     assert!(html.contains("Rest before serving."));
     assert!(html.contains("https://example.com/recipe"));
     assert!(html.contains("/recipes?tag=baking%2Fsweet%3Fyes%23later"));

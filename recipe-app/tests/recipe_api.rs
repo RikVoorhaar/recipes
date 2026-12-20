@@ -2536,6 +2536,11 @@ async fn corrupt_reference_metadata_fails_closed_in_reads_and_edits() {
     .is_err());
 }
 
+async fn ok(app: &support::TestApp, name: &str, arguments: Value) {
+    let result = call(app, "test-secret", name, arguments).await;
+    assert_ne!(result["isError"], true, "{result}");
+}
+
 async fn ingredient_id(app: &support::TestApp, name: &str) -> String {
     let listed = tool(app, "list_ingredients", json!({})).await;
     listed
@@ -2584,7 +2589,7 @@ async fn countable_ingredients_default_off_and_can_be_toggled_by_mcp() {
         false
     );
 
-    tool(
+    ok(
         &app,
         "set_ingredient_countable",
         json!({"id":onion,"countable":true}),
@@ -2596,7 +2601,7 @@ async fn countable_ingredients_default_off_and_can_be_toggled_by_mcp() {
     );
 
     // The flag survives renaming.
-    tool(
+    ok(
         &app,
         "rename_ingredient",
         json!({"id":onion,"name":"yellow onion"}),
@@ -2638,7 +2643,7 @@ async fn validation_warns_when_a_countable_ingredient_is_weight_only() {
     // Not flagged yet: no warning, so the flag is the only trigger.
     assert!(warnings_for(&app, "@onion{300%g}").await.is_empty());
     for id in [&onion, &egg] {
-        tool(
+        ok(
             &app,
             "set_ingredient_countable",
             json!({"id":id,"countable":true}),
@@ -2667,7 +2672,7 @@ async fn validation_warns_when_a_countable_ingredient_is_weight_only() {
     // A note without a count does not help.
     assert_eq!(warnings_for(&app, "@onion{300%g}(diced)").await.len(), 1);
     // Aliases resolve to the flagged ingredient.
-    tool(
+    ok(
         &app,
         "add_ingredient_alias",
         json!({"id":onion,"alias":"brown onion"}),

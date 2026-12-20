@@ -2059,7 +2059,8 @@ async fn validate_recipe(
     state: &RecipeService,
     request: ValidationRequest,
 ) -> Result<serde_json::Value, ApiError> {
-    let warnings = state.parse_body(&request.body)?;
+    let mut warnings = state.parse_body(&request.body)?;
+    warnings.extend(countable_weight_warnings(state, &request.body).await?);
     let write = RecipeWrite {
         title: request.title.clone(),
         description: request.description.clone(),
@@ -3389,6 +3390,7 @@ async fn append_image_revision(
 struct IngredientSummary {
     id: String,
     name: String,
+    countable: bool,
     usage_count: i64,
     #[sqlx(skip)]
     aliases: Vec<String>,
@@ -3403,6 +3405,89 @@ fn normalize(value: &str) -> String {
         .join(" ")
         .case_fold()
         .collect()
+}
+
+fn is_weight_unit(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_lowercase().as_str(),
+        "g" | "gram"
+            | "grams"
+            | "kg"
+            | "kilogram"
+            | "kilograms"
+            | "mg"
+            | "oz"
+            | "ounce"
+            | "ounces"
+            | "lb"
+            | "lbs"
+            | "pound"
+            | "pounds"
+    )
+}
+
+/// Whether a note gives a piece count, such as "about 2 onions" or "one clove".
+fn note_has_natural_amount(note: &str) -> bool {
+    const NUMBER_WORDS: &[&str] = &[
+        "a", "an", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "half", "dozen",
+    ];
+    note.chars().any(|c| c.is_ascii_digit())
+        || note
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| NUMBER_WORDS.contains(&word.to_lowercase().as_str()))
+}
+
+/// Wordings of ingredients first given by weight alone, with no natural-unit
+/// note. Later references are ignored: the first use carries the note.
+fn weight_only_wordings(recipe: &cooklang::Recipe) -> Vec<String> {
+    let mut seen = HashSet::new();
+    recipe
+        .ingredients
+        .iter()
+        .filter(|ingredient| {
+            ingredient.relation.is_definition()
+                && ingredient
+                    .quantity
+                    .as_ref()
+                    .and_then(|quantity| quantity.unit())
+                    .is_some_and(is_weight_unit)
+                && !ingredient
+                    .note
+                    .as_deref()
+                    .is_some_and(note_has_natural_amount)
+        })
+        .map(|ingredient| ingredient.name.clone())
+        .filter(|name| seen.insert(normalize(name)))
+        .collect()
+}
+
+/// Warnings for countable ingredients given by weight only.
+async fn countable_weight_warnings(
+    state: &RecipeService,
+    body: &str,
+) -> Result<Vec<String>, ApiError> {
+    let Some(recipe) = state.parser.parse(body).into_output() else {
+        return Ok(Vec::new());
+    };
+    let mut warnings = Vec::new();
+    for name in weight_only_wordings(&recipe) {
+        let Some(id) = resolve_ingredient_id(&state.pool, &normalize(&name)).await? else {
+            continue;
+        };
+        let countable: Option<bool> =
+            sqlx::query_scalar("SELECT countable FROM ingredients WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+        if countable == Some(true) {
+            warnings.push(format!(
+                "{name} is countable but is given by weight only; add the piece count as a note, for example `@onion{{300%g}}(about 2 onions)`"
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 fn ingredient_names(body: &str) -> Vec<String> {
@@ -3547,7 +3632,7 @@ async fn list_ingredients(
     s: &RecipeService,
     q: IngredientQuery,
 ) -> Result<Vec<IngredientSummary>, ApiError> {
-    let mut rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
+    let mut rows = sqlx::query_as::<_, IngredientSummary>("SELECT i.id, i.name, i.countable, COUNT(DISTINCT CASE WHEN p.deleted = 0 THEN p.id END) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id WHERE i.deleted = 0 GROUP BY i.id ORDER BY i.name COLLATE NOCASE")
         .fetch_all(&s.pool).await.map_err(internal_error)?;
     let aliases: Vec<(String, String)> = sqlx::query_as(
         "SELECT ingredient_id, alias FROM ingredient_aliases ORDER BY alias COLLATE NOCASE",
@@ -3599,16 +3684,17 @@ async fn list_ingredients(
 struct IngredientDetail {
     id: String,
     name: String,
+    countable: bool,
     usage_count: i64,
 }
 
 async fn get_ingredient(s: &RecipeService, id: &str) -> Result<serde_json::Value, ApiError> {
-    let row = sqlx::query_as::<_, IngredientDetail>("SELECT i.id, i.name, COUNT(DISTINCT p.id) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id AND p.deleted = 0 WHERE i.id = ? AND i.deleted = 0 GROUP BY i.id")
+    let row = sqlx::query_as::<_, IngredientDetail>("SELECT i.id, i.name, i.countable, COUNT(DISTINCT p.id) AS usage_count FROM ingredients i LEFT JOIN ingredient_occurrences o ON o.ingredient_id = COALESCE(i.redirect_to, i.id) LEFT JOIN recipe_revisions r ON r.id = o.revision_id LEFT JOIN recipes p ON p.current_revision_id = r.id AND p.deleted = 0 WHERE i.id = ? AND i.deleted = 0 GROUP BY i.id")
         .bind(id).fetch_optional(&s.pool).await.map_err(internal_error)?.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
     let aliases: Vec<String> = sqlx::query_scalar("SELECT alias FROM ingredient_aliases WHERE ingredient_id = ? ORDER BY alias COLLATE NOCASE").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
     let recipes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT p.id FROM ingredient_occurrences o JOIN recipe_revisions r ON r.id=o.revision_id JOIN recipes p ON p.current_revision_id=r.id WHERE o.ingredient_id=? AND p.deleted=0 ORDER BY p.id").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
     Ok(
-        serde_json::json!({"id":row.id,"name":row.name,"usage_count":row.usage_count,"aliases":aliases,"recipe_ids":recipes}),
+        serde_json::json!({"id":row.id,"name":row.name,"countable":row.countable,"usage_count":row.usage_count,"aliases":aliases,"recipe_ids":recipes}),
     )
 }
 
@@ -3647,6 +3733,41 @@ async fn rename_ingredient(
         caller.label.clone(),
     )
     .await
+}
+
+async fn set_ingredient_countable(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    countable: bool,
+) -> Result<(), ApiError> {
+    if database::is_memory(&s.pool) {
+        // In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+        let mut tx = s
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(internal_error)?;
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+        let name = name.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+        sqlx::query("UPDATE ingredients SET countable=? WHERE id=?")
+            .bind(countable)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        let details = serde_json::json!({"countable": countable}).to_string();
+        history(&mut tx, id, "countable", &name, &details, &caller.label).await?;
+        tx.commit().await.map_err(internal_error)?;
+        return Ok(());
+    }
+    persistence::set_ingredient_countable(&s.pool, id.to_owned(), countable, caller.label.clone())
+        .await
 }
 
 async fn add_alias(

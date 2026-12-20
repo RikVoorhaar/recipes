@@ -329,6 +329,9 @@ struct Ingredient {
     normalized_name: String,
     redirect_to: Option<String>,
     deleted: i64,
+    // Backups written before the flag existed omit it.
+    #[serde(default)]
+    countable: i64,
 }
 
 #[derive(Deserialize)]
@@ -503,12 +506,14 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
         conn.immediate_transaction(|conn| {
             for ingredient in &registry.ingredients {
                 let deleted = i32::try_from(ingredient.deleted).map_err(crate::internal_error)?;
+                let countable = i32::from(ingredient.countable != 0);
                 diesel::insert_into(ingredients::table)
                     .values((
                         ingredients::id.eq(&ingredient.id),
                         ingredients::name.eq(&ingredient.name),
                         ingredients::normalized_name.eq(&ingredient.normalized_name),
                         ingredients::deleted.eq(deleted),
+                        ingredients::countable.eq(countable),
                     ))
                     .execute(conn)?;
             }

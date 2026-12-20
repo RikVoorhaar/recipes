@@ -492,3 +492,39 @@ async fn populated_stage_three_database_migration_keeps_saved_alias_resolution()
     assert_eq!(linked, "ingredient-garlic");
     assert_eq!(provenance, "ingredient-garlic");
 }
+
+#[tokio::test]
+async fn upgrade_defaults_existing_ingredients_to_not_countable() {
+    let temp = TempDir::new().unwrap();
+    let migrations = temp.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("0013_") {
+            continue;
+        }
+        std::fs::copy(entry.path(), migrations.join(entry.file_name())).unwrap();
+    }
+    let pool = database::connect(&temp.path().join("main.sqlite"))
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_onion','onion','onion')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    database::migrate(&pool).await.unwrap();
+    let countable: i64 =
+        sqlx::query_scalar("SELECT countable FROM ingredients WHERE id='ing_onion'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(countable, 0);
+}

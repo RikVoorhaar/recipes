@@ -73,6 +73,7 @@ diesel::table! {
         normalized_name -> Text,
         redirect_to -> Nullable<Text>,
         deleted -> Integer,
+        countable -> Integer,
     }
 }
 

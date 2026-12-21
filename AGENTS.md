@@ -41,6 +41,12 @@ database and content directory before previewing the app. Never overwrite the
 backup or live data; follow the readable-book import instructions in
 `docs/operations.md`.
 
+Expose every local preview on the tailnet so the owner can open it from other
+devices. Bind to this machine's Tailscale address (`tailscale ip -4`) rather
+than `127.0.0.1`, set `public_base_url` to `http://<machine MagicDNS name>:<port>`
+(the `DNSName` from `tailscale status --json`), and share that URL. Never bind a
+preview to a public interface. Stop previews when they are no longer needed.
+
 # PDF development
 
 Recipe PDFs are cached across restarts. When changing PDF rendering, stop the

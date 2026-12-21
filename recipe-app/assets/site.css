@@ -127,6 +127,14 @@ main:has(.browse-layout) { padding-top: var(--space-5); }
 .quick-filters { display: none; }
 .results-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; margin-bottom: var(--space-3); }
 .results-head .collection-title { margin: 0 auto 0 0; font-size: clamp(1.4rem, 3vw, 1.75rem); }
+.filter-count-inline { margin-left: .15rem; color: var(--color-muted); font-size: .75em; font-weight: 700; font-variant-numeric: tabular-nums; }
+.browse-filter.is-active .filter-count-inline { color: inherit; opacity: .8; }
+.filter-panel .browse-filter, .filter-check { justify-content: space-between; }
+.filter-panel .browse-filter { display: flex; }
+.filter-check .filter-count-inline { margin-left: auto; }
+.browse-filter.is-empty, .filter-check.is-empty { opacity: .45; cursor: default; }
+.browse-filter.is-empty:hover, .filter-check.is-empty:hover { background: none; }
+.heading-tags { color: var(--color-accent-2-text); }
 .results-count { margin: 0; color: var(--color-muted); font: 600 var(--text-small)/1.3 var(--font-ui); }
 .results-head .selection-toggle { align-self: center; }
 .recipe-selection-menu:not([hidden]) { margin: 0 0 var(--space-3); }

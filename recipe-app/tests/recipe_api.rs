@@ -1378,6 +1378,52 @@ async fn declaration_detection_is_structural_and_only_suppresses_block_reference
 }
 
 #[tokio::test]
+async fn card_tags_combine_with_dish_types_and_show_in_the_panel() {
+    let app = support::TestApp::start().await;
+    publish(&app, json!({"title":"Dutch Stew","servings":2,"tags":["Main dish","dutch"],"body":"@beef{500%g}"})).await;
+    publish(&app, json!({"title":"Dutch Cake","servings":2,"tags":["Dessert","dutch"],"body":"@flour{200%g}"})).await;
+    publish(&app, json!({"title":"Quick Pasta","servings":2,"tags":["Main dish","Quick"],"body":"@pasta{200%g}"})).await;
+
+    // The Quick card tag turns on the Quick filter instead of a plain tag filter.
+    let index = app.get("/recipes").await.text().await.unwrap();
+    assert!(index.contains("href=\"/recipes?quick=true\">Quick</a>"));
+    let quick = app.get("/recipes?tag=Quick").await.text().await.unwrap();
+    assert!(quick.contains("class=\"filter-check is-active\""));
+    assert!(quick.contains("<h2 class=\"card-title\">Quick Pasta</h2>"));
+    assert!(!quick.contains("<h2 class=\"card-title\">Dutch Stew</h2>"));
+
+    // Other card tags are listed in the panel and kept when picking a dish type.
+    let dutch = app.get("/recipes?tag=dutch").await.text().await.unwrap();
+    assert!(dutch.contains("aria-label=\"Remove tag dutch\""));
+    assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\""));
+    let dutch_mains = app
+        .get("/recipes?tag=main%20dish&tag=dutch")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(dutch_mains.contains("<h2 class=\"card-title\">Dutch Stew</h2>"));
+    assert!(!dutch_mains.contains("<h2 class=\"card-title\">Dutch Cake</h2>"));
+    assert!(!dutch_mains.contains("<h2 class=\"card-title\">Quick Pasta</h2>"));
+    // Removing the tag keeps the dish type.
+    assert!(
+        dutch_mains.contains("href=\"/recipes?tag=main%20dish\" aria-label=\"Remove tag dutch\"")
+    );
+    // Options show how many recipes they would leave; empty ones are greyed out.
+    assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\">Main dish <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
+    assert!(dutch.contains("<span class=\"browse-filter is-empty\" aria-disabled=\"true\">Bread <span class=\"filter-count-inline\" aria-label=\"0 recipes\">0</span></span>"));
+    assert!(dutch_mains
+        .contains("<span class=\"filter-check is-empty\" aria-disabled=\"true\">Quick only"));
+    let mains = app
+        .get("/recipes?tag=main%20dish")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(mains.contains("href=\"/recipes?tag=main%20dish&amp;quick=true\">Quick only <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
+}
+
+#[tokio::test]
 async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_http() {
     let app = support::TestApp::start().await;
     let soup = publish(
@@ -1454,7 +1500,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
     assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
     assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
-    assert!(drinks.contains("href=\"/recipes?tag=condiment\""));
+    assert!(drinks.contains("aria-disabled=\"true\">Condiment"));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await

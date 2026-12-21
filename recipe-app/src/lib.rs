@@ -2343,20 +2343,6 @@ async fn public_recipe_selection() -> impl IntoResponse {
     )
 }
 
-fn browse_url(mut params: Vec<String>, q: &str, newest: bool) -> String {
-    if !q.is_empty() {
-        params.push(format!("q={}", query_component(q)));
-    }
-    if newest {
-        params.push("sort=added".to_owned());
-    }
-    if params.is_empty() {
-        "/recipes".into()
-    } else {
-        format!("/recipes?{}", params.join("&"))
-    }
-}
-
 async fn public_font() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "font/ttf")],
@@ -2420,34 +2406,208 @@ const DISH_TYPES: &[(&str, Option<&str>)] = &[
     ("Condiment", Some("condiment")),
 ];
 
+/// Filters on the recipe index, parsed from the query string. `tag` may repeat:
+/// at most one dish type plus any number of other recipe tags, all of which a
+/// recipe must have. Every link on the index is built from a modified copy, so
+/// filters combine instead of replacing each other.
+#[derive(Clone, Default)]
+struct Browse {
+    q: String,
+    /// Normalized dish type, one of `DISH_TYPES`.
+    dish: Option<String>,
+    /// Other normalized recipe tags, in the order they were added.
+    tags: Vec<String>,
+    /// Normalized defining-ingredient category; only used with "main dish".
+    category: Option<String>,
+    quick: bool,
+    newest: bool,
+}
+
+impl Browse {
+    fn parse(raw: Option<&str>) -> Self {
+        Self::parse_with_tag(raw, None)
+    }
+
+    /// Parses the query, then adds `extra_tag` (from a `/tags/...` path).
+    /// The category is applied last so a path dish type can keep it.
+    fn parse_with_tag(raw: Option<&str>, extra_tag: Option<&str>) -> Self {
+        let mut browse = Browse::default();
+        let mut category = None;
+        for (key, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+            let value = value.trim();
+            match key.as_ref() {
+                "q" => browse.q = value.to_owned(),
+                "tag" if !value.is_empty() => browse.add_tag(value),
+                "category" if !value.is_empty() => category = Some(normalize(value)),
+                "quick" => browse.quick |= value == "true",
+                "sort" => browse.newest = value == "added",
+                _ => {}
+            }
+        }
+        if let Some(tag) = extra_tag {
+            browse.add_tag(tag);
+        }
+        if browse.dish.as_deref() == Some("main dish") {
+            browse.category = category;
+        }
+        browse
+    }
+
+    /// Adds a recipe tag: a dish type replaces the current one and "quick"
+    /// turns on the Quick filter; any other tag narrows the results.
+    fn add_tag(&mut self, tag: &str) {
+        let tag = normalize(tag);
+        if tag == "quick" {
+            self.quick = true;
+        } else if DISH_TYPES
+            .iter()
+            .any(|(_, value)| *value == Some(tag.as_str()))
+        {
+            self.set_dish(Some(tag));
+        } else if !self.tags.contains(&tag) {
+            self.tags.push(tag);
+        }
+    }
+
+    fn with_tag(&self, tag: &str) -> Self {
+        let mut next = self.clone();
+        next.add_tag(tag);
+        next
+    }
+
+    fn set_dish(&mut self, dish: Option<String>) {
+        if dish.as_deref() != Some("main dish") {
+            self.category = None;
+        }
+        self.dish = dish;
+    }
+
+    /// Filter parameters other than the search text and sort order.
+    fn filter_params(&self) -> Vec<(&'static str, String)> {
+        let mut params: Vec<_> = self.dish.iter().map(|dish| ("tag", dish.clone())).collect();
+        params.extend(self.tags.iter().map(|tag| ("tag", tag.clone())));
+        if let Some(category) = &self.category {
+            params.push(("category", category.clone()));
+        }
+        if self.quick {
+            params.push(("quick", "true".to_owned()));
+        }
+        params
+    }
+
+    fn href(&self) -> String {
+        let mut params = self.filter_params();
+        if !self.q.is_empty() {
+            params.push(("q", self.q.clone()));
+        }
+        if self.newest {
+            params.push(("sort", "added".to_owned()));
+        }
+        if params.is_empty() {
+            return "/recipes".into();
+        }
+        let query = params
+            .iter()
+            .map(|(key, value)| format!("{key}={}", query_component(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("/recipes?{query}")
+    }
+
+    /// Hidden inputs that carry the filters through the search and sort forms.
+    fn hidden_inputs(&self) -> String {
+        self.filter_params()
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "<input type=\"hidden\" name=\"{key}\" value=\"{}\">",
+                    escape_html(value)
+                )
+            })
+            .collect()
+    }
+
+    fn has_filters(&self) -> bool {
+        self.dish.is_some()
+            || !self.tags.is_empty()
+            || self.category.is_some()
+            || self.quick
+            || !self.q.is_empty()
+    }
+
+    fn matches(&self, row: &PublicRow) -> bool {
+        let tags: Vec<String> = serde_json::from_str::<Vec<String>>(&row.revision.tags)
+            .unwrap_or_default()
+            .iter()
+            .map(|tag| normalize(tag))
+            .collect();
+        let has = |tag: &str| tags.iter().any(|item| item == tag);
+        row.revision
+            .title
+            .to_lowercase()
+            .contains(&self.q.to_lowercase())
+            && self.dish.as_deref().is_none_or(has)
+            && self.tags.iter().all(|tag| has(tag))
+            && (!self.quick || has("quick"))
+            && self.category.as_ref().is_none_or(|category| {
+                row.revision
+                    .defining_ingredients
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<Vec<DefiningIngredient>>(json).ok())
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| normalize(&item.category) == *category)
+                    })
+            })
+    }
+}
+
+/// A filter option with the number of recipes it would show. Options that
+/// would show nothing are greyed out and not linked, unless already selected.
+fn count_badge(count: usize) -> String {
+    format!(
+        "<span class=\"filter-count-inline\" aria-label=\"{count} {}\">{count}</span>",
+        if count == 1 { "recipe" } else { "recipes" }
+    )
+}
+
+fn filter_link(label: &str, href: &str, selected: bool, count: usize) -> String {
+    let count_label = count_badge(count);
+    if count == 0 && !selected {
+        return format!(
+            "<span class=\"browse-filter is-empty\" aria-disabled=\"true\">{} {count_label}</span>",
+            escape_html(label)
+        );
+    }
+    format!(
+        "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{} {count_label}</a>",
+        if selected { " is-active" } else { "" },
+        escape_html(href),
+        if selected {
+            " aria-current=\"page\""
+        } else {
+            ""
+        },
+        escape_html(label)
+    )
+}
+
 async fn public_index(
     State(state): State<RecipeService>,
-    Query(query): Query<PublicFilter>,
-) -> Result<impl IntoResponse, ApiError> {
-    let newest = query.sort.as_deref() == Some("added");
-    let rows = public_rows(&state, newest).await?;
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    render_index(&state, Browse::parse(raw.as_deref())).await
+}
+
+async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response, ApiError> {
+    let newest = browse.newest;
+    let rows = public_rows(state, newest).await?;
     let mut revision_ids: Vec<_> = rows.iter().map(|row| row.revision.id.as_str()).collect();
     revision_ids.sort_unstable();
     let revision_set = format!("{:x}", Sha256::digest(revision_ids.join("\0").as_bytes()));
     warm_pdfs(state.clone(), revision_set);
-    let q = query.q.as_deref().unwrap_or("").trim();
-    let filter = q.to_lowercase();
-    let tag = query
-        .tag
-        .as_deref()
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .map(normalize);
-    let category = if tag.as_deref() == Some("main dish") {
-        query
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(normalize)
-    } else {
-        None
-    };
+    let q = browse.q.as_str();
     let mut categories = std::collections::BTreeMap::new();
     for row in &rows {
         let tags: Vec<String> = serde_json::from_str(&row.revision.tags).map_err(internal_error)?;
@@ -2467,28 +2627,51 @@ async fn public_index(
         }
     }
     let total = rows.len();
+    let count = |candidate: &Browse| rows.iter().filter(|row| candidate.matches(row)).count();
+    let mut filters = String::new();
+    for (label, value) in DISH_TYPES {
+        let mut next = browse.clone();
+        next.set_dish(value.map(str::to_owned));
+        filters.push_str(&filter_link(
+            label,
+            &next.href(),
+            browse.dish.as_deref() == *value,
+            count(&next),
+        ));
+    }
+    let mut quick = browse.clone();
+    quick.quick = !browse.quick;
+    let quick_count = count(&Browse {
+        quick: true,
+        ..browse.clone()
+    });
+    let mut category_filters = String::new();
+    if browse.dish.as_deref() == Some("main dish") && !categories.is_empty() {
+        category_filters.push_str("<div class=\"filter-group\"><h2>Defining ingredient</h2><nav class=\"browse-filters\" aria-label=\"Defining ingredient\">");
+        let mut all = browse.clone();
+        all.category = None;
+        category_filters.push_str(&filter_link(
+            "All",
+            &all.href(),
+            browse.category.is_none(),
+            count(&all),
+        ));
+        for (key, label) in &categories {
+            let mut next = browse.clone();
+            next.category = Some(key.clone());
+            category_filters.push_str(&filter_link(
+                label,
+                &next.href(),
+                browse.category.as_ref() == Some(key),
+                count(&next),
+            ));
+        }
+        category_filters.push_str("</nav></div>");
+    }
     let cards = rows
         .into_iter()
-        .filter(|row| {
-            let tags = serde_json::from_str::<Vec<String>>(&row.revision.tags).unwrap_or_default();
-            row.revision.title.to_lowercase().contains(&filter)
-                && tag
-                    .as_ref()
-                    .is_none_or(|tag| tags.iter().any(|item| normalize(item) == *tag))
-                && (!query.quick || tags.iter().any(|item| normalize(item) == "quick"))
-                && category.as_ref().is_none_or(|category| {
-                    row.revision
-                        .defining_ingredients
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<Vec<DefiningIngredient>>(json).ok())
-                        .is_some_and(|items| {
-                            items
-                                .iter()
-                                .any(|item| normalize(&item.category) == *category)
-                        })
-                })
-        })
-        .map(|row| public_card(&row, newest, q))
+        .filter(|row| browse.matches(row))
+        .map(|row| public_card(&row, &browse))
         .collect::<Vec<_>>();
     let shown = cards.len();
     let cards = cards.concat();
@@ -2497,121 +2680,69 @@ async fn public_index(
     } else {
         ""
     };
-    let clear = if tag.is_some() || query.quick || category.is_some() || !q.is_empty() {
+    let clear = if browse.has_filters() {
+        let cleared = Browse {
+            newest,
+            ..Browse::default()
+        };
         format!(
             "<a class=\"text-link\" data-sort-link href=\"{}\">Clear filters</a>",
-            escape_html(&browse_url(vec![], "", newest))
+            escape_html(&cleared.href())
         )
     } else {
         String::new()
     };
-    let mut filters = String::new();
-    for (label, value) in DISH_TYPES {
-        let selected = tag.as_deref() == *value;
-        let mut params = Vec::new();
-        if let Some(value) = value {
-            params.push(format!("tag={}", query_component(value)));
-        }
-        if query.quick {
-            params.push("quick=true".to_owned());
-        }
-        if *value == Some("main dish") {
-            if let Some(category) = &category {
-                params.push(format!("category={}", query_component(category)));
-            }
-        }
-        let href = browse_url(params, q, newest);
-        filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{label}</a>",
-            if selected { " is-active" } else { "" },
-            escape_html(&href),
-            if selected {
-                " aria-current=\"page\""
-            } else {
-                ""
-            }
+    // Active recipe tags (from tag links on cards), each with a remove link.
+    let mut tag_chips = String::new();
+    for tag in &browse.tags {
+        let mut next = browse.clone();
+        next.tags.retain(|item| item != tag);
+        tag_chips.push_str(&format!(
+            "<a class=\"browse-filter is-active filter-remove\" data-sort-link href=\"{}\" aria-label=\"Remove tag {}\">{} <span aria-hidden=\"true\">×</span></a>",
+            escape_html(&next.href()),
+            escape_html(tag),
+            escape_html(tag)
         ));
     }
-    let mut quick_params = Vec::new();
-    if let Some(tag) = &tag {
-        quick_params.push(format!("tag={}", query_component(tag)));
-    }
-    if let Some(category) = &category {
-        quick_params.push(format!("category={}", query_component(category)));
-    }
-    if !query.quick {
-        quick_params.push("quick=true".to_owned());
-    }
-    let quick_href = browse_url(quick_params, q, newest);
-    let mut category_filters = String::new();
-    if tag.as_deref() == Some("main dish") && !categories.is_empty() {
-        let base_params = || {
-            let mut params = vec!["tag=main%20dish".to_owned()];
-            if query.quick {
-                params.push("quick=true".to_owned());
-            }
-            params
-        };
-        category_filters.push_str("<div class=\"filter-group\"><h2>Defining ingredient</h2><nav class=\"browse-filters\" aria-label=\"Defining ingredient\">");
-        category_filters.push_str(&format!(
-            "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>All</a>",
-            if category.is_none() { " is-active" } else { "" },
-            escape_html(&browse_url(base_params(), q, newest)),
-            if category.is_none() {
-                " aria-current=\"page\""
-            } else {
-                ""
-            }
-        ));
-        for (key, label) in &categories {
-            let selected = category.as_ref() == Some(key);
-            let mut params = base_params();
-            params.insert(1, format!("category={}", query_component(key)));
-            category_filters.push_str(&format!(
-                "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{}</a>",
-                if selected { " is-active" } else { "" },
-                escape_html(&browse_url(params, q, newest)),
-                if selected {
-                    " aria-current=\"page\""
-                } else {
-                    ""
-                },
-                escape_html(label)
-            ));
-        }
-        category_filters.push_str("</nav></div>");
-    }
-    let hidden = format!(
-        "{}{}{}",
-        tag.as_ref()
-            .map(|t| format!(
-                "<input type=\"hidden\" name=\"tag\" value=\"{}\">",
-                escape_html(t)
-            ))
-            .unwrap_or_default(),
-        category
-            .as_ref()
-            .map(|c| format!(
-                "<input type=\"hidden\" name=\"category\" value=\"{}\">",
-                escape_html(c)
-            ))
-            .unwrap_or_default(),
-        if query.quick {
-            "<input type=\"hidden\" name=\"quick\" value=\"true\">"
-        } else {
-            ""
-        }
-    );
-    let heading = if !q.is_empty() {
-        format!("Results for “{}”", escape_html(q))
-    } else if let Some(tag) = &tag {
+    let tag_filters = if tag_chips.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"filter-group\"><h2>Tags</h2><nav class=\"browse-filters\" aria-label=\"Tags\">{tag_chips}</nav></div>")
+    };
+    let quick_count_label = count_badge(quick_count);
+    let quick_toggle = if quick_count == 0 && !browse.quick {
+        format!("<span class=\"filter-check is-empty\" aria-disabled=\"true\">Quick only {quick_count_label}</span>")
+    } else {
+        format!(
+            "<a class=\"filter-check{}\" data-sort-link href=\"{}\"{}>Quick only {quick_count_label}</a>",
+            if browse.quick { " is-active" } else { "" },
+            escape_html(&quick.href()),
+            if browse.quick { " aria-current=\"page\"" } else { "" }
+        )
+    };
+    let hidden = browse.hidden_inputs();
+    let dish_label = browse.dish.as_deref().and_then(|dish| {
         DISH_TYPES
             .iter()
-            .find(|(_, value)| *value == Some(tag.as_str()))
-            .map(|(label, _)| (*label).to_owned())
-            .unwrap_or_else(|| escape_html(query.tag.as_deref().unwrap_or(tag).trim()))
+            .find(|(_, value)| *value == Some(dish))
+            .map(|(label, _)| *label)
+    });
+    let heading = if !q.is_empty() {
+        format!("Results for “{}”", escape_html(q))
     } else {
-        "All recipes".to_owned()
+        let base = dish_label.unwrap_or(if browse.tags.is_empty() {
+            "All recipes"
+        } else {
+            "Recipes"
+        });
+        if browse.tags.is_empty() {
+            base.to_owned()
+        } else {
+            format!(
+                "{base} <span class=\"heading-tags\">· {}</span>",
+                escape_html(&browse.tags.join(", "))
+            )
+        }
     };
     let shown_label = if shown == 1 {
         "1 recipe".to_owned()
@@ -2619,15 +2750,18 @@ async fn public_index(
         format!("{shown} recipes")
     };
     // Filters that live only in the panel, counted on the mobile Filters button.
-    let panel_filters =
-        usize::from(query.quick) + usize::from(category.is_some()) + usize::from(newest);
+    let panel_filters = usize::from(browse.quick)
+        + usize::from(browse.category.is_some())
+        + usize::from(newest)
+        + browse.tags.len();
     let filter_badge = if panel_filters > 0 {
         format!(" <span class=\"filter-count\">{panel_filters}</span>")
     } else {
         String::new()
     };
-    // The mobile shortcut row repeats the dish types; only the panel marks the current page.
-    let shortcut_filters = filters.replace(" aria-current=\"page\"", "");
+    // The mobile shortcut row repeats active tags and dish types; only the panel
+    // marks the current page.
+    let shortcut_filters = format!("{tag_chips}{filters}").replace(" aria-current=\"page\"", "");
     let search = header_search(
         &format!(
             "{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\">",
@@ -2637,10 +2771,7 @@ async fn public_index(
         &format!("Search {total} recipes"),
     );
     let content = format!(
-        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}<div class=\"filter-group\"><h2>Effort</h2><a class=\"filter-check{}\" data-sort-link href=\"{}\"{}>Quick only</a></div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Dish type shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
-        if query.quick { " is-active" } else { "" },
-        escape_html(&quick_href),
-        if query.quick { " aria-current=\"page\"" } else { "" },
+        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
         escape_html(q),
         if newest { "" } else { " is-active" },
         !newest,
@@ -2659,26 +2790,15 @@ async fn public_index(
         "Rik’s personal collection of tried and tested recipes, with ingredients, method and a printable PDF for each.",
         "/recipes",
     );
-    Ok(public_page_with_search(&state, meta, &content, &search))
-}
-
-#[derive(Deserialize, Default)]
-struct PublicFilter {
-    q: Option<String>,
-    tag: Option<String>,
-    sort: Option<String>,
-    category: Option<String>,
-    #[serde(default)]
-    quick: bool,
+    Ok(public_page_with_search(state, meta, &content, &search))
 }
 
 async fn public_tag(
     State(state): State<RecipeService>,
     Path(tag): Path<String>,
-    Query(mut query): Query<PublicFilter>,
-) -> Result<impl IntoResponse, ApiError> {
-    query.tag = Some(tag);
-    public_index(State(state), Query(query)).await
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    render_index(&state, Browse::parse_with_tag(raw.as_deref(), Some(&tag))).await
 }
 
 async fn public_recipe(
@@ -2759,8 +2879,13 @@ async fn public_recipe(
         .iter()
         .map(|tag| {
             format!(
-                "<a class=\"tag\" href=\"/recipes?tag={}\">{}</a>",
-                query_component(tag),
+                "<a class=\"tag{}\" href=\"{}\">{}</a>",
+                if normalize(tag) == "quick" {
+                    " tag-quick"
+                } else {
+                    ""
+                },
+                escape_html(&Browse::default().with_tag(tag).href()),
                 escape_html(tag)
             )
         })
@@ -2855,7 +2980,7 @@ async fn public_recipe(
     Ok(public_page(&state, meta, &content).into_response())
 }
 
-fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
+fn public_card(public: &PublicRow, browse: &Browse) -> String {
     let row = &public.revision;
     let added =
         book_archive::publication_time(&public.added).unwrap_or_else(|_| public.added.clone());
@@ -2884,11 +3009,7 @@ fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
                 } else {
                     ""
                 },
-                escape_html(&browse_url(
-                    vec![format!("tag={}", query_component(tag))],
-                    q,
-                    newest
-                )),
+                escape_html(&browse.with_tag(tag).href()),
                 escape_html(tag)
             )
         })

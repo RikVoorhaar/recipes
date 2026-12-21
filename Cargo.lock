@@ -3001,6 +3001,7 @@ dependencies = [
  "config",
  "cooklang",
  "diesel",
+ "form_urlencoded",
  "futures-util",
  "image",
  "libsqlite3-sys",

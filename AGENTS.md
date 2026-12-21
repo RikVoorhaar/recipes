@@ -16,6 +16,23 @@ data in the name of cleanup.
 
 Do not push directly to `main`. Push a branch and open a pull request.
 
+# Branch names
+
+Use type-prefixed branch names (the Conventional Branch style): `<type>/<short-kebab-description>`,
+for example `feature/recipe-search-in-header` or `fix/ios-sort-button-colour`.
+
+- `feature/`: new functionality.
+- `fix/`: bug fixes.
+- `chore/`: maintenance, dependencies, tooling, releases.
+- `docs/`: documentation only.
+- `refactor/`: restructuring without behaviour change.
+- `spike/` or `experiment/`: throwaway or exploratory work that is not meant to be
+  merged, such as mockups or screenshot hosting for an issue.
+
+Never create a branch without one of these prefixes. A repository ruleset
+("Branch naming convention") enforces this: GitHub rejects pushes that create any
+other branch name except `main`.
+
 # Worktree preview data
 
 For a new worktree, pull the latest backup from the private

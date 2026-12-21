@@ -151,6 +151,7 @@ main:has(.browse-layout) { padding-top: var(--space-5); }
 .browse-filter.is-empty:hover, .filter-check.is-empty:hover { background: none; }
 .heading-tags { color: var(--color-accent-2-text); }
 .results-count { margin: 0; color: var(--color-muted); font: 600 var(--text-small)/1.3 var(--font-ui); }
+.sort-note { margin: 0; color: var(--color-muted); font: 600 var(--text-small)/1.3 var(--font-ui); }
 .results-head .selection-toggle { align-self: center; }
 .recipe-selection-menu:not([hidden]) { margin: 0 0 var(--space-3); }
 .recipe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: clamp(.75rem, 1.5vw, 1.25rem); align-items: stretch; }

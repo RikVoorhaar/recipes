@@ -88,7 +88,8 @@ async fn tag_route_retains_sort_and_filters_on_reload() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("value=\"added\" aria-pressed=\"true\""));
+    // Equally good matches keep the chosen sort while searching.
+    assert!(page.contains("name=\"sort\" value=\"added\""));
     assert!(page.find("Zebra soup").unwrap() < page.find("Apple soup").unwrap());
     assert!(page.contains("name=\"q\" value=\"soup\""));
     assert!(page.contains("name=\"quick\" value=\"true\""));
@@ -99,7 +100,7 @@ async fn tag_route_retains_sort_and_filters_on_reload() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("value=\"title\" aria-pressed=\"true\""));
+    assert!(page.contains("name=\"sort\" value=\"title\""));
     assert!(page.find("Apple soup").unwrap() < page.find("Zebra soup").unwrap());
 }
 
@@ -190,7 +191,7 @@ async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
         .text()
         .await
         .unwrap();
-    assert!(filtered.contains("value=\"added\" aria-pressed=\"true\""));
+    assert!(filtered.contains("Best match first"));
     assert!(filtered.contains("href=\"/recipes?sort=added\">Clear filters"));
     assert!(filtered.find("Apple soup").unwrap() < filtered.find("Zebra soup").unwrap());
     assert!(!filtered.contains("Banana bread"));
@@ -3027,4 +3028,85 @@ async fn validation_warns_about_ingredients_without_a_category() {
         all_warnings_for(&app, "@onion{2}\n@thyme{1%g}").await.len(),
         0
     );
+}
+
+#[tokio::test]
+async fn index_search_matches_ingredients_tags_and_method_ranked_by_field() {
+    let app = support::TestApp::start().await;
+    for document in [
+        json!({"title":"AeroPress coffee","servings":1,"tags":["drink"],
+            "body":"Brew @ground coffee{15%g} with @water{200%ml}."}),
+        json!({"title":"Tiramisu","servings":6,"tags":["dessert"],
+            "body":"Soak the biscuits in @ground coffee{10%g}, then layer with @mascarpone{250%g}."}),
+        json!({"title":"Lemon cake","servings":8,"tags":["dessert"],
+            "body":"Mix @flour{200%g} and @sugar{150%g}. Serve with coffee."}),
+        json!({"title":"Lentil soup","servings":4,"tags":["main dish"],
+            "body":"Simmer @green lentils{200%g} in @water{1%l}."}),
+    ] {
+        publish(&app, document).await;
+    }
+    let page = |query: &'static str| {
+        let app = &app;
+        async move {
+            app.get(&format!("/recipes?{query}"))
+                .await
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let titles = |page: &str| -> Vec<String> {
+        page.split("<h2 class=\"card-title\">")
+            .skip(1)
+            .map(|part| part.split('<').next().unwrap().to_owned())
+            .collect()
+    };
+
+    // Title matches first, then ingredients, then the method.
+    let coffee = page("q=coffee&sort=added").await;
+    assert_eq!(
+        titles(&coffee),
+        ["AeroPress coffee", "Tiramisu", "Lemon cake"]
+    );
+    assert!(coffee.contains("Best match first"));
+    assert!(!coffee.contains("class=\"sort-form\""));
+    assert!(
+        coffee.contains("name=\"sort\" value=\"added\""),
+        "the header keeps the chosen sort"
+    );
+    assert!(coffee.contains("/assets/recipe-search.js?v="));
+    // Filter counts follow the query: two of the three coffee matches are desserts.
+    assert!(coffee
+        .contains("Dessert <span class=\"filter-count-inline\" aria-label=\"2 recipes\">2</span>"));
+
+    // Every word must match, in any field; tags and prefixes count.
+    assert_eq!(titles(&page("q=coffee%20mascarp").await), ["Tiramisu"]);
+    assert_eq!(titles(&page("q=dessert").await), ["Lemon cake", "Tiramisu"]);
+    assert_eq!(titles(&page("q=LENTIL").await), ["Lentil soup"]);
+    // One typo is tolerated in longer words, not in short ones.
+    assert_eq!(titles(&page("q=tiramsu").await), ["Tiramisu"]);
+    assert!(titles(&page("q=sope").await).is_empty());
+    let none = page("q=zzzz").await;
+    assert!(none.contains("No recipes match these filters."));
+
+    // Aliases of a linked ingredient match too.
+    let listed = tool(&app, "list_ingredients", json!({"q":"ground coffee"})).await;
+    let id = listed[0]["id"].as_str().unwrap().to_owned();
+    let added = call(
+        &app,
+        "test-secret",
+        "add_ingredient_alias",
+        json!({"id":id,"alias":"espresso"}),
+    )
+    .await;
+    assert_ne!(added["isError"], true, "{added}");
+    assert_eq!(
+        titles(&page("q=espresso").await),
+        ["AeroPress coffee", "Tiramisu"]
+    );
+
+    // Without a query the chosen sort applies as before.
+    let all = page("").await;
+    assert!(all.contains("class=\"sort-form\""));
+    assert_eq!(titles(&all).len(), 4);
 }

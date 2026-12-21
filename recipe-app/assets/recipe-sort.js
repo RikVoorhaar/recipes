@@ -1,15 +1,18 @@
-const sortForm = document.querySelector(".sort-form");
-const recipeGrid = document.querySelector(".recipe-grid");
-const sortButtons = [...sortForm.querySelectorAll("button[name=sort]")];
-const recipeCards = [...recipeGrid.querySelectorAll(".recipe-card")];
+// Sort the recipe grid in place. Elements are looked up on each use because
+// live search swaps the results and filter panel. While searching there is no
+// sort form: results are ranked by relevance.
 const searchSort = document.querySelector(".recipe-search input[name=sort]");
 
 function applySort(sort) {
+  const sortForm = document.querySelector(".sort-form");
+  const recipeGrid = document.querySelector(".recipe-grid");
+  if (!sortForm || !recipeGrid) return;
   const newest = sort === "added";
   const key = newest ? "sortAdded" : "sortTitle";
+  const recipeCards = [...recipeGrid.querySelectorAll(".recipe-card")];
   recipeCards.sort((a, b) => Number(a.dataset[key]) - Number(b.dataset[key]));
   for (const card of recipeCards) recipeGrid.append(card);
-  for (const button of sortButtons) {
+  for (const button of sortForm.querySelectorAll("button[name=sort]")) {
     const active = button.value === (newest ? "added" : "title");
     button.setAttribute("aria-pressed", String(active));
     button.classList.toggle("is-active", active);
@@ -23,8 +26,8 @@ function applySort(sort) {
   }
 }
 
-sortForm.addEventListener("submit", (event) => {
-  if (!event.submitter) return;
+document.addEventListener("submit", (event) => {
+  if (!event.target.matches(".sort-form") || !event.submitter) return;
   event.preventDefault();
   const url = new URL(window.location.href);
   const sort = event.submitter.value;

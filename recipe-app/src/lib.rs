@@ -7,6 +7,8 @@ mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
 mod diesel_recipes;
+mod ingredient_categories;
+mod ingredient_pages;
 mod key_numbers;
 mod mcp;
 mod mcp_http;
@@ -198,7 +200,11 @@ fn app_router(
             "/recipes.pdf",
             get(public_collection_pdf).post(public_selected_pdf),
         )
-        .route("/ingredients", get(public_ingredients))
+        .route("/ingredients", get(ingredient_pages::public_ingredients))
+        .route(
+            "/ingredients/graph",
+            get(ingredient_pages::public_ingredient_graph),
+        )
         .route("/sitemap.xml", get(seo::sitemap))
         .route("/robots.txt", get(seo::robots))
         .route("/assets/site.css", get(public_stylesheet))
@@ -207,6 +213,10 @@ fn app_router(
         .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
+        )
+        .route(
+            "/assets/ingredient-graph.js",
+            get(public_ingredient_graph_js),
         )
         .route("/assets/Lora.ttf", get(public_font))
         .route("/assets/BricolageGrotesque.woff2", get(public_display_font))
@@ -2277,7 +2287,7 @@ const PUBLIC_CSS: &str = concat!(
     "\n",
     include_str!("../assets/recipe-detail.css")
 );
-const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
+use ingredient_pages::{INGREDIENT_FILTER_JS, INGREDIENT_GRAPH_JS};
 const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
 const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
 
@@ -2290,6 +2300,16 @@ async fn public_stylesheet() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
         PUBLIC_CSS,
+    )
+}
+
+async fn public_ingredient_graph_js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        INGREDIENT_GRAPH_JS,
     )
 }
 
@@ -2640,93 +2660,6 @@ async fn public_index(
         "/recipes",
     );
     Ok(public_page_with_search(&state, meta, &content, &search))
-}
-
-async fn public_ingredients(
-    State(state): State<RecipeService>,
-) -> Result<impl IntoResponse, ApiError> {
-    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT i.id, i.name, COALESCE(p.slug, p.id), r.title
-         FROM ingredients i
-         LEFT JOIN ingredient_occurrences o ON o.ingredient_id = i.id
-         LEFT JOIN recipes p ON p.current_revision_id = o.revision_id AND p.deleted = 0
-         LEFT JOIN recipe_revisions r ON r.id = p.current_revision_id
-         WHERE i.deleted = 0 AND i.redirect_to IS NULL
-         GROUP BY i.id, p.id, r.title
-         ORDER BY i.name COLLATE NOCASE, i.id, r.title COLLATE NOCASE, p.id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    let aliases: Vec<(String, String)> =
-        sqlx::query_as("SELECT ingredient_id, alias FROM ingredient_aliases ORDER BY alias")
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let mut aliases_by_id: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for (id, alias) in aliases {
-        aliases_by_id.entry(id).or_default().push(alias);
-    }
-    let mut items: std::collections::BTreeMap<String, (String, Vec<(String, String)>)> =
-        std::collections::BTreeMap::new();
-    for (id, name, recipe_id, title) in rows {
-        let item = items.entry(id).or_insert((name, Vec::new()));
-        if let (Some(recipe_id), Some(title)) = (recipe_id, title) {
-            item.1.push((recipe_id, title));
-        }
-    }
-    let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_by(|(left_id, (left_name, _)), (right_id, (right_name, _))| {
-        normalize(left_name)
-            .cmp(&normalize(right_name))
-            .then_with(|| left_id.cmp(right_id))
-    });
-    let entries = items
-        .iter_mut()
-        .map(|(id, (name, recipes))| {
-            recipes.sort_by(|(left_id, left_title), (right_id, right_title)| {
-                normalize(left_title)
-                    .cmp(&normalize(right_title))
-                    .then_with(|| left_id.cmp(right_id))
-            });
-            let count = recipes.len();
-            let links = recipes
-                .iter()
-                .map(|(id, title)| {
-                    format!(
-                        "<li><a href=\"/recipes/{}\">{}</a></li>",
-                        escape_html(id),
-                        escape_html(title)
-                    )
-                })
-                .collect::<String>();
-            format!(
-                "<article class=\"ingredient-card\" data-aliases=\"{}\"><h2>{}</h2><p class=\"usage-count\">{} {}</p>{}</article>",
-                escape_html(&serde_json::to_string(aliases_by_id.get(id).map(Vec::as_slice).unwrap_or(&[])).expect("serialize ingredient aliases")),
-                escape_html(name),
-                count,
-                if count == 1 { "recipe" } else { "recipes" },
-                if links.is_empty() {
-                    "<p class=\"quiet\">Not yet used in a recipe.</p>".to_owned()
-                } else {
-                    format!("<details class=\"ingredient-uses\"><summary>Browse recipes</summary><ul class=\"ingredient-recipes\">{links}</ul></details>")
-                }
-            )
-        })
-        .collect::<String>();
-    let content = if entries.is_empty() {
-        "<p class=\"empty-notice\">No ingredients yet.</p>"
-    } else {
-        &entries
-    };
-    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js?v={}\" defer></script>", asset_version(INGREDIENT_FILTER_JS));
-    let meta = seo::PageMeta::new(
-        "Ingredients",
-        "Every ingredient used in Rik’s Cookbook, with the recipes that use it.",
-        "/ingredients",
-    );
-    Ok(public_page(&state, meta, &content))
 }
 
 #[derive(Deserialize, Default)]

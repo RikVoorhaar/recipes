@@ -14,6 +14,7 @@ mod mcp;
 mod mcp_http;
 mod pdf;
 mod persistence;
+mod recipe_search;
 mod recipe_web;
 pub mod schema;
 mod seo;
@@ -210,6 +211,7 @@ fn app_router(
         .route("/assets/site.css", get(public_stylesheet))
         .route("/assets/recipe-sort.js", get(public_recipe_sort))
         .route("/assets/recipe-selection.js", get(public_recipe_selection))
+        .route("/assets/recipe-search.js", get(public_recipe_search))
         .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
@@ -2291,6 +2293,7 @@ const PUBLIC_CSS: &str = concat!(
 use ingredient_pages::{INGREDIENT_FILTER_JS, INGREDIENT_GRAPH_JS};
 const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
 const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
+const RECIPE_SEARCH_JS: &str = include_str!("../assets/recipe-search.js");
 
 fn asset_version(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -2331,6 +2334,16 @@ async fn public_recipe_sort() -> impl IntoResponse {
             "text/javascript; charset=utf-8",
         )],
         RECIPE_SORT_JS,
+    )
+}
+
+async fn public_recipe_search() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        RECIPE_SEARCH_JS,
     )
 }
 
@@ -2536,6 +2549,8 @@ impl Browse {
             || !self.q.is_empty()
     }
 
+    /// Whether `row` passes the filters. The search text is ranked separately
+    /// by `search_scores`.
     fn matches(&self, row: &PublicRow) -> bool {
         let tags: Vec<String> = serde_json::from_str::<Vec<String>>(&row.revision.tags)
             .unwrap_or_default()
@@ -2543,11 +2558,7 @@ impl Browse {
             .map(|tag| normalize(tag))
             .collect();
         let has = |tag: &str| tags.iter().any(|item| item == tag);
-        row.revision
-            .title
-            .to_lowercase()
-            .contains(&self.q.to_lowercase())
-            && self.dish.as_deref().is_none_or(has)
+        self.dish.as_deref().is_none_or(has)
             && self.tags.iter().all(|tag| has(tag))
             && (!self.quick || has("quick"))
             && self.category.as_ref().is_none_or(|category| {
@@ -2609,6 +2620,12 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     let revision_set = format!("{:x}", Sha256::digest(revision_ids.join("\0").as_bytes()));
     warm_pdfs(state.clone(), revision_set);
     let q = browse.q.as_str();
+    let scores = search_scores(state, &rows, q).await?;
+    let found = |row: &PublicRow| {
+        scores
+            .as_ref()
+            .is_none_or(|scores| scores.contains_key(&row.revision.id))
+    };
     let mut categories = std::collections::BTreeMap::new();
     for row in &rows {
         let tags: Vec<String> = serde_json::from_str(&row.revision.tags).map_err(internal_error)?;
@@ -2628,7 +2645,11 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         }
     }
     let total = rows.len();
-    let count = |candidate: &Browse| rows.iter().filter(|row| candidate.matches(row)).count();
+    let count = |candidate: &Browse| {
+        rows.iter()
+            .filter(|row| found(row) && candidate.matches(row))
+            .count()
+    };
     let mut filters = String::new();
     for (label, value) in DISH_TYPES {
         let mut next = browse.clone();
@@ -2669,10 +2690,17 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         }
         category_filters.push_str("</nav></div>");
     }
-    let cards = rows
+    let mut shown_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| found(row) && browse.matches(row))
+        .collect();
+    if let Some(scores) = &scores {
+        // Stable: equally good matches keep the chosen sort order.
+        shown_rows.sort_by_key(|row| scores[&row.revision.id]);
+    }
+    let cards = shown_rows
         .into_iter()
-        .filter(|row| browse.matches(row))
-        .map(|row| public_card(&row, &browse))
+        .map(|row| public_card(row, &browse))
         .collect::<Vec<_>>();
     let shown = cards.len();
     let cards = cards.concat();
@@ -2722,6 +2750,19 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         )
     };
     let hidden = browse.hidden_inputs();
+    // While searching, results are ranked by relevance and the chosen sort only
+    // breaks ties; the sort buttons come back when the search is cleared.
+    let sort = if scores.is_some() {
+        "<p class=\"sort-note\">Best match first</p>".to_owned()
+    } else {
+        format!(
+            "<form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form>",
+            if newest { "" } else { " is-active" },
+            !newest,
+            if newest { " is-active" } else { "" },
+            newest,
+        )
+    };
     let dish_label = browse.dish.as_deref().and_then(|dish| {
         DISH_TYPES
             .iter()
@@ -2772,18 +2813,14 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         &format!("Search {total} recipes"),
     );
     let content = format!(
-        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
-        escape_html(q),
-        if newest { "" } else { " is-active" },
-        !newest,
-        if newest { " is-active" } else { "" },
-        newest,
+        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2>{sort}</div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\" aria-live=\"polite\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
         if clear.is_empty() { String::new() } else { format!(" · {clear}") },
         asset_version(RECIPE_SORT_JS)
     );
     let content = format!(
-        "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script>",
-        asset_version(RECIPE_SELECTION_JS)
+        "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script><script src=\"/assets/recipe-search.js?v={}\" defer></script>",
+        asset_version(RECIPE_SELECTION_JS),
+        asset_version(RECIPE_SEARCH_JS)
     );
     // Search, filter and sort variants all share the canonical /recipes URL.
     let meta = seo::PageMeta::new(
@@ -3033,6 +3070,56 @@ fn html(body: String) -> Response {
         body,
     )
         .into_response()
+}
+
+/// Search scores by revision id for the recipes matching `q`, or `None` when
+/// there is no search.
+async fn search_scores(
+    state: &RecipeService,
+    rows: &[PublicRow],
+    q: &str,
+) -> Result<Option<HashMap<String, recipe_search::Score>>, ApiError> {
+    let query = recipe_search::words(q);
+    if query.is_empty() {
+        return Ok(None);
+    }
+    // Each ingredient occurrence contributes its wording, the canonical name
+    // and every alias.
+    let pairs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT o.revision_id, o.wording FROM ingredient_occurrences o JOIN recipes p ON p.current_revision_id=o.revision_id WHERE p.deleted=0
+         UNION SELECT o.revision_id, i.name FROM ingredient_occurrences o JOIN recipes p ON p.current_revision_id=o.revision_id JOIN ingredients i ON i.id=o.ingredient_id WHERE p.deleted=0
+         UNION SELECT o.revision_id, a.alias FROM ingredient_occurrences o JOIN recipes p ON p.current_revision_id=o.revision_id JOIN ingredient_aliases a ON a.ingredient_id=o.ingredient_id WHERE p.deleted=0",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut ingredients: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (revision, text) in &pairs {
+        ingredients.entry(revision).or_default().push(text);
+    }
+    let docs: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let revision = &row.revision;
+            let tags: Vec<String> = serde_json::from_str(&revision.tags).unwrap_or_default();
+            recipe_search::SearchDoc::new(
+                &revision.title,
+                ingredients
+                    .get(revision.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+                tags.iter().map(String::as_str),
+                &revision.body,
+            )
+        })
+        .collect();
+    let scores = rows
+        .iter()
+        .zip(recipe_search::rank(&query, &docs))
+        .filter_map(|(row, score)| Some((row.revision.id.clone(), score?)))
+        .collect();
+    Ok(Some(scores))
 }
 
 #[derive(FromRow)]

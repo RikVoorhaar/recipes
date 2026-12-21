@@ -1,5 +1,5 @@
 // Select recipes for a combined PDF export.
-const cards = [...document.querySelectorAll(".recipe-card")];
+let cards = [];
 const head = document.querySelector(".results-head");
 const controls = document.createElement("section");
 controls.className = "recipe-selection";
@@ -46,7 +46,16 @@ function update() {
   exportButton.disabled = selected.size === 0;
 }
 
-for (const card of cards) {
+// Live search replaces the cards; bind each new set. The selection is kept,
+// including recipes that are currently filtered out.
+function bindCards() {
+  cards = [...document.querySelectorAll(".recipe-card")];
+  for (const card of cards) bindCard(card);
+  document.querySelector(".recipe-grid").classList.toggle("recipe-selecting", active);
+  update();
+}
+
+function bindCard(card) {
   const link = card.querySelector(".card-link");
   link.dataset.recipeId = decodeURIComponent(new URL(link.href).pathname.split("/").pop());
   function select(event) {
@@ -63,6 +72,8 @@ for (const card of cards) {
     if (active && event.key === " ") select(event);
   });
 }
+bindCards();
+document.addEventListener("recipes:updated", bindCards);
 toggle.addEventListener("click", () => {
   active = !active;
   selected.clear();

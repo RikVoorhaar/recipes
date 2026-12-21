@@ -63,6 +63,8 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
     database::migrate(&pool).await.unwrap();
     sqlx::query("INSERT INTO ingredients(id,name,normalized_name) VALUES('ing_salt','salt','salt'),('ing_pepper','pepper','pepper')")
         .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO ingredient_categories VALUES('ing_salt','spices'),('ing_pepper','spices'),('ing_pepper','vegetables')")
+        .execute(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO recipes(id,current_revision_id,deleted) VALUES('rcp_1234567890','rev',1)",
     )
@@ -99,6 +101,12 @@ async fn cli_roundtrip_and_failed_import_leave_target_untouched() {
         String::from_utf8_lossy(&out.stderr)
     );
     let before = book_archive::read_tree(&tree).unwrap().1;
+    let registry = String::from_utf8(before["ingredients.yaml"].clone()).unwrap();
+    // Categories are listed per ingredient in display order.
+    assert!(
+        registry.contains("categories:\n  - vegetables\n  - spices"),
+        "{registry}"
+    );
     std::fs::create_dir(tree.join(".git")).unwrap();
     std::fs::write(tree.join(".git/config"), b"git-metadata").unwrap();
     std::fs::write(tree.join("unrelated.txt"), b"keep").unwrap();

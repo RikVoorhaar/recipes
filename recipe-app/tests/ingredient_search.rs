@@ -196,8 +196,10 @@ async fn ingredient_index_includes_escaped_aliases_for_live_filtering() {
 
     let page = app.get("/ingredients").await.text().await.unwrap();
     assert!(page.contains("id=\"ingredient-filter\""));
-    assert!(page.contains("data-aliases=\"[&quot;Love \\&quot;Apple\\&quot;&quot;]\""));
-    assert!(page.contains("<h2>tomato</h2>"));
+    assert!(
+        page.contains("data-names=\"[&quot;tomato&quot;,&quot;Love \\&quot;Apple\\&quot;&quot;]\"")
+    );
+    assert!(page.contains(&format!("<h2 id=\"ing-{id}-title\">tomato</h2>")));
     assert!(page.contains("src=\"/assets/ingredient-filter.js?v="));
     let script = app.get("/assets/ingredient-filter.js").await;
     assert_eq!(script.status(), 200);

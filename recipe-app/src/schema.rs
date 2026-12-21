@@ -36,6 +36,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    ingredient_categories (ingredient_id, category) {
+        ingredient_id -> Text,
+        category -> Text,
+    }
+}
+
+diesel::table! {
     ingredient_history (id) {
         id -> Integer,
         ingredient_id -> Text,
@@ -128,6 +135,7 @@ diesel::table! {
 
 diesel::joinable!(draft_cover_candidates -> recipe_drafts (draft_id));
 diesel::joinable!(ingredient_aliases -> ingredients (ingredient_id));
+diesel::joinable!(ingredient_categories -> ingredients (ingredient_id));
 diesel::joinable!(ingredient_occurrences -> ingredients (ingredient_id));
 diesel::joinable!(ingredient_occurrences -> recipe_revisions (revision_id));
 diesel::joinable!(ingredient_resolution_provenance -> ingredients (ingredient_id));
@@ -139,6 +147,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     app_metadata,
     draft_cover_candidates,
     ingredient_aliases,
+    ingredient_categories,
     ingredient_history,
     ingredient_occurrences,
     ingredient_resolution_provenance,

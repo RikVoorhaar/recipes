@@ -7,6 +7,8 @@ mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
 mod diesel_recipes;
+mod ingredient_categories;
+mod ingredient_pages;
 mod key_numbers;
 mod mcp;
 mod mcp_http;
@@ -198,7 +200,11 @@ fn app_router(
             "/recipes.pdf",
             get(public_collection_pdf).post(public_selected_pdf),
         )
-        .route("/ingredients", get(public_ingredients))
+        .route("/ingredients", get(ingredient_pages::public_ingredients))
+        .route(
+            "/ingredients/graph",
+            get(ingredient_pages::public_ingredient_graph),
+        )
         .route("/sitemap.xml", get(seo::sitemap))
         .route("/robots.txt", get(seo::robots))
         .route("/assets/site.css", get(public_stylesheet))
@@ -207,6 +213,10 @@ fn app_router(
         .route(
             "/assets/ingredient-filter.js",
             get(public_ingredient_filter),
+        )
+        .route(
+            "/assets/ingredient-graph.js",
+            get(public_ingredient_graph_js),
         )
         .route("/assets/Lora.ttf", get(public_font))
         .route("/assets/BricolageGrotesque.woff2", get(public_display_font))
@@ -2116,6 +2126,7 @@ async fn validate_recipe(
 ) -> Result<serde_json::Value, ApiError> {
     let mut warnings = state.parse_body(&request.body)?;
     warnings.extend(countable_weight_warnings(state, &request.body).await?);
+    warnings.extend(uncategorized_warnings(state, &request.body).await?);
     let write = RecipeWrite {
         slug: request.slug.clone(),
         title: request.title.clone(),
@@ -2277,7 +2288,7 @@ const PUBLIC_CSS: &str = concat!(
     "\n",
     include_str!("../assets/recipe-detail.css")
 );
-const INGREDIENT_FILTER_JS: &str = include_str!("../assets/ingredient-filter.js");
+use ingredient_pages::{INGREDIENT_FILTER_JS, INGREDIENT_GRAPH_JS};
 const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
 const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
 
@@ -2290,6 +2301,16 @@ async fn public_stylesheet() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
         PUBLIC_CSS,
+    )
+}
+
+async fn public_ingredient_graph_js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        INGREDIENT_GRAPH_JS,
     )
 }
 
@@ -2771,93 +2792,6 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         "/recipes",
     );
     Ok(public_page_with_search(state, meta, &content, &search))
-}
-
-async fn public_ingredients(
-    State(state): State<RecipeService>,
-) -> Result<impl IntoResponse, ApiError> {
-    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT i.id, i.name, COALESCE(p.slug, p.id), r.title
-         FROM ingredients i
-         LEFT JOIN ingredient_occurrences o ON o.ingredient_id = i.id
-         LEFT JOIN recipes p ON p.current_revision_id = o.revision_id AND p.deleted = 0
-         LEFT JOIN recipe_revisions r ON r.id = p.current_revision_id
-         WHERE i.deleted = 0 AND i.redirect_to IS NULL
-         GROUP BY i.id, p.id, r.title
-         ORDER BY i.name COLLATE NOCASE, i.id, r.title COLLATE NOCASE, p.id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    let aliases: Vec<(String, String)> =
-        sqlx::query_as("SELECT ingredient_id, alias FROM ingredient_aliases ORDER BY alias")
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let mut aliases_by_id: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for (id, alias) in aliases {
-        aliases_by_id.entry(id).or_default().push(alias);
-    }
-    let mut items: std::collections::BTreeMap<String, (String, Vec<(String, String)>)> =
-        std::collections::BTreeMap::new();
-    for (id, name, recipe_id, title) in rows {
-        let item = items.entry(id).or_insert((name, Vec::new()));
-        if let (Some(recipe_id), Some(title)) = (recipe_id, title) {
-            item.1.push((recipe_id, title));
-        }
-    }
-    let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_by(|(left_id, (left_name, _)), (right_id, (right_name, _))| {
-        normalize(left_name)
-            .cmp(&normalize(right_name))
-            .then_with(|| left_id.cmp(right_id))
-    });
-    let entries = items
-        .iter_mut()
-        .map(|(id, (name, recipes))| {
-            recipes.sort_by(|(left_id, left_title), (right_id, right_title)| {
-                normalize(left_title)
-                    .cmp(&normalize(right_title))
-                    .then_with(|| left_id.cmp(right_id))
-            });
-            let count = recipes.len();
-            let links = recipes
-                .iter()
-                .map(|(id, title)| {
-                    format!(
-                        "<li><a href=\"/recipes/{}\">{}</a></li>",
-                        escape_html(id),
-                        escape_html(title)
-                    )
-                })
-                .collect::<String>();
-            format!(
-                "<article class=\"ingredient-card\" data-aliases=\"{}\"><h2>{}</h2><p class=\"usage-count\">{} {}</p>{}</article>",
-                escape_html(&serde_json::to_string(aliases_by_id.get(id).map(Vec::as_slice).unwrap_or(&[])).expect("serialize ingredient aliases")),
-                escape_html(name),
-                count,
-                if count == 1 { "recipe" } else { "recipes" },
-                if links.is_empty() {
-                    "<p class=\"quiet\">Not yet used in a recipe.</p>".to_owned()
-                } else {
-                    format!("<details class=\"ingredient-uses\"><summary>Browse recipes</summary><ul class=\"ingredient-recipes\">{links}</ul></details>")
-                }
-            )
-        })
-        .collect::<String>();
-    let content = if entries.is_empty() {
-        "<p class=\"empty-notice\">No ingredients yet.</p>"
-    } else {
-        &entries
-    };
-    let content = format!("<h1 class=\"collection-title\">Ingredients</h1><section class=\"browse-panel\" aria-label=\"Filter ingredients\"><label for=\"ingredient-filter\">Filter ingredients</label> <input id=\"ingredient-filter\" type=\"search\" placeholder=\"Name or alias\" autocomplete=\"off\"></section><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><section class=\"ingredient-grid\" aria-label=\"Ingredients\">{content}</section><script src=\"/assets/ingredient-filter.js?v={}\" defer></script>", asset_version(INGREDIENT_FILTER_JS));
-    let meta = seo::PageMeta::new(
-        "Ingredients",
-        "Every ingredient used in Rik’s Cookbook, with the recipes that use it.",
-        "/ingredients",
-    );
-    Ok(public_page(&state, meta, &content))
 }
 
 async fn public_tag(
@@ -3760,6 +3694,8 @@ struct IngredientSummary {
     countable: bool,
     usage_count: i64,
     #[sqlx(skip)]
+    categories: Vec<String>,
+    #[sqlx(skip)]
     aliases: Vec<String>,
     #[sqlx(skip)]
     redirected_names: Vec<String>,
@@ -3827,6 +3763,46 @@ fn weight_only_wordings(recipe: &cooklang::Recipe) -> Vec<String> {
         .map(|ingredient| ingredient.name.clone())
         .filter(|name| seen.insert(normalize(name)))
         .collect()
+}
+
+/// Warnings for ingredients that have no category yet, so they would land in
+/// "Uncategorized" on the ingredients page.
+async fn uncategorized_warnings(
+    state: &RecipeService,
+    body: &str,
+) -> Result<Vec<String>, ApiError> {
+    let Some(recipe) = state.parser.parse(body).into_output() else {
+        return Ok(Vec::new());
+    };
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+    for ingredient in &recipe.ingredients {
+        let normalized = normalize(&ingredient.name);
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let name = &ingredient.name;
+        match resolve_ingredient_id(&state.pool, &normalized).await? {
+            Some(id) => {
+                let has_category: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM ingredient_categories WHERE ingredient_id = ?)",
+                )
+                .bind(&id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(internal_error)?;
+                if !has_category {
+                    warnings.push(format!(
+                        "{name} has no category; set one with set_ingredient_categories (id {id})"
+                    ));
+                }
+            }
+            None => warnings.push(format!(
+                "{name} is a new ingredient; after publishing, give it a category with set_ingredient_categories"
+            )),
+        }
+    }
+    Ok(warnings)
 }
 
 /// Warnings for countable ingredients given by weight only.
@@ -4022,8 +3998,10 @@ async fn list_ingredients(
     for (id, alias) in aliases {
         by_id.entry(id).or_default().push(alias);
     }
+    let mut categories = ingredient_categories_by_id(&s.pool).await?;
     for row in &mut rows {
         row.aliases = by_id.remove(&row.id).unwrap_or_default();
+        row.categories = categories.remove(&row.id).unwrap_or_default();
     }
     let redirects: Vec<(String, String)> = sqlx::query_as(
         "SELECT redirect_to, name FROM ingredients WHERE redirect_to IS NOT NULL ORDER BY name COLLATE NOCASE",
@@ -4071,9 +4049,56 @@ async fn get_ingredient(s: &RecipeService, id: &str) -> Result<serde_json::Value
         .bind(id).fetch_optional(&s.pool).await.map_err(internal_error)?.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
     let aliases: Vec<String> = sqlx::query_scalar("SELECT alias FROM ingredient_aliases WHERE ingredient_id = ? ORDER BY alias COLLATE NOCASE").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
     let recipes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT p.id FROM ingredient_occurrences o JOIN recipe_revisions r ON r.id=o.revision_id JOIN recipes p ON p.current_revision_id=r.id WHERE o.ingredient_id=? AND p.deleted=0 ORDER BY p.id").bind(id).fetch_all(&s.pool).await.map_err(internal_error)?;
+    let categories = ingredient_categories_by_id(&s.pool)
+        .await?
+        .remove(id)
+        .unwrap_or_default();
     Ok(
-        serde_json::json!({"id":row.id,"name":row.name,"countable":row.countable,"usage_count":row.usage_count,"aliases":aliases,"recipe_ids":recipes}),
+        serde_json::json!({"id":row.id,"name":row.name,"countable":row.countable,"categories":categories,"usage_count":row.usage_count,"aliases":aliases,"recipe_ids":recipes}),
     )
+}
+
+/// Category keys per ingredient ID, in `CATEGORIES` display order.
+async fn ingredient_categories_by_id(
+    pool: &SqlitePool,
+) -> Result<HashMap<String, Vec<String>>, ApiError> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT ingredient_id, category FROM ingredient_categories")
+            .fetch_all(pool)
+            .await
+            .map_err(internal_error)?;
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, category) in rows {
+        by_id.entry(id).or_default().push(category);
+    }
+    for categories in by_id.values_mut() {
+        categories.sort_by_key(|key| ingredient_categories::position(key));
+    }
+    Ok(by_id)
+}
+
+/// Checks category keys against the fixed list and puts them in display order.
+fn normalize_categories(categories: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut keys = Vec::new();
+    for category in categories {
+        let key = category.trim().to_lowercase();
+        if ingredient_categories::find(&key).is_none() {
+            let known = ingredient_categories::CATEGORIES
+                .iter()
+                .map(|category| category.key)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ApiError::new(
+                "invalid_request",
+                format!("unknown category `{category}`; use one of: {known}"),
+            ));
+        }
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.sort_by_key(|key| ingredient_categories::position(key));
+    Ok(keys)
 }
 
 #[derive(Deserialize)]
@@ -4146,6 +4171,57 @@ async fn set_ingredient_countable(
     }
     persistence::set_ingredient_countable(&s.pool, id.to_owned(), countable, caller.label.clone())
         .await
+}
+
+async fn set_ingredient_categories(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    id: &str,
+    categories: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let categories = normalize_categories(categories)?;
+    if database::is_memory(&s.pool) {
+        // In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+        let mut tx = s
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(internal_error)?;
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+        let name = name.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+        sqlx::query("DELETE FROM ingredient_categories WHERE ingredient_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        for category in &categories {
+            sqlx::query(
+                "INSERT INTO ingredient_categories (ingredient_id, category) VALUES (?, ?)",
+            )
+            .bind(id)
+            .bind(category)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        }
+        let details = serde_json::json!({"categories": categories}).to_string();
+        history(&mut tx, id, "categories", &name, &details, &caller.label).await?;
+        tx.commit().await.map_err(internal_error)?;
+        return Ok(categories);
+    }
+    persistence::set_ingredient_categories(
+        &s.pool,
+        id.to_owned(),
+        categories.clone(),
+        caller.label.clone(),
+    )
+    .await?;
+    Ok(categories)
 }
 
 async fn add_alias(
@@ -5151,6 +5227,19 @@ async fn in_memory_merge_ingredient(
     .execute(&mut *tx)
     .await
     .map_err(internal_error)?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO ingredient_categories (ingredient_id, category) SELECT ?, category FROM ingredient_categories WHERE ingredient_id=?",
+    )
+    .bind(&target)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query("DELETE FROM ingredient_categories WHERE ingredient_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
     sqlx::query("UPDATE ingredients SET deleted=1, redirect_to=? WHERE id=?")
         .bind(&target)
         .bind(id)

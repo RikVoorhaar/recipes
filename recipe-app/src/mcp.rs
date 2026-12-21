@@ -8,9 +8,10 @@ use crate::{
     generate_draft_cover, generate_recipe_cover, get_draft, get_draft_cover, get_ingredient,
     get_recipe, get_revision, list_drafts, list_ingredients, list_recipes, list_revisions,
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
-    search_recipes, set_ingredient_countable, validate_recipe, AliasBody, ApiError, AttachImage,
-    CallerIdentity, DraftWrite, GenerateDraftCover, GenerateRecipeCover, IngredientQuery,
-    MergeBody, NameBody, RecipeService, SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
+    search_recipes, set_ingredient_categories, set_ingredient_countable, validate_recipe,
+    AliasBody, ApiError, AttachImage, CallerIdentity, DraftWrite, GenerateDraftCover,
+    GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService, SearchQuery,
+    GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
 
 // Keep the wire name, description, and required fields together. The enum makes
@@ -57,7 +58,8 @@ define_tools! {
     RemoveIngredientAlias => ("remove_ingredient_alias", "Remove an ingredient alias.", "id,alias"),
     RenameIngredient => ("rename_ingredient", "Rename a canonical ingredient.", "id,name"),
     SetIngredientCountable => ("set_ingredient_countable", "Mark whether an ingredient is countable (bought and counted in pieces, such as onion, carrot, egg or garlic clove; not sugar or flour). Validation warns when a countable ingredient is given by weight only, without a natural-unit note.", "id,countable"),
-    MergeIngredients => ("merge_ingredients", "Merge this ingredient into a survivor.", "id,survivor"),
+    SetIngredientCategories => ("set_ingredient_categories", "Replace an ingredient's categories, which group it on the public ingredients page. Give one or more category keys (usually one); an empty list removes them. Validation warns about ingredients without a category.", "id,categories"),
+    MergeIngredients => ("merge_ingredients", "Merge this ingredient into a survivor. The survivor keeps the categories of both.", "id,survivor"),
     ListTags => ("list_tags", "List tags with recipe counts.", ""),
     ValidateRecipe => ("validate_recipe", "Dry-run Cooklang validation and print-fit check without saving.", "title,servings,body"),
     GetGuidelines => ("get_guidelines", "Get recipe-writing guidelines. Read before drafting. Workflow: read guidelines, save a draft, read it back and validate, then explicitly publish.", ""),
@@ -84,7 +86,8 @@ impl Tool {
             | DetachImage
             | AddIngredientAlias
             | RemoveIngredientAlias
-            | SetIngredientCountable => (false, false, true, false),
+            | SetIngredientCountable
+            | SetIngredientCategories => (false, false, true, false),
         };
         json!({
             "readOnlyHint": read_only,
@@ -152,7 +155,12 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "alias":{"type":"string"},
         "name":{"type":"string"},
         "survivor":{"type":"string"},
-        "countable":{"type":"boolean","description":"Whether the ingredient is bought and counted in pieces."}
+        "countable":{"type":"boolean","description":"Whether the ingredient is bought and counted in pieces."},
+        "categories":{
+            "type":"array",
+            "items":{"type":"string","enum":crate::ingredient_categories::CATEGORIES.iter().map(|category| category.key).collect::<Vec<_>>()},
+            "description":format!("Category keys: {}.", crate::ingredient_categories::describe())
+        }
     });
     let search_filters = json!({
         "q":{"type":"string","description":"Substring search across title, description, notes and body."},
@@ -247,6 +255,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         | Tool::RemoveIngredientAlias
         | Tool::RenameIngredient
         | Tool::SetIngredientCountable
+        | Tool::SetIngredientCategories
         | Tool::MergeIngredients
         | Tool::ListTags
         | Tool::GetGuidelines => json!({
@@ -537,6 +546,22 @@ async fn invoke(
                 .await
                 .map_err(service_error)?;
             Ok(String::new())
+        }
+        Tool::SetIngredientCategories => {
+            let categories = args
+                .get("categories")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| "categories must be an array of strings".to_owned())?;
+            let categories = set_ingredient_categories(service, caller, id()?, &categories)
+                .await
+                .map_err(service_error)?;
+            Ok(json!({"categories": categories}).to_string())
         }
         Tool::MergeIngredients => {
             merge_ingredient(
@@ -922,7 +947,7 @@ mod tests {
 
         let listed = rpc(&service, &owner, "tools/list", json!({})).await;
         let catalog = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(catalog.len(), 26);
+        assert_eq!(catalog.len(), 27);
         let mut names = std::collections::HashSet::new();
         for (entry, tool) in catalog.iter().zip(Tool::ALL) {
             let name = entry["name"].as_str().unwrap();

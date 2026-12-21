@@ -104,9 +104,26 @@ struct Count {
     count: i64,
 }
 
+#[derive(QueryableByName)]
+struct CategoryRow {
+    #[diesel(sql_type = Text)]
+    ingredient_id: String,
+    #[diesel(sql_type = Text)]
+    category: String,
+}
+
+#[derive(Serialize)]
+struct IngredientEntry {
+    #[serde(flatten)]
+    row: Ingredient,
+    // Omitted when empty, so backups without categories stay unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    categories: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct Registry {
-    ingredients: Vec<Ingredient>,
+    ingredients: Vec<IngredientEntry>,
     aliases: Vec<Alias>,
 }
 
@@ -245,6 +262,27 @@ fn capture_rows(
                 .entry(alias.normalized_alias.clone())
                 .or_insert_with(|| alias.ingredient_id.clone());
         }
+        let category_rows: Vec<CategoryRow> = diesel::sql_query(
+            "SELECT ingredient_id,category FROM ingredient_categories ORDER BY ingredient_id,category",
+        )
+        .load(conn)?;
+        let mut categories: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in category_rows {
+            categories
+                .entry(row.ingredient_id)
+                .or_default()
+                .push(row.category);
+        }
+        for keys in categories.values_mut() {
+            keys.sort_by_key(|key| crate::ingredient_categories::position(key));
+        }
+        let ingredients: Vec<IngredientEntry> = ingredients
+            .into_iter()
+            .map(|row| IngredientEntry {
+                categories: categories.remove(&row.id).unwrap_or_default(),
+                row,
+            })
+            .collect();
         let mut files = BTreeMap::new();
         let ingredient_count = ingredients.len();
         insert(

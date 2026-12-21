@@ -178,7 +178,7 @@ pub(crate) async fn sitemap(State(state): State<RecipeService>) -> Result<Respon
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
-    for path in ["/recipes", "/ingredients"] {
+    for path in ["/recipes", "/ingredients", "/ingredients/graph"] {
         xml.push_str(&format!(
             "<url><loc>{}</loc></url>\n",
             escape_html(&state.absolute_url(path))

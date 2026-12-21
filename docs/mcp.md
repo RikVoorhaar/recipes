@@ -89,6 +89,28 @@ whose first use is a weight with no natural-unit note. A note such as
 note appears in the ingredient list next to the amount, like the optional
 marker. Because notes are fixed text, they do not scale with the serving count.
 
+## Ingredient categories
+
+Each canonical ingredient can belong to one or more categories from a fixed
+list, which group it on the public `/ingredients` page; ingredients without one
+appear under Uncategorized. The keys are `vegetables`, `fruit`, `herbs`,
+`spices`, `meat-fish`, `dairy-eggs`, `grains`, `legumes`, `nuts-seeds`,
+`baking`, `oils-vinegars`, `sauces` and `liquids`. The tool schema lists them
+with a short description of each; the list lives in
+`recipe-app/src/ingredient_categories.rs`.
+
+`list_ingredients` and `get_ingredient` report `categories` in display order.
+`set_ingredient_categories` (`id`, `categories`) replaces the whole set and
+returns it; unknown keys are an `invalid_request` error, duplicates are
+dropped, and an empty list clears the set. The change is recorded in ingredient
+history and is idempotent. Merging gives the survivor the union of both sets.
+Categories are part of the readable-book export (a `categories` list on each
+ingredient in `ingredients.yaml`, omitted when empty) and import.
+
+`validate_recipe` warns (never an error) about each ingredient that has no
+category, and about each new ingredient, which can only be categorized after
+publishing.
+
 Annotations are advisory, not a security boundary or a promise that a client
 will skip confirmation. Authentication, draft ownership and revision checks
 remain the controls. Perplexity's actual use of hints is unverified.

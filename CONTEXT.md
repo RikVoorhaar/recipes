@@ -26,6 +26,13 @@ An ingredient bought and counted in pieces, such as onion, egg or garlic clove,
 as opposed to sugar or flour. A recipe gives a countable ingredient's piece
 count alongside its weight, for example "300 g (about 2 onions)".
 
+**Defining category**:
+A browsing-level grouping of a main dish's defining ingredient variants, such
+as Chicken for chicken breast and chicken thigh. Set per recipe in
+`defining_ingredients`.
+_Avoid_: Ingredient category, which means the pantry grouping below.
+
 **Ingredient category**:
-A browsing-level grouping of ingredient variants, such as Chicken for chicken
-breast and chicken thigh.
+One of a fixed list of pantry groups, such as Vegetables, Dairy & eggs or
+Baking, that sorts ingredients on the ingredients page. Set per ingredient; an
+ingredient usually has one and may have several.

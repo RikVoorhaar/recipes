@@ -2,9 +2,9 @@
 use diesel::prelude::*;
 
 use crate::schema::{
-    api_tokens, app_metadata, draft_cover_candidates, ingredient_aliases, ingredient_history,
-    ingredient_occurrences, ingredient_resolution_provenance, ingredients, private_image_refs,
-    recipe_drafts, recipe_revisions, recipes,
+    api_tokens, app_metadata, draft_cover_candidates, ingredient_aliases, ingredient_categories,
+    ingredient_history, ingredient_occurrences, ingredient_resolution_provenance, ingredients,
+    private_image_refs, recipe_drafts, recipe_revisions, recipes,
 };
 use crate::{database, internal_error, new_id, now, ApiError, RecipeWrite};
 
@@ -773,6 +773,47 @@ pub(crate) async fn set_ingredient_countable(
     .await
 }
 
+pub(crate) async fn set_ingredient_categories(
+    pool: &sqlx::SqlitePool,
+    ingredient_id: String,
+    categories: Vec<String>,
+    author: String,
+) -> Result<(), ApiError> {
+    database::diesel_call(pool, move |conn| {
+        conn.immediate_transaction(|conn| {
+            let name = ingredients::table
+                .filter(ingredients::id.eq(&ingredient_id))
+                .filter(ingredients::deleted.eq(0))
+                .select(ingredients::name)
+                .first::<String>(conn)
+                .optional()?
+                .ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+            diesel::delete(
+                ingredient_categories::table
+                    .filter(ingredient_categories::ingredient_id.eq(&ingredient_id)),
+            )
+            .execute(conn)?;
+            for category in &categories {
+                diesel::insert_into(ingredient_categories::table)
+                    .values((
+                        ingredient_categories::ingredient_id.eq(&ingredient_id),
+                        ingredient_categories::category.eq(category),
+                    ))
+                    .execute(conn)?;
+            }
+            write_history(
+                conn,
+                &ingredient_id,
+                "categories",
+                &name,
+                &serde_json::json!({"categories": categories}).to_string(),
+                &author,
+            )
+        })
+    })
+    .await
+}
+
 pub(crate) async fn merge_ingredient(
     pool: &sqlx::SqlitePool,
     source_id: String,
@@ -839,6 +880,24 @@ pub(crate) async fn merge_ingredient(
                     .filter(ingredient_resolution_provenance::ingredient_id.eq(&source_id)),
             )
             .set(ingredient_resolution_provenance::ingredient_id.eq(&target))
+            .execute(conn)?;
+            // The survivor keeps the union of both ingredients' categories.
+            let source_categories = ingredient_categories::table
+                .filter(ingredient_categories::ingredient_id.eq(&source_id))
+                .select(ingredient_categories::category)
+                .load::<String>(conn)?;
+            for category in &source_categories {
+                diesel::insert_or_ignore_into(ingredient_categories::table)
+                    .values((
+                        ingredient_categories::ingredient_id.eq(&target),
+                        ingredient_categories::category.eq(category),
+                    ))
+                    .execute(conn)?;
+            }
+            diesel::delete(
+                ingredient_categories::table
+                    .filter(ingredient_categories::ingredient_id.eq(&source_id)),
+            )
             .execute(conn)?;
             diesel::update(ingredients::table.filter(ingredients::id.eq(&source_id)))
                 .set((

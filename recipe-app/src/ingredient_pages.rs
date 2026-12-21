@@ -85,11 +85,9 @@ impl Catalogue {
             }
         }
         let mut ingredients: Vec<Ingredient> = by_id.into_values().collect();
-        ingredients.sort_by(|a, b| normalize(&a.name).cmp(&normalize(&b.name)));
+        ingredients.sort_by_key(|a| normalize(&a.name));
         for ingredient in &mut ingredients {
-            ingredient
-                .recipes
-                .sort_by(|a, b| normalize(&a.1).cmp(&normalize(&b.1)));
+            ingredient.recipes.sort_by_key(|a| normalize(&a.1));
         }
         let mut by_recipe: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (index, ingredient) in ingredients.iter().enumerate() {

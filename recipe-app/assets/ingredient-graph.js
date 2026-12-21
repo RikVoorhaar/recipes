@@ -8,12 +8,16 @@ const minSharedOutput = document.querySelector('output[for="graph-min-shared"]')
 const hideCommon = document.querySelector("#graph-hide-common");
 const NS = "http://www.w3.org/2000/svg";
 
-const COLORS = {
-  vegetables: "#3f8f4e", fruit: "#e6a23c", herbs: "#8cbf4a", spices: "#c4572e",
-  "meat-fish": "#a8324a", "dairy-eggs": "#6aa5d8", grains: "#b08a55", legumes: "#8a6bbf",
-  "nuts-seeds": "#7a5230", baking: "#e58fb0", "oils-vinegars": "#c9b037", sauces: "#2f7f86",
-  liquids: "#4b6cb7", uncategorized: "#9aa5a2",
-};
+// Category colours come from the --color-cat-* tokens in site.css.
+const rootStyle = getComputedStyle(document.documentElement);
+const colors = new Map();
+function colorOf(category) {
+  if (!colors.has(category)) {
+    const value = rootStyle.getPropertyValue(`--color-cat-${category}`).trim();
+    colors.set(category, value || rootStyle.getPropertyValue("--color-cat-uncategorized").trim());
+  }
+  return colors.get(category);
+}
 // "Everyday staples": ingredients used in at least a fifth of all recipes.
 const COMMON_SHARE = 0.2;
 
@@ -79,7 +83,7 @@ function rebuild() {
     g.setAttribute("aria-label", `${node.name}, ${node.uses} recipes`);
     const circle = document.createElementNS(NS, "circle");
     circle.setAttribute("r", radius(node));
-    circle.setAttribute("fill", COLORS[node.category] || COLORS.uncategorized);
+    circle.setAttribute("fill", colorOf(node.category));
     const label = document.createElementNS(NS, "text");
     label.textContent = node.name;
     label.setAttribute("dy", String(-radius(node) - 3));
@@ -105,7 +109,7 @@ function buildLegend() {
     button.type = "button";
     button.className = "legend-item";
     button.setAttribute("aria-pressed", String(legendFocus === category.key));
-    button.innerHTML = `<span class="swatch" style="background:${COLORS[category.key]}"></span>`;
+    button.innerHTML = `<span class="swatch" style="background:${colorOf(category.key)}"></span>`;
     button.append(category.label);
     button.addEventListener("click", () => {
       legendFocus = legendFocus === category.key ? null : category.key;
@@ -217,7 +221,7 @@ function show(node) {
   }
   const category = data.categories.find((c) => c.key === node.category)?.label ?? "";
   const with_ = neighbours.get(node).slice(0, 8)
-    .map(([other, shared]) => `<li><button type="button" data-node="${other.index}"><span class="swatch" style="background:${COLORS[other.category]}"></span>${escapeHtml(other.name)}</button> <span class="quiet">${shared}</span></li>`).join("");
+    .map(([other, shared]) => `<li><button type="button" data-node="${other.index}"><span class="swatch" style="background:${colorOf(other.category)}"></span>${escapeHtml(other.name)}</button> <span class="quiet">${shared}</span></li>`).join("");
   const recipes = node.recipes.map(([slug, title]) => `<li><a href="/recipes/${encodeURIComponent(slug)}">${escapeHtml(title)}</a></li>`).join("");
   info.innerHTML = `<h2>${escapeHtml(node.name)}</h2><p class="quiet">${escapeHtml(category)} · ${node.uses} recipe${node.uses === 1 ? "" : "s"}</p>${with_ ? `<h3>Shares recipes with</h3><ul class="graph-neighbours">${with_}</ul>` : ""}<h3>Recipes</h3><ul class="ingredient-recipes">${recipes}</ul>`;
   for (const button of info.querySelectorAll("[data-node]")) {

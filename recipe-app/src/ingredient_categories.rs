@@ -79,3 +79,20 @@ pub(crate) const CATEGORIES: &[Category] = &[
 pub(crate) fn find(key: &str) -> Option<&'static Category> {
     CATEGORIES.iter().find(|category| category.key == key)
 }
+
+/// Display position of a category key; unknown keys sort last.
+pub(crate) fn position(key: &str) -> usize {
+    CATEGORIES
+        .iter()
+        .position(|category| category.key == key)
+        .unwrap_or(CATEGORIES.len())
+}
+
+/// One line per category for tool descriptions and guidelines.
+pub(crate) fn describe() -> String {
+    CATEGORIES
+        .iter()
+        .map(|category| format!("{} ({})", category.key, category.hint))
+        .collect::<Vec<_>>()
+        .join("; ")
+}

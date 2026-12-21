@@ -1517,28 +1517,21 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(directory
         .contains("class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>"));
     assert!(directory.contains("<h1 class=\"collection-title\">Ingredients</h1>"));
-    let chicken = directory
-        .split("<h2>chicken</h2>")
-        .nth(1)
-        .unwrap()
-        .split("</article>")
-        .next()
-        .unwrap();
-    assert!(directory.contains("<h2>chicken</h2>"));
-    let headings = directory
-        .split("<h2>")
-        .skip(1)
-        .map(|section| section.split("</h2>").next().unwrap())
-        .collect::<Vec<_>>();
+    // One detail panel per ingredient, in name order.
     assert_eq!(
-        headings,
+        ingredient_panels(&directory)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
         ["bread", "chicken", "chickens", "onion", "pepper"]
     );
+    let chicken = ingredient_panel(&directory, "chicken").unwrap();
+    // Nothing is categorized yet, so everything sits in one card.
+    assert!(directory.contains("id=\"cat-uncategorized\""));
     assert!(chicken.contains("3 recipes"));
     assert!(chicken.contains(&format!("/recipes/{soup_slug}")));
     assert!(chicken.contains(&format!("/recipes/{second_slug}")));
     assert!(!chicken.contains(&format!("/recipes/{unrelated_slug}")));
-    assert!(directory.contains("<h2>onion</h2>"));
     let linked_id = chicken
         .split("href=\"/recipes/")
         .nth(1)
@@ -1577,15 +1570,9 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     .await;
     assert_ne!(merged["isError"], true);
     let directory = app.get("/ingredients").await.text().await.unwrap();
-    let chicken = directory
-        .split("<h2>chicken</h2>")
-        .nth(1)
-        .unwrap()
-        .split("</article>")
-        .next()
-        .unwrap();
+    let chicken = ingredient_panel(&directory, "chicken").unwrap();
     assert!(chicken.contains("4 recipes"));
-    assert!(!directory.contains("<h2>chickens</h2>"));
+    assert!(ingredient_panel(&directory, "chickens").is_none());
     assert!(directory.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!directory.contains("<script>alert(1)</script>"));
 
@@ -1624,13 +1611,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     )
     .await;
     let directory = app.get("/ingredients").await.text().await.unwrap();
-    let chicken = directory
-        .split("<h2>chicken</h2>")
-        .nth(1)
-        .unwrap()
-        .split("</article>")
-        .next()
-        .unwrap();
+    let chicken = ingredient_panel(&directory, "chicken").unwrap();
     assert!(chicken.contains("3 recipes"));
     assert!(!chicken.contains(&format!("/recipes/{soup_slug}")));
 
@@ -1647,13 +1628,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     .await;
     assert_eq!(deleted["deleted"], true);
     let directory = app.get("/ingredients").await.text().await.unwrap();
-    let chicken = directory
-        .split("<h2>chicken</h2>")
-        .nth(1)
-        .unwrap()
-        .split("</article>")
-        .next()
-        .unwrap();
+    let chicken = ingredient_panel(&directory, "chicken").unwrap();
     assert!(chicken.contains("2 recipes"));
     assert!(!chicken.contains(&format!("/recipes/{second_slug}")));
 }
@@ -2714,7 +2689,43 @@ async fn ingredient_id(app: &support::TestApp, name: &str) -> String {
         .to_owned()
 }
 
+/// (name, html) of each ingredient detail panel on the ingredients page.
+fn ingredient_panels(page: &str) -> Vec<(String, String)> {
+    page.split("<section class=\"ingredient-panel\"")
+        .skip(1)
+        .map(|panel| {
+            let panel = panel.split("</section>").next().unwrap();
+            let name = panel
+                .split("</h2>")
+                .next()
+                .unwrap()
+                .rsplit('>')
+                .next()
+                .unwrap();
+            (name.to_owned(), panel.to_owned())
+        })
+        .collect()
+}
+
+fn ingredient_panel(page: &str, name: &str) -> Option<String> {
+    ingredient_panels(page)
+        .into_iter()
+        .find(|(panel_name, _)| panel_name == name)
+        .map(|(_, panel)| panel)
+}
+
+/// Validation warnings other than the missing-category ones.
 async fn warnings_for(app: &support::TestApp, body: &str) -> Vec<String> {
+    all_warnings_for(app, body)
+        .await
+        .into_iter()
+        .filter(|warning| {
+            !warning.contains("has no category") && !warning.contains("is a new ingredient")
+        })
+        .collect()
+}
+
+async fn all_warnings_for(app: &support::TestApp, body: &str) -> Vec<String> {
     let result = tool(
         app,
         "validate_recipe",
@@ -2870,4 +2881,150 @@ async fn natural_amount_note_is_shown_in_the_ingredient_list_like_optional() {
     );
     let scaled = scaled_ingredients(&app, &created["recipe"], 2).await;
     assert_eq!(scaled["ingredients"][0]["note"], "about 2 onions");
+}
+
+#[tokio::test]
+async fn ingredient_categories_are_set_by_mcp_and_survive_merges() {
+    let app = support::TestApp::start().await;
+    publish(
+        &app,
+        json!({"title":"Soup","servings":2,"body":"@onion{300%g}\n@shallot{20%g}\n@thyme{1%g}"}),
+    )
+    .await;
+    let onion = ingredient_id(&app, "onion").await;
+    let shallot = ingredient_id(&app, "shallot").await;
+    let thyme = ingredient_id(&app, "thyme").await;
+    assert!(tool(&app, "list_ingredients", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["categories"] == json!([])));
+
+    // Keys are checked, deduplicated and put in display order.
+    let set = tool(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":onion,"categories":["spices","Vegetables","vegetables"]}),
+    )
+    .await;
+    assert_eq!(set["categories"], json!(["vegetables", "spices"]));
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["categories"],
+        json!(["vegetables", "spices"])
+    );
+    // Setting replaces the previous set.
+    ok(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":onion,"categories":["vegetables"]}),
+    )
+    .await;
+    ok(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":shallot,"categories":["vegetables","herbs"]}),
+    )
+    .await;
+    let listed = tool(&app, "list_ingredients", json!({"q":"onion"})).await;
+    assert_eq!(listed[0]["categories"], json!(["vegetables"]));
+    // The ingredients page groups them into category cards.
+    let page = app.get("/ingredients").await.text().await.unwrap();
+    let vegetables = page
+        .split("id=\"cat-vegetables\"")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    assert!(vegetables.contains(&format!("href=\"#ing-{onion}\"")));
+    assert!(vegetables.contains(&format!("href=\"#ing-{shallot}\"")));
+    assert!(page.contains("id=\"cat-herbs\""));
+
+    // The survivor of a merge keeps the union of both sets.
+    ok(
+        &app,
+        "merge_ingredients",
+        json!({"id":shallot,"survivor":onion}),
+    )
+    .await;
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["categories"],
+        json!(["vegetables", "herbs"])
+    );
+
+    let unknown = call(
+        &app,
+        "test-secret",
+        "set_ingredient_categories",
+        json!({"id":thyme,"categories":["veg"]}),
+    )
+    .await;
+    assert_eq!(error(&unknown)["code"], "invalid_request");
+    let bad = call(
+        &app,
+        "test-secret",
+        "set_ingredient_categories",
+        json!({"id":thyme,"categories":"herbs"}),
+    )
+    .await;
+    assert_eq!(bad["isError"], true);
+    let missing = call(
+        &app,
+        "test-secret",
+        "set_ingredient_categories",
+        json!({"id":"ing_missing","categories":["herbs"]}),
+    )
+    .await;
+    assert_eq!(error(&missing)["code"], "not_found");
+    // An empty list clears the categories.
+    ok(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":onion,"categories":[]}),
+    )
+    .await;
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["categories"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn validation_warns_about_ingredients_without_a_category() {
+    let app = support::TestApp::start().await;
+    publish(
+        &app,
+        json!({"title":"Soup","servings":2,"body":"@onion{2}\n@thyme{1%g}"}),
+    )
+    .await;
+    let onion = ingredient_id(&app, "onion").await;
+    let thyme = ingredient_id(&app, "thyme").await;
+    ok(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":onion,"categories":["vegetables"]}),
+    )
+    .await;
+    let warnings = all_warnings_for(&app, "@onion{2}\n@thyme{1%g}\n@saffron{1%pinch}").await;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("thyme has no category"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains(&thyme), "{warnings:?}");
+    assert!(
+        warnings[1].starts_with("saffron is a new ingredient"),
+        "{warnings:?}"
+    );
+    ok(
+        &app,
+        "set_ingredient_categories",
+        json!({"id":thyme,"categories":["herbs"]}),
+    )
+    .await;
+    assert_eq!(
+        all_warnings_for(&app, "@onion{2}\n@thyme{1%g}").await.len(),
+        0
+    );
 }

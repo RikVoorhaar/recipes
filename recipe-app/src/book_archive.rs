@@ -332,6 +332,9 @@ struct Ingredient {
     // Backups written before the flag existed omit it.
     #[serde(default)]
     countable: i64,
+    // Backups written before categories existed omit them.
+    #[serde(default)]
+    categories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -425,6 +428,14 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
     if registry.ingredients.len() != manifest.ingredients {
         return Err(invalid("ingredient count mismatch"));
     }
+    if registry.ingredients.iter().any(|ingredient| {
+        ingredient
+            .categories
+            .iter()
+            .any(|key| crate::ingredient_categories::find(key).is_none())
+    }) {
+        return Err(invalid("unknown ingredient category"));
+    }
     let db_stage = tempfile::tempdir_in(db_parent)?;
     let content_stage = tempfile::tempdir_in(content_parent)?;
     let staged_db = db_stage.path().join("book.sqlite");
@@ -499,8 +510,8 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
     }
     database::diesel_call(&pool, move |conn| {
         use crate::schema::{
-            ingredient_aliases, ingredient_resolution_provenance, ingredients, recipe_revisions,
-            recipes,
+            ingredient_aliases, ingredient_categories, ingredient_resolution_provenance,
+            ingredients, recipe_revisions, recipes,
         };
         use diesel::prelude::*;
         conn.immediate_transaction(|conn| {
@@ -521,6 +532,16 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                 if let Some(redirect) = &ingredient.redirect_to {
                     diesel::update(ingredients::table.filter(ingredients::id.eq(&ingredient.id)))
                         .set(ingredients::redirect_to.eq(redirect))
+                        .execute(conn)?;
+                }
+            }
+            for ingredient in &registry.ingredients {
+                for category in &ingredient.categories {
+                    diesel::insert_into(ingredient_categories::table)
+                        .values((
+                            ingredient_categories::ingredient_id.eq(&ingredient.id),
+                            ingredient_categories::category.eq(category),
+                        ))
                         .execute(conn)?;
                 }
             }

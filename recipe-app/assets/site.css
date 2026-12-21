@@ -21,6 +21,21 @@
   --color-accent-2: #d0643a;
   --color-accent-2-text: #a3461f;
   --color-accent-2-tint: #fcece4;
+  /* Ingredient category palette; the graph script reads these too. */
+  --color-cat-vegetables: #3f8f4e;
+  --color-cat-fruit: #e6a23c;
+  --color-cat-herbs: #8cbf4a;
+  --color-cat-spices: #c4572e;
+  --color-cat-meat-fish: #a8324a;
+  --color-cat-dairy-eggs: #6aa5d8;
+  --color-cat-grains: #b08a55;
+  --color-cat-legumes: #8a6bbf;
+  --color-cat-nuts-seeds: #7a5230;
+  --color-cat-baking: #e58fb0;
+  --color-cat-oils-vinegars: #c9b037;
+  --color-cat-sauces: #2f7f86;
+  --color-cat-liquids: #4b6cb7;
+  --color-cat-uncategorized: #9aa5a2;
   --weight-ingredient: 600;
   --font-body: "Lora", Georgia, "Times New Roman", serif;
   --font-display: "Bricolage Grotesque", var(--font-ui);
@@ -170,11 +185,11 @@ main:has(.browse-layout) { padding-top: var(--space-5); }
 .ingredient-uses summary { width: fit-content; color: var(--color-accent-dark); font-weight: 700; cursor: pointer; }
 /* Ingredient overview: category cards of compact chips; details open in a panel. */
 body:has(.ingredients-page), body:has(.graph-page) { background: var(--color-surface); }
-.category-vegetables { --cat: #3f8f4e; } .category-fruit { --cat: #e6a23c; } .category-herbs { --cat: #8cbf4a; }
-.category-spices { --cat: #c4572e; } .category-meat-fish { --cat: #a8324a; } .category-dairy-eggs { --cat: #6aa5d8; }
-.category-grains { --cat: #b08a55; } .category-legumes { --cat: #8a6bbf; } .category-nuts-seeds { --cat: #7a5230; }
-.category-baking { --cat: #e58fb0; } .category-oils-vinegars { --cat: #c9b037; } .category-sauces { --cat: #2f7f86; }
-.category-liquids { --cat: #4b6cb7; } .category-uncategorized { --cat: #9aa5a2; }
+.category-vegetables { --cat: var(--color-cat-vegetables); } .category-fruit { --cat: var(--color-cat-fruit); } .category-herbs { --cat: var(--color-cat-herbs); }
+.category-spices { --cat: var(--color-cat-spices); } .category-meat-fish { --cat: var(--color-cat-meat-fish); } .category-dairy-eggs { --cat: var(--color-cat-dairy-eggs); }
+.category-grains { --cat: var(--color-cat-grains); } .category-legumes { --cat: var(--color-cat-legumes); } .category-nuts-seeds { --cat: var(--color-cat-nuts-seeds); }
+.category-baking { --cat: var(--color-cat-baking); } .category-oils-vinegars { --cat: var(--color-cat-oils-vinegars); } .category-sauces { --cat: var(--color-cat-sauces); }
+.category-liquids { --cat: var(--color-cat-liquids); } .category-uncategorized { --cat: var(--color-cat-uncategorized); }
 .graph-link-button, .graph-link { align-self: center; }
 .results-head .graph-link { align-self: center; }
 .ingredient-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin-bottom: var(--space-4); }

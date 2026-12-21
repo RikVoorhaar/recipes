@@ -637,8 +637,12 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert_eq!(index.status(), 200);
     let index = index.text().await.unwrap();
     assert!(index.contains("<title>Rik’s Cookbook</title>"));
-    assert!(index.contains("<h1 class=\"collection-title\">Rik’s Cookbook</h1>"));
-    assert!(index.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
+    assert!(index.contains("<h1 class=\"collection-title\">All recipes</h1>"));
+    assert!(!index.contains("<a href=\"/recipes\">Recipes</a>"));
+    assert!(index.contains("placeholder=\"Search "));
+    assert!(
+        index.contains("class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>")
+    );
     assert!(!index.contains("wordmark"));
     assert!(index.contains("Butter noodles"));
     assert!(index.contains("No picture"));
@@ -680,12 +684,14 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     assert!(css.contains("--color-focus: #216b62;"));
     assert!(css.contains("overflow: hidden"));
     assert!(css.contains(
-        ".recipe-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));"
+        ".recipe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));"
     ));
     assert!(css.contains(".recipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr));"));
     assert!(css.contains("--color-paper"));
     let font = app.get("/assets/Lora.ttf").await;
     assert_eq!(font.status(), 200);
+    let display_font = app.get("/assets/BricolageGrotesque.woff2").await;
+    assert_eq!(display_font.status(), 200);
     assert!(font.headers()[reqwest::header::CONTENT_TYPE]
         .to_str()
         .unwrap()
@@ -695,8 +701,11 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     let detail = detail.text().await.unwrap();
     assert!(detail.contains("name=\"viewport\""));
     assert!(detail.contains("<title>Butter noodles | Rik’s Cookbook</title>"));
-    assert!(detail.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
-    assert_eq!(detail.matches(">Recipes</a>").count(), 1);
+    assert!(
+        detail.contains("class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>")
+    );
+    // The brand is the only link back to the index.
+    assert_eq!(detail.matches(">Recipes</a>").count(), 0);
     assert!(!detail.contains("<script src"));
     assert!(detail.contains(">Printable PDF</a>"));
     assert!(detail.contains("value=\"4\""));
@@ -753,7 +762,9 @@ async fn cookbook_branding_preserves_page_context_and_escapes_titles() {
     ] {
         let page = app.get(&url).await.text().await.unwrap();
         assert!(page.contains(&format!("<title>{title}</title>")));
-        assert!(page.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
+        assert!(
+            page.contains("class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>")
+        );
     }
 }
 
@@ -1457,7 +1468,8 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert_eq!(directory.status(), 200);
     let directory = directory.text().await.unwrap();
     assert!(directory.contains("<title>Ingredients | Rik’s Cookbook</title>"));
-    assert!(directory.contains("class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a>"));
+    assert!(directory
+        .contains("class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>"));
     assert!(directory.contains("<h1 class=\"collection-title\">Ingredients</h1>"));
     let chicken = directory
         .split("<h2>chicken</h2>")

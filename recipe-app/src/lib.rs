@@ -209,6 +209,7 @@ fn app_router(
             get(public_ingredient_filter),
         )
         .route("/assets/Lora.ttf", get(public_font))
+        .route("/assets/BricolageGrotesque.woff2", get(public_display_font))
         .route("/tags/:tag", get(public_tag))
         .route("/recipes/:id", get(public_recipe))
         .route("/images/:ref", get(get_image))
@@ -2343,7 +2344,40 @@ async fn public_font() -> impl IntoResponse {
     )
 }
 
+async fn public_display_font() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "font/woff2")],
+        include_bytes!("../assets/BricolageGrotesque.woff2").as_slice(),
+    )
+}
+
+const SEARCH_ICON: &str = "<svg class=\"search-icon\" aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-3.5-3.5\"/></svg>";
+
+/// The recipe search in the site header. `hidden` carries the active filters
+/// on the index so a search keeps them.
+fn header_search(hidden: &str, q: &str, placeholder: &str) -> String {
+    format!(
+        "<form class=\"recipe-search\" action=\"/recipes\" method=\"get\" role=\"search\">{hidden}<label class=\"sr-only\" for=\"recipe-search-q\">Search recipes</label>{SEARCH_ICON}<input id=\"recipe-search-q\" type=\"search\" name=\"q\" value=\"{}\" placeholder=\"{}\"><button class=\"sr-only\" type=\"submit\">Search</button></form>",
+        escape_html(q),
+        escape_html(placeholder)
+    )
+}
+
 fn public_page(state: &RecipeService, meta: seo::PageMeta, content: &str) -> Response {
+    public_page_with_search(
+        state,
+        meta,
+        content,
+        &header_search("", "", "Search recipes"),
+    )
+}
+
+fn public_page_with_search(
+    state: &RecipeService,
+    meta: seo::PageMeta,
+    content: &str,
+    search: &str,
+) -> Response {
     let page_title = if meta.title == "Rik’s Cookbook" {
         escape_html(&meta.title)
     } else {
@@ -2351,10 +2385,20 @@ fn public_page(state: &RecipeService, meta: seo::PageMeta, content: &str) -> Res
     };
     let head_meta = seo::head_tags(state, &meta);
     html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title>{head_meta}<link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Main navigation\"><a class=\"site-brand\" href=\"/recipes\">Rik’s Cookbook</a><a href=\"/recipes\">Recipes</a><a href=\"/ingredients\">Ingredients</a>{}</nav></header><main id=\"main\">{}</main><footer class=\"site-footer\">{}</footer></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title>{head_meta}<link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><div class=\"site-header-inner\"><a class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>{search}<nav class=\"site-nav\" aria-label=\"Site\"><a href=\"/ingredients\">Ingredients</a>{}</nav></div></header><main id=\"main\">{}</main><footer class=\"site-footer\">{}</footer></body></html>",
         page_title, asset_version(PUBLIC_CSS), seo::HOME_LINK, content, seo::HOME_LINK
     ))
 }
+
+const DISH_TYPES: &[(&str, Option<&str>)] = &[
+    ("All", None),
+    ("Main dish", Some("main dish")),
+    ("Side dish", Some("side dish")),
+    ("Dessert", Some("dessert")),
+    ("Bread", Some("bread")),
+    ("Drink", Some("drink")),
+    ("Condiment", Some("condiment")),
+];
 
 async fn public_index(
     State(state): State<RecipeService>,
@@ -2402,6 +2446,7 @@ async fn public_index(
             }
         }
     }
+    let total = rows.len();
     let cards = rows
         .into_iter()
         .filter(|row| {
@@ -2424,7 +2469,9 @@ async fn public_index(
                 })
         })
         .map(|row| public_card(&row, newest, q))
-        .collect::<String>();
+        .collect::<Vec<_>>();
+    let shown = cards.len();
+    let cards = cards.concat();
     let empty = if cards.is_empty() {
         "<p class=\"empty-notice\">No recipes match these filters.</p>"
     } else {
@@ -2439,16 +2486,8 @@ async fn public_index(
         String::new()
     };
     let mut filters = String::new();
-    for (label, value) in [
-        ("All", None),
-        ("Main dish", Some("main dish")),
-        ("Side dish", Some("side dish")),
-        ("Dessert", Some("dessert")),
-        ("Bread", Some("bread")),
-        ("Drink", Some("drink")),
-        ("Condiment", Some("condiment")),
-    ] {
-        let selected = tag.as_deref() == value;
+    for (label, value) in DISH_TYPES {
+        let selected = tag.as_deref() == *value;
         let mut params = Vec::new();
         if let Some(value) = value {
             params.push(format!("tag={}", query_component(value)));
@@ -2456,7 +2495,7 @@ async fn public_index(
         if query.quick {
             params.push("quick=true".to_owned());
         }
-        if value == Some("main dish") {
+        if *value == Some("main dish") {
             if let Some(category) = &category {
                 params.push(format!("category={}", query_component(category)));
             }
@@ -2493,7 +2532,7 @@ async fn public_index(
             }
             params
         };
-        category_filters.push_str("<nav class=\"browse-filters\" aria-label=\"Defining ingredient\"><span>Defining ingredient</span>");
+        category_filters.push_str("<div class=\"filter-group\"><h2>Defining ingredient</h2><nav class=\"browse-filters\" aria-label=\"Defining ingredient\">");
         category_filters.push_str(&format!(
             "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>All</a>",
             if category.is_none() { " is-active" } else { "" },
@@ -2520,7 +2559,7 @@ async fn public_index(
                 escape_html(label)
             ));
         }
-        category_filters.push_str("</nav>");
+        category_filters.push_str("</nav></div>");
     }
     let hidden = format!(
         "{}{}{}",
@@ -2543,7 +2582,53 @@ async fn public_index(
             ""
         }
     );
-    let content = format!("<h1 class=\"collection-title\">Rik’s Cookbook</h1><section class=\"browse-panel\" aria-label=\"Browse recipes\"><form class=\"recipe-search\" action=\"/recipes\" method=\"get\">{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\"><label>Search recipes <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Recipe name\"></label><button class=\"button\" type=\"submit\">Search</button></form><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav>{category_filters}<div class=\"effort-filter\"><span>Effort</span> <a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>Quick</a> {clear}</div><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><span>Sort by</span><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></section>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section><script src=\"/assets/recipe-sort.js?v={}\" defer></script>", if newest { "added" } else { "title" }, escape_html(q), if query.quick { " is-active" } else { "" }, escape_html(&quick_href), if query.quick { " aria-current=\"page\"" } else { "" }, escape_html(q), if newest { "" } else { " is-active" }, !newest, if newest { " is-active" } else { "" }, newest, asset_version(RECIPE_SORT_JS));
+    let heading = if !q.is_empty() {
+        format!("Results for “{}”", escape_html(q))
+    } else if let Some(tag) = &tag {
+        DISH_TYPES
+            .iter()
+            .find(|(_, value)| *value == Some(tag.as_str()))
+            .map(|(label, _)| (*label).to_owned())
+            .unwrap_or_else(|| escape_html(query.tag.as_deref().unwrap_or(tag).trim()))
+    } else {
+        "All recipes".to_owned()
+    };
+    let shown_label = if shown == 1 {
+        "1 recipe".to_owned()
+    } else {
+        format!("{shown} recipes")
+    };
+    // Filters that live only in the panel, counted on the mobile Filters button.
+    let panel_filters =
+        usize::from(query.quick) + usize::from(category.is_some()) + usize::from(newest);
+    let filter_badge = if panel_filters > 0 {
+        format!(" <span class=\"filter-count\">{panel_filters}</span>")
+    } else {
+        String::new()
+    };
+    // The mobile shortcut row repeats the dish types; only the panel marks the current page.
+    let shortcut_filters = filters.replace(" aria-current=\"page\"", "");
+    let search = header_search(
+        &format!(
+            "{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\">",
+            if newest { "added" } else { "title" }
+        ),
+        q,
+        &format!("Search {total} recipes"),
+    );
+    let content = format!(
+        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}<div class=\"filter-group\"><h2>Effort</h2><a class=\"filter-check{}\" data-sort-link href=\"{}\"{}>Quick only</a></div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Dish type shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
+        if query.quick { " is-active" } else { "" },
+        escape_html(&quick_href),
+        if query.quick { " aria-current=\"page\"" } else { "" },
+        escape_html(q),
+        if newest { "" } else { " is-active" },
+        !newest,
+        if newest { " is-active" } else { "" },
+        newest,
+        if clear.is_empty() { String::new() } else { format!(" · {clear}") },
+        asset_version(RECIPE_SORT_JS)
+    );
     let content = format!(
         "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script>",
         asset_version(RECIPE_SELECTION_JS)
@@ -2554,7 +2639,7 @@ async fn public_index(
         "Rik’s personal collection of tried and tested recipes, with ingredients, method and a printable PDF for each.",
         "/recipes",
     );
-    Ok(public_page(&state, meta, &content))
+    Ok(public_page_with_search(&state, meta, &content, &search))
 }
 
 async fn public_ingredients(
@@ -2860,7 +2945,12 @@ fn public_card(public: &PublicRow, newest: bool, q: &str) -> String {
         .iter()
         .map(|tag| {
             format!(
-                "<a class=\"tag\" data-sort-link href=\"{}\">{}</a>",
+                "<a class=\"tag{}\" data-sort-link href=\"{}\">{}</a>",
+                if normalize(tag) == "quick" {
+                    " tag-quick"
+                } else {
+                    ""
+                },
                 escape_html(&browse_url(
                     vec![format!("tag={}", query_component(tag))],
                     q,

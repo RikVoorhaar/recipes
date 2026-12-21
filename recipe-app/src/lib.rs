@@ -2405,6 +2405,12 @@ struct Browse {
 
 impl Browse {
     fn parse(raw: Option<&str>) -> Self {
+        Self::parse_with_tag(raw, None)
+    }
+
+    /// Parses the query, then adds `extra_tag` (from a `/tags/...` path).
+    /// The category is applied last so a path dish type can keep it.
+    fn parse_with_tag(raw: Option<&str>, extra_tag: Option<&str>) -> Self {
         let mut browse = Browse::default();
         let mut category = None;
         for (key, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
@@ -2417,6 +2423,9 @@ impl Browse {
                 "sort" => browse.newest = value == "added",
                 _ => {}
             }
+        }
+        if let Some(tag) = extra_tag {
+            browse.add_tag(tag);
         }
         if browse.dish.as_deref() == Some("main dish") {
             browse.category = category;
@@ -2534,9 +2543,25 @@ impl Browse {
     }
 }
 
-fn filter_link(label: &str, href: &str, selected: bool) -> String {
+/// A filter option with the number of recipes it would show. Options that
+/// would show nothing are greyed out and not linked, unless already selected.
+fn count_badge(count: usize) -> String {
     format!(
-        "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{}</a>",
+        "<span class=\"filter-count-inline\" aria-label=\"{count} {}\">{count}</span>",
+        if count == 1 { "recipe" } else { "recipes" }
+    )
+}
+
+fn filter_link(label: &str, href: &str, selected: bool, count: usize) -> String {
+    let count_label = count_badge(count);
+    if count == 0 && !selected {
+        return format!(
+            "<span class=\"browse-filter is-empty\" aria-disabled=\"true\">{} {count_label}</span>",
+            escape_html(label)
+        );
+    }
+    format!(
+        "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{} {count_label}</a>",
         if selected { " is-active" } else { "" },
         escape_html(href),
         if selected {
@@ -2582,6 +2607,47 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         }
     }
     let total = rows.len();
+    let count = |candidate: &Browse| rows.iter().filter(|row| candidate.matches(row)).count();
+    let mut filters = String::new();
+    for (label, value) in DISH_TYPES {
+        let mut next = browse.clone();
+        next.set_dish(value.map(str::to_owned));
+        filters.push_str(&filter_link(
+            label,
+            &next.href(),
+            browse.dish.as_deref() == *value,
+            count(&next),
+        ));
+    }
+    let mut quick = browse.clone();
+    quick.quick = !browse.quick;
+    let quick_count = count(&Browse {
+        quick: true,
+        ..browse.clone()
+    });
+    let mut category_filters = String::new();
+    if browse.dish.as_deref() == Some("main dish") && !categories.is_empty() {
+        category_filters.push_str("<div class=\"filter-group\"><h2>Defining ingredient</h2><nav class=\"browse-filters\" aria-label=\"Defining ingredient\">");
+        let mut all = browse.clone();
+        all.category = None;
+        category_filters.push_str(&filter_link(
+            "All",
+            &all.href(),
+            browse.category.is_none(),
+            count(&all),
+        ));
+        for (key, label) in &categories {
+            let mut next = browse.clone();
+            next.category = Some(key.clone());
+            category_filters.push_str(&filter_link(
+                label,
+                &next.href(),
+                browse.category.as_ref() == Some(key),
+                count(&next),
+            ));
+        }
+        category_filters.push_str("</nav></div>");
+    }
     let cards = rows
         .into_iter()
         .filter(|row| browse.matches(row))
@@ -2606,16 +2672,6 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     } else {
         String::new()
     };
-    let mut filters = String::new();
-    for (label, value) in DISH_TYPES {
-        let mut next = browse.clone();
-        next.set_dish(value.map(str::to_owned));
-        filters.push_str(&filter_link(
-            label,
-            &next.href(),
-            browse.dish.as_deref() == *value,
-        ));
-    }
     // Active recipe tags (from tag links on cards), each with a remove link.
     let mut tag_chips = String::new();
     for tag in &browse.tags {
@@ -2633,25 +2689,17 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     } else {
         format!("<div class=\"filter-group\"><h2>Tags</h2><nav class=\"browse-filters\" aria-label=\"Tags\">{tag_chips}</nav></div>")
     };
-    let mut quick = browse.clone();
-    quick.quick = !browse.quick;
-    let mut category_filters = String::new();
-    if browse.dish.as_deref() == Some("main dish") && !categories.is_empty() {
-        category_filters.push_str("<div class=\"filter-group\"><h2>Defining ingredient</h2><nav class=\"browse-filters\" aria-label=\"Defining ingredient\">");
-        let mut all = browse.clone();
-        all.category = None;
-        category_filters.push_str(&filter_link("All", &all.href(), browse.category.is_none()));
-        for (key, label) in &categories {
-            let mut next = browse.clone();
-            next.category = Some(key.clone());
-            category_filters.push_str(&filter_link(
-                label,
-                &next.href(),
-                browse.category.as_ref() == Some(key),
-            ));
-        }
-        category_filters.push_str("</nav></div>");
-    }
+    let quick_count_label = count_badge(quick_count);
+    let quick_toggle = if quick_count == 0 && !browse.quick {
+        format!("<span class=\"filter-check is-empty\" aria-disabled=\"true\">Quick only {quick_count_label}</span>")
+    } else {
+        format!(
+            "<a class=\"filter-check{}\" data-sort-link href=\"{}\"{}>Quick only {quick_count_label}</a>",
+            if browse.quick { " is-active" } else { "" },
+            escape_html(&quick.href()),
+            if browse.quick { " aria-current=\"page\"" } else { "" }
+        )
+    };
     let hidden = browse.hidden_inputs();
     let dish_label = browse.dish.as_deref().and_then(|dish| {
         DISH_TYPES
@@ -2703,10 +2751,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         &format!("Search {total} recipes"),
     );
     let content = format!(
-        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2><a class=\"filter-check{}\" data-sort-link href=\"{}\"{}>Quick only</a></div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
-        if browse.quick { " is-active" } else { "" },
-        escape_html(&quick.href()),
-        if browse.quick { " aria-current=\"page\"" } else { "" },
+        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"filter-sheet-done\" href=\"#\">Done</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2><form class=\"sort-form\" action=\"/recipes\" method=\"get\" aria-label=\"Sort recipes\">{hidden}<input type=\"hidden\" name=\"q\" value=\"{}\"><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"title\" aria-pressed=\"{}\">Alphabetical</button><button class=\"browse-filter{}\" type=\"submit\" name=\"sort\" value=\"added\" aria-pressed=\"{}\">Newest added</button></form></div></aside><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
         escape_html(q),
         if newest { "" } else { " is-active" },
         !newest,
@@ -2820,9 +2865,7 @@ async fn public_tag(
     Path(tag): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
-    let mut browse = Browse::parse(raw.as_deref());
-    browse.add_tag(&tag);
-    render_index(&state, browse).await
+    render_index(&state, Browse::parse_with_tag(raw.as_deref(), Some(&tag))).await
 }
 
 async fn public_recipe(

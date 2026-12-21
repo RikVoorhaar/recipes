@@ -1409,8 +1409,18 @@ async fn card_tags_combine_with_dish_types_and_show_in_the_panel() {
     assert!(
         dutch_mains.contains("href=\"/recipes?tag=main%20dish\" aria-label=\"Remove tag dutch\"")
     );
-    // The Quick toggle keeps the dish type and tag.
-    assert!(dutch_mains.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch&amp;quick=true\""));
+    // Options show how many recipes they would leave; empty ones are greyed out.
+    assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\">Main dish <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
+    assert!(dutch.contains("<span class=\"browse-filter is-empty\" aria-disabled=\"true\">Bread <span class=\"filter-count-inline\" aria-label=\"0 recipes\">0</span></span>"));
+    assert!(dutch_mains
+        .contains("<span class=\"filter-check is-empty\" aria-disabled=\"true\">Quick only"));
+    let mains = app
+        .get("/recipes?tag=main%20dish")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(mains.contains("href=\"/recipes?tag=main%20dish&amp;quick=true\">Quick only <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
 }
 
 #[tokio::test]
@@ -1490,7 +1500,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
     assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
     assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
-    assert!(drinks.contains("href=\"/recipes?tag=condiment\""));
+    assert!(drinks.contains("aria-disabled=\"true\">Condiment"));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await

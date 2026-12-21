@@ -1,6 +1,6 @@
 // Select recipes for a combined PDF export.
 const cards = [...document.querySelectorAll(".recipe-card")];
-const panel = document.querySelector(".browse-panel");
+const head = document.querySelector(".results-head");
 const controls = document.createElement("section");
 controls.className = "recipe-selection";
 controls.innerHTML = `
@@ -11,14 +11,14 @@ controls.innerHTML = `
     <button type="button" class="browse-filter" data-export disabled>Export selected to PDF</button>
     <span data-export-status role="status"></span>
   </div>`;
-panel.append(controls);
+head.after(controls);
 
 const toggle = document.createElement("button");
 toggle.type = "button";
 toggle.className = "browse-filter selection-toggle";
-toggle.textContent = "Select recipes";
+toggle.textContent = "Select to print";
 toggle.setAttribute("aria-pressed", "false");
-document.querySelector(".sort-form").append(toggle);
+head.append(toggle);
 const menu = controls.querySelector(".recipe-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
 const exportButton = controls.querySelector("[data-export]");
@@ -67,7 +67,7 @@ toggle.addEventListener("click", () => {
   active = !active;
   selected.clear();
   exportStatus.textContent = "";
-  toggle.textContent = active ? "Done selecting" : "Select recipes";
+  toggle.textContent = active ? "Done selecting" : "Select to print";
   toggle.setAttribute("aria-pressed", String(active));
   menu.hidden = !active;
   document.querySelector(".recipe-grid").classList.toggle("recipe-selecting", active);

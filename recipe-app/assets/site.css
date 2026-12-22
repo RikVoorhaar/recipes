@@ -304,15 +304,13 @@ body:has(.ingredients-page), body:has(.graph-page) { background: var(--color-sur
   .browse-layout { display: block; }
   /* The filter panel becomes a sheet opened by the Filters link (#filters). */
   .filter-panel { display: none; }
-  .filter-panel:target { display: block; position: fixed; z-index: 10; inset: auto 0 0; max-height: 85vh; overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-5); border-radius: var(--radius-card) var(--radius-card) 0 0; background: var(--color-paper); }
+  .filter-panel:target { display: block; position: fixed; z-index: 10; inset: auto 0 0; max-height: 85vh; overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-5); border-radius: var(--radius-card) var(--radius-card) 0 0; background: var(--color-paper); box-shadow: 0 0 0 100vmax #0006; }
   .filter-panel:focus { outline: none; }
-  .ingredient-panel:target { inset: auto 0 0; top: auto; right: 0; width: 100%; max-height: 80vh; border-radius: var(--radius-card) var(--radius-card) 0 0; }
+  .ingredient-panel:target { inset: auto 0 0; top: auto; right: 0; width: 100%; max-height: 80vh; border-radius: var(--radius-card) var(--radius-card) 0 0; box-shadow: 0 0 0 100vmax #0006; }
   /* The dimmed area behind a sheet is a link that closes it, so taps do not
      reach the page underneath. */
-  .filter-panel:target + .sheet-backdrop, .ingredient-panel:target ~ .sheet-backdrop { display: block; position: fixed; z-index: 9; inset: 0; background: #0006; touch-action: none; }
-  /* No tap flash: it shows through the dimming as a flicker. */
-  .filters-button, .sheet-backdrop { -webkit-tap-highlight-color: transparent; }
-  .filter-panel, .ingredient-panel { overscroll-behavior: contain; }
+  .filter-panel:target + .sheet-backdrop, .ingredient-panel:target ~ .sheet-backdrop { display: block; position: fixed; z-index: 9; inset: 0; touch-action: none; }
+  .sheet-backdrop { -webkit-tap-highlight-color: transparent; }
   .category-jump { flex-wrap: nowrap; overflow-x: auto; margin: 0 -1rem; padding: 0 1rem 2px; scrollbar-width: none; }
   .category-jump .browse-filter { flex: none; white-space: nowrap; }
   .ingredient-tools input[type="search"] { width: 100%; }

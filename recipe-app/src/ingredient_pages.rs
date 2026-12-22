@@ -276,7 +276,7 @@ pub(crate) async fn public_ingredients(
         "<p class=\"empty-notice\">No ingredients yet.</p>".to_owned()
     } else {
         format!(
-            "<div class=\"ingredient-tools\"><label class=\"sr-only\" for=\"ingredient-filter\">Filter ingredients</label><input id=\"ingredient-filter\" type=\"search\" placeholder=\"Filter {} ingredients\" autocomplete=\"off\"><nav class=\"category-jump\" aria-label=\"Categories\">{jump}</nav></div><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><div class=\"category-grid\">{cards}</div><div class=\"ingredient-panels\">{panels}</div>",
+            "<div class=\"ingredient-tools\"><label class=\"sr-only\" for=\"ingredient-filter\">Filter ingredients</label><input id=\"ingredient-filter\" type=\"search\" placeholder=\"Filter {} ingredients\" autocomplete=\"off\"><nav class=\"category-jump\" aria-label=\"Categories\">{jump}</nav></div><p id=\"ingredient-filter-empty\" class=\"empty-notice\" hidden>No ingredients match this filter.</p><div class=\"category-grid\">{cards}</div><div class=\"ingredient-panels\">{panels}<a class=\"sheet-backdrop\" href=\"#\" tabindex=\"-1\" aria-hidden=\"true\"></a></div>",
             items.len()
         )
     };

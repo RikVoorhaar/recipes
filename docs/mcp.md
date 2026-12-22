@@ -56,7 +56,7 @@ A slug is derived from the title when a recipe is first published: lowercase,
 accents stripped, every run of other characters replaced by one dash, trimmed
 and cut to 80 characters (`Crème brûlée` becomes `creme-brulee`). A title with no
 letters or digits needs an explicit slug. Set one with the `slug` field of a
-`save_draft` document (or top-level argument); it must be 1-80 lowercase letters
+`save_draft` document; it must be 1-80 lowercase letters
 and digits separated by single dashes, and may not be a reserved path word
 (`new`, `search`, ...) or look like an ID (`rcp-...`).
 
@@ -73,13 +73,54 @@ resolved `slug`.
 The readable-book export does not carry slugs; importing derives them from the
 titles again.
 
+## Input schemas
+
+Each tool has its own input schema listing only the arguments it accepts. A call
+with any other argument fails with an error that names it and lists the accepted
+ones. Clients that cached an older tool list must refresh it.
+
+## Saving and validating drafts
+
+`save_draft` returns the saved document, its revision and a `validation` object,
+so writing a recipe normally takes `save_draft`, `generate_cover` and
+`publish_draft`. `validation` has the same content as a `validate_recipe` result,
+or an `error` when the draft is incomplete or invalid. The draft is saved in both
+cases. Recipe fields go inside `document`. When revising a draft or editing a
+recipe, send only the fields that change: each replaces the whole field, and
+omitted fields are kept. `validate_recipe` remains for checking text without
+saving it. Publishing does not check the print fit.
+
+## Updating ingredients
+
+`update_ingredients` changes any number of ingredients in one call:
+
+```json
+{"ingredients": [
+  {"id": "ing_1", "categories": ["vegetables"], "countable": true},
+  {"id": "ing_2", "categories": ["spices"]}
+]}
+```
+
+Each item needs an `id` and `categories`, `countable` or both; an omitted field
+stays unchanged. The result lists the saved values. Each change is recorded in
+ingredient history, and repeating a call leaves the same values.
+
+The batch is atomic. If any item is invalid, nothing is saved and the call fails
+with `invalid_request`; `details.errors` lists every bad item with its `index`
+(from 0), `ingredient` (the ID as given), `code` (`invalid_request` or `not_found`) and `message`. An
+ingredient listed twice is an error.
+
+`publish_draft` accepts the same settings in an optional `ingredients` list,
+with `name` (a name or alias used in the recipe) instead of `id`, because new
+ingredients have no ID yet. They are saved together with the recipe or not at
+all.
+
 ## Countable ingredients
 
 Each canonical ingredient has a `countable` flag (default false) meaning cooks
 buy and count it in pieces, such as onion, carrot, egg or garlic clove, rather
 than only by weight. `list_ingredients` and `get_ingredient` report it, and
-`set_ingredient_countable` (`id`, `countable`) sets it; the change is recorded
-in ingredient history and is idempotent. Renaming keeps the flag. Merging keeps
+[`update_ingredients`](#updating-ingredients) sets it. Renaming keeps the flag. Merging keeps
 the survivor's flag, so set it on the survivor if the merged-away ingredient
 was countable. The flag is part of the readable-book export and import.
 
@@ -100,16 +141,17 @@ with a short description of each; the list lives in
 `recipe-app/src/ingredient_categories.rs`.
 
 `list_ingredients` and `get_ingredient` report `categories` in display order.
-`set_ingredient_categories` (`id`, `categories`) replaces the whole set and
-returns it; unknown keys are an `invalid_request` error, duplicates are
-dropped, and an empty list clears the set. The change is recorded in ingredient
-history and is idempotent. Merging gives the survivor the union of both sets.
+[`update_ingredients`](#updating-ingredients) replaces the whole set; unknown
+keys are an error, duplicates are dropped, and an empty list clears the set.
+Merging gives the survivor the union of both sets.
 Categories are part of the readable-book export (a `categories` list on each
 ingredient in `ingredients.yaml`, omitted when empty) and import.
 
-`validate_recipe` warns (never an error) about each ingredient that has no
-category, and about each new ingredient, which can only be categorized after
-publishing.
+`publish_draft` requires a category on every ingredient of the recipe, for new
+recipes and edits alike. Give the missing ones in its `ingredients` list. If any
+is still missing, nothing is published, the draft is kept, and
+`details.missing_categories` lists the names. Validation reports them
+beforehand as warnings. Restoring a recipe or revision does not check this.
 
 Annotations are advisory, not a security boundary or a promise that a client
 will skip confirmation. Authentication, draft ownership and revision checks

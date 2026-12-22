@@ -37,11 +37,11 @@ Operators configuring browser clients or public links should see the
 
 Config reloads automatically; if needed run `/reload`. In that session, use `/mcps` and confirm `recipes` connects, then call `recipes_get_guidelines` through MCP. If MCP or the call is unavailable, stop and ask—do not create a file or bypass MCP.
 
-Through MCP, first read `get_guidelines`, save the recipe as a draft, read it
-back and validate it, and only then call `publish_draft` when publication is
-explicitly requested. Drafts are private to the token owner and persist across
-MCP sessions. After publishing, confirm success in chat and share the returned
-`public_url`.
+Through MCP, agents first read `get_guidelines`, save the recipe as a draft,
+fix any problems validation reports and publish it without asking for approval.
+Ask for a draft if you don't want it published yet. Drafts are private to the
+token owner and persist across MCP sessions. After publishing, the agent
+confirms success in chat and shares the returned `public_url`.
 
 ### Cover generation (server configuration)
 
@@ -56,7 +56,7 @@ prompt to OpenRouter.
 
 Then prompt:
 
-> Read the writing guidelines, draft a chicken soup recipe, read it back and validate it, then explicitly publish it using the recipes MCP tools. Do not create or edit local files. Verify it on the public site and give me its URL. If MCP is unavailable, stop and tell me.
+> Read the writing guidelines, then write and publish a chicken soup recipe using the recipes MCP tools. Do not create or edit local files. Verify it on the public site and give me its URL. If MCP is unavailable, stop and tell me.
 
 See the [cover prompt](ai-docs/recipe-cover-image-prompt.md) and [operations guide](docs/operations.md). For local development, run `cp config.example.toml config.toml && cargo run -p recipe-app`; health is at <http://127.0.0.1:3000/health>. The health response includes the release tag as `version` (the Cargo package version for local builds).
 

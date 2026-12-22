@@ -649,7 +649,7 @@ async fn tool_annotations_match_across_protocol_eras() {
         .await
         .unwrap();
     let catalog = legacy["result"]["tools"].as_array().unwrap();
-    assert_eq!(catalog.len(), 27);
+    assert_eq!(catalog.len(), 26);
     assert_eq!(legacy["result"]["tools"], modern["result"]["tools"]);
     for tool in catalog {
         assert!(tool["title"]
@@ -895,7 +895,7 @@ async fn complete_workflow_for_both_headers_and_private_drafts() {
         );
         let cover = tool(&client, &url, header, value, "generate_cover", json!({"draft_id":draft["id"],"expected_revision":draft["revision"],"dish_description":"Tomato soup"})).await;
         let cover_data = tool_json(&cover);
-        let published = tool_json(&tool(&client, &url, header, value, "publish_draft", json!({"id":draft["id"],"expected_revision":draft["revision"],"image_ref":cover_data["image_ref"]})).await);
+        let published = tool_json(&tool(&client, &url, header, value, "publish_draft", json!({"id":draft["id"],"expected_revision":draft["revision"],"image_ref":cover_data["image_ref"],"ingredients":[{"name":"tomato","categories":["vegetables"]}]})).await);
         assert!(published["recipe"]["image"].is_object(), "{published}");
     }
 }

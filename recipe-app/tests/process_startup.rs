@@ -148,7 +148,7 @@ async fn configured_public_base_url_is_used_by_binary() {
         &client,
         address,
         "publish_draft",
-        serde_json::json!({"id":draft["id"],"expected_revision":1}),
+        serde_json::json!({"id":draft["id"],"expected_revision":1,"ingredients":[{"name":"carrot","categories":["vegetables"]}]}),
     )
     .await;
     let id = published["recipe"]["slug"].as_str().unwrap();

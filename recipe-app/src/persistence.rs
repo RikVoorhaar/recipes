@@ -1,12 +1,17 @@
 //! Typed Diesel operations. Transactional work is kept on one connection.
 use diesel::prelude::*;
+use std::collections::HashSet;
 
 use crate::schema::{
     api_tokens, app_metadata, draft_cover_candidates, ingredient_aliases, ingredient_categories,
     ingredient_history, ingredient_occurrences, ingredient_resolution_provenance, ingredients,
     private_image_refs, recipe_drafts, recipe_revisions, recipes,
 };
-use crate::{database, internal_error, new_id, now, ApiError, RecipeWrite};
+use crate::{
+    check_ingredient_updates, database, internal_error, match_publish_updates, new_id, now,
+    require_categories, ApiError, IngredientUpdate, IngredientUpdateError, PublishedIngredient,
+    RecipeWrite,
+};
 
 #[derive(Insertable)]
 #[diesel(table_name = ingredient_aliases)]
@@ -484,6 +489,7 @@ pub(crate) async fn append_state_revision(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_draft(
     pool: &sqlx::SqlitePool,
     owner: String,
@@ -492,6 +498,7 @@ pub(crate) async fn publish_draft(
     expected: i64,
     selected_image: Option<String>,
     slug: String,
+    ingredient_updates: Vec<IngredientUpdate>,
 ) -> Result<(String, String), ApiError> {
     database::diesel_call(pool, move |conn| {
         conn.immediate_transaction(|conn| {
@@ -592,6 +599,7 @@ pub(crate) async fn publish_draft(
                 .execute(conn)?;
             }
             derive_revision(conn, &revision, &write.body, &author)?;
+            categorize_published(conn, &revision, &ingredient_updates, &author)?;
             diesel::delete(
                 recipe_drafts::table
                     .filter(recipe_drafts::id.eq(&draft_id))
@@ -742,73 +750,110 @@ pub(crate) async fn rename_ingredient(
     .await
 }
 
-pub(crate) async fn set_ingredient_countable(
-    pool: &sqlx::SqlitePool,
-    ingredient_id: String,
-    countable: bool,
-    author: String,
+fn apply_ingredient_update(
+    conn: &mut SqliteConnection,
+    id: &str,
+    name: &str,
+    update: &IngredientUpdate,
+    author: &str,
 ) -> Result<(), ApiError> {
-    database::diesel_call(pool, move |conn| {
-        conn.immediate_transaction(|conn| {
-            let name = ingredients::table
-                .filter(ingredients::id.eq(&ingredient_id))
-                .filter(ingredients::deleted.eq(0))
-                .select(ingredients::name)
-                .first::<String>(conn)
-                .optional()?
-                .ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
-            diesel::update(ingredients::table.filter(ingredients::id.eq(&ingredient_id)))
-                .set(ingredients::countable.eq(i32::from(countable)))
+    if let Some(countable) = update.countable {
+        diesel::update(ingredients::table.filter(ingredients::id.eq(id)))
+            .set(ingredients::countable.eq(i32::from(countable)))
+            .execute(conn)?;
+        let details = serde_json::json!({"countable": countable}).to_string();
+        write_history(conn, id, "countable", name, &details, author)?;
+    }
+    if let Some(categories) = &update.categories {
+        diesel::delete(
+            ingredient_categories::table.filter(ingredient_categories::ingredient_id.eq(id)),
+        )
+        .execute(conn)?;
+        for category in categories {
+            diesel::insert_into(ingredient_categories::table)
+                .values((
+                    ingredient_categories::ingredient_id.eq(id),
+                    ingredient_categories::category.eq(category),
+                ))
                 .execute(conn)?;
-            write_history(
-                conn,
-                &ingredient_id,
-                "countable",
-                &name,
-                &serde_json::json!({"countable": countable}).to_string(),
-                &author,
-            )
-        })
-    })
-    .await
+        }
+        let details = serde_json::json!({"categories": categories}).to_string();
+        write_history(conn, id, "categories", name, &details, author)?;
+    }
+    Ok(())
 }
 
-pub(crate) async fn set_ingredient_categories(
-    pool: &sqlx::SqlitePool,
-    ingredient_id: String,
-    categories: Vec<String>,
-    author: String,
+/// Save the ingredient settings given with a publish, then require a category
+/// on every ingredient. Runs after the revision's ingredients are resolved.
+fn categorize_published(
+    conn: &mut SqliteConnection,
+    revision: &str,
+    updates: &[IngredientUpdate],
+    author: &str,
 ) -> Result<(), ApiError> {
+    let used: Vec<_> = ingredient_occurrences::table
+        .inner_join(ingredients::table)
+        .filter(ingredient_occurrences::revision_id.eq(revision))
+        .order(ingredient_occurrences::ordinal)
+        .select((
+            ingredient_occurrences::normalized_wording,
+            ingredients::id,
+            ingredients::name,
+        ))
+        .load::<(String, String, String)>(conn)?
+        .into_iter()
+        .map(|(normalized_wording, id, name)| PublishedIngredient {
+            normalized_wording,
+            id,
+            name,
+        })
+        .collect();
+    for (item, update) in match_publish_updates(updates, &used)? {
+        apply_ingredient_update(conn, &item.id, &item.name, update, author)?;
+    }
+    let categorized: HashSet<String> = ingredient_categories::table
+        .filter(ingredient_categories::ingredient_id.eq_any(used.iter().map(|item| &item.id)))
+        .select(ingredient_categories::ingredient_id)
+        .load(conn)?
+        .into_iter()
+        .collect();
+    let mut seen = HashSet::new();
+    let missing = used
+        .iter()
+        .filter(|item| !categorized.contains(&item.id) && seen.insert(&item.id))
+        .map(|item| item.name.clone())
+        .collect();
+    require_categories(missing)
+}
+
+/// Apply a batch of ingredient changes atomically. `errors` holds the items that
+/// already failed parsing, so one response reports them with the unknown IDs.
+pub(crate) async fn update_ingredients(
+    pool: &sqlx::SqlitePool,
+    updates: Vec<IngredientUpdate>,
+    mut errors: Vec<IngredientUpdateError>,
+    author: String,
+) -> Result<Vec<IngredientUpdate>, ApiError> {
     database::diesel_call(pool, move |conn| {
         conn.immediate_transaction(|conn| {
-            let name = ingredients::table
-                .filter(ingredients::id.eq(&ingredient_id))
-                .filter(ingredients::deleted.eq(0))
-                .select(ingredients::name)
-                .first::<String>(conn)
-                .optional()?
-                .ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
-            diesel::delete(
-                ingredient_categories::table
-                    .filter(ingredient_categories::ingredient_id.eq(&ingredient_id)),
-            )
-            .execute(conn)?;
-            for category in &categories {
-                diesel::insert_into(ingredient_categories::table)
-                    .values((
-                        ingredient_categories::ingredient_id.eq(&ingredient_id),
-                        ingredient_categories::category.eq(category),
-                    ))
-                    .execute(conn)?;
+            let mut names = Vec::new();
+            for update in &updates {
+                let name = ingredients::table
+                    .filter(ingredients::id.eq(&update.ingredient))
+                    .filter(ingredients::deleted.eq(0))
+                    .select(ingredients::name)
+                    .first::<String>(conn)
+                    .optional()?;
+                match name {
+                    Some(name) => names.push(name),
+                    None => errors.push(IngredientUpdateError::not_found(update)),
+                }
             }
-            write_history(
-                conn,
-                &ingredient_id,
-                "categories",
-                &name,
-                &serde_json::json!({"categories": categories}).to_string(),
-                &author,
-            )
+            check_ingredient_updates(errors)?;
+            for (update, name) in updates.iter().zip(&names) {
+                apply_ingredient_update(conn, &update.ingredient, name, update, &author)?;
+            }
+            Ok(updates)
         })
     })
     .await

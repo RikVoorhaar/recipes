@@ -8,16 +8,15 @@ use crate::{
     generate_draft_cover, generate_recipe_cover, get_draft, get_draft_cover, get_ingredient,
     get_recipe, get_revision, list_drafts, list_ingredients, list_recipes, list_revisions,
     list_tags, merge_ingredient, publish_draft, remove_alias, rename_ingredient, save_draft,
-    search_recipes, set_ingredient_categories, set_ingredient_countable, validate_recipe,
-    AliasBody, ApiError, AttachImage, CallerIdentity, DraftWrite, GenerateDraftCover,
-    GenerateRecipeCover, IngredientQuery, MergeBody, NameBody, RecipeService, SearchQuery,
-    GENERATED_COVER_MIME, RECIPE_GUIDELINES,
+    search_recipes, update_ingredients, validate_draft, validate_recipe, AliasBody, ApiError,
+    AttachImage, CallerIdentity, GenerateDraftCover, GenerateRecipeCover, IngredientQuery,
+    MergeBody, NameBody, RecipeService, SearchQuery, GENERATED_COVER_MIME, RECIPE_GUIDELINES,
 };
 
-// Keep the wire name, description, and required fields together. The enum makes
-// dispatch exhaustive while this declaration also supplies the entire catalog.
+// Keep the wire name and description together. The enum makes dispatch exhaustive
+// while this declaration also supplies the entire catalog.
 macro_rules! define_tools {
-    ($( $variant:ident => ($name:literal, $description:literal, $required:literal) ),+ $(,)?) => {
+    ($( $variant:ident => ($name:literal, $description:literal) ),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Tool { $( $variant ),+ }
 
@@ -28,41 +27,40 @@ macro_rules! define_tools {
                 match name { $( $name => Some(Self::$variant), )+ _ => None }
             }
 
-            fn metadata(self) -> (&'static str, &'static str, &'static str) {
-                match self { $( Self::$variant => ($name, $description, $required), )+ }
+            fn metadata(self) -> (&'static str, &'static str) {
+                match self { $( Self::$variant => ($name, $description), )+ }
             }
         }
     };
 }
 
 define_tools! {
-    SearchRecipes => ("search_recipes", "Search recipes using structured filters in query.", ""),
-    ListRecipes => ("list_recipes", "List current recipes.", ""),
-    GetRecipe => ("get_recipe", "Get a recipe by ID.", "id"),
-    SaveDraft => ("save_draft", "Start or revise an owner-private draft. Existing drafts require id and expected_revision; use recipe_id to start an edit.", "document"),
-    GetDraft => ("get_draft", "Read one of your private drafts.", "id"),
-    ListDrafts => ("list_drafts", "List your private drafts.", ""),
-    DiscardDraft => ("discard_draft", "Discard a draft using its expected_revision.", "id,expected_revision"),
-    PublishDraft => ("publish_draft", "Validate and explicitly publish a draft using its expected_revision; optionally select its generated image_ref. Publishing consumes it. After success, share the returned public_url with the user.", "id,expected_revision"),
-    GenerateCover => ("generate_cover", "By default make one cover attempt for a new dish unless the user opts out. Provide exactly one target: draft_id with expected_revision for a private candidate, or recipe_id with base_revision and optional replace for immediate attachment. Inspect a draft preview before explicitly publishing; if generation fails, report it and proceed without a cover when publication was requested.", ""),
-    DeleteRecipe => ("delete_recipe", "Soft-delete a recipe using its current base_revision.", "id,base_revision"),
-    RestoreRecipe => ("restore_recipe", "Restore a soft-deleted recipe using its current base_revision.", "id,base_revision"),
-    ListRevisions => ("list_revisions", "List a recipe's immutable revisions.", "id"),
-    GetRevision => ("get_revision", "Get one immutable recipe revision.", "id,revision"),
-    RestoreRevision => ("restore_revision", "Restore a historical revision as a new current revision; base_revision is required.", "id,revision,base_revision"),
-    AttachImage => ("attach_image", "Attach or replace an uploaded image, requiring base_revision.", "id,base_revision,image_ref"),
-    DetachImage => ("detach_image", "Detach the image, requiring base_revision.", "id,base_revision"),
-    ListIngredients => ("list_ingredients", "List canonical ingredients with aliases and merged names. Recommended: omit q and queries to return all ingredients; alternatively search names with q or multiple queries (union).", ""),
-    GetIngredient => ("get_ingredient", "Get ingredient details and linked recipes.", "id"),
-    AddIngredientAlias => ("add_ingredient_alias", "Add an alias to an ingredient.", "id,alias"),
-    RemoveIngredientAlias => ("remove_ingredient_alias", "Remove an ingredient alias.", "id,alias"),
-    RenameIngredient => ("rename_ingredient", "Rename a canonical ingredient.", "id,name"),
-    SetIngredientCountable => ("set_ingredient_countable", "Mark whether an ingredient is countable (bought and counted in pieces, such as onion, carrot, egg or garlic clove; not sugar or flour). Validation warns when a countable ingredient is given by weight only, without a natural-unit note.", "id,countable"),
-    SetIngredientCategories => ("set_ingredient_categories", "Replace an ingredient's categories, which group it on the public ingredients page. Give one or more category keys (usually one); an empty list removes them. Validation warns about ingredients without a category.", "id,categories"),
-    MergeIngredients => ("merge_ingredients", "Merge this ingredient into a survivor. The survivor keeps the categories of both.", "id,survivor"),
-    ListTags => ("list_tags", "List tags with recipe counts.", ""),
-    ValidateRecipe => ("validate_recipe", "Dry-run Cooklang validation and print-fit check without saving.", "title,servings,body"),
-    GetGuidelines => ("get_guidelines", "Get recipe-writing guidelines. Read before drafting. Workflow: read guidelines, save a draft, read it back and validate, then explicitly publish.", ""),
+    SearchRecipes => ("search_recipes", "Find recipes using structured filters in query. Returns id, slug, title, tags, matched_ingredients and the first 180 characters of the body; use get_recipe for the full recipe."),
+    ListRecipes => ("list_recipes", "List every published recipe in full, bodies included. To review many recipes, call this once instead of get_recipe for each; to find one, use search_recipes."),
+    GetRecipe => ("get_recipe", "Get a recipe in full by ID, including its current revision. Also returns soft-deleted recipes, with deleted set to true."),
+    SaveDraft => ("save_draft", "Start or revise an owner-private draft. Returns the full saved document, its revision and a validation result, so no separate get_draft or validate_recipe call is needed. The draft is saved even when validation has problems: validation then has an error, warnings or print_fit.fits false. To revise a draft, pass id and expected_revision. To edit a published recipe, pass recipe_id: the draft starts as a copy of it. In both cases send only the fields that change; each replaces the whole field (arrays too) and omitted fields are kept."),
+    GetDraft => ("get_draft", "Read one of your private drafts, for example to resume it in a later session. save_draft already returns the saved draft."),
+    ListDrafts => ("list_drafts", "List your private drafts."),
+    DiscardDraft => ("discard_draft", "Discard a draft using its expected_revision."),
+    PublishDraft => ("publish_draft", "Validate and publish a draft using its expected_revision; optionally select its generated image_ref. Every ingredient must have a category: give the missing ones in ingredients, otherwise nothing is published and details.missing_categories lists them. Publish once validation passes, without asking for approval, unless the user asked to keep a draft. Publishing consumes the draft. After success, share the returned public_url with the user."),
+    GenerateCover => ("generate_cover", "By default make one cover attempt for a new dish unless the user opts out. Provide exactly one target: draft_id with expected_revision for a private candidate, or recipe_id with base_revision and optional replace for immediate attachment. Check a draft preview yourself, then publish with its image_ref without asking for approval; the user cannot see the preview. If generation fails, publish without a cover and report it."),
+    DeleteRecipe => ("delete_recipe", "Soft-delete a recipe using its current base_revision."),
+    RestoreRecipe => ("restore_recipe", "Restore a soft-deleted recipe using its current base_revision."),
+    ListRevisions => ("list_revisions", "List a recipe's immutable revisions."),
+    GetRevision => ("get_revision", "Get one immutable recipe revision."),
+    RestoreRevision => ("restore_revision", "Restore a historical revision as a new current revision; base_revision is required."),
+    AttachImage => ("attach_image", "Attach or replace a recipe's image, requiring base_revision. image_ref is an existing img_... reference; there is no MCP upload. To create a cover, use generate_cover."),
+    DetachImage => ("detach_image", "Detach the image, requiring base_revision."),
+    ListIngredients => ("list_ingredients", "List canonical ingredients with aliases and merged names. Recommended: omit q and queries to return all ingredients; alternatively search names with q or multiple queries (union)."),
+    GetIngredient => ("get_ingredient", "Get an ingredient's aliases, categories, countable flag and usage_count, with the IDs of published recipes that use it."),
+    AddIngredientAlias => ("add_ingredient_alias", "Add another name for an ingredient, so recipes using that wording resolve to it."),
+    RemoveIngredientAlias => ("remove_ingredient_alias", "Remove an ingredient alias."),
+    RenameIngredient => ("rename_ingredient", "Rename a canonical ingredient. The old name becomes an alias, so it still resolves."),
+    UpdateIngredients => ("update_ingredients", "Set the categories and/or countable flag of one or more existing ingredients in a single call. For a recipe you are about to publish, use the ingredients argument of publish_draft instead. Send all changes together instead of one call per ingredient. The batch is atomic: if any item is invalid, nothing is saved and the error's details.errors lists every bad item with its index, ingredient, code and message."),
+    MergeIngredients => ("merge_ingredients", "Merge ingredient id into survivor and delete it. Its recipes, aliases and name then resolve to the survivor, which keeps its own countable flag and gets the categories of both. This cannot be undone."),
+    ListTags => ("list_tags", "List tags with recipe counts."),
+    ValidateRecipe => ("validate_recipe", "Validate recipe text without saving anything; save_draft already returns the same result for a draft. Returns slug, scaled ingredients, resolutions (would_create marks new ingredients), warnings and print_fit. Publishing does not check print_fit."),
+    GetGuidelines => ("get_guidelines", "Get recipe-writing guidelines. Read before drafting. Workflow: read guidelines, save a draft and fix any problems in its validation, generate a cover for a new dish, then publish without asking for approval."),
 }
 
 impl Tool {
@@ -86,8 +84,7 @@ impl Tool {
             | DetachImage
             | AddIngredientAlias
             | RemoveIngredientAlias
-            | SetIngredientCountable
-            | SetIngredientCategories => (false, false, true, false),
+            | UpdateIngredients => (false, false, true, false),
         };
         json!({
             "readOnlyHint": read_only,
@@ -103,8 +100,7 @@ fn tools() -> Value {
         Tool::ALL
             .iter()
             .map(|&tool| {
-                let (name, description, required) = tool.metadata();
-                let required: Vec<&str> = required.split(',').filter(|s| !s.is_empty()).collect();
+                let (name, description) = tool.metadata();
                 let title = name
                     .split('_')
                     .map(|word| {
@@ -120,7 +116,7 @@ fn tools() -> Value {
                     "name": name,
                     "title": title,
                     "description": description,
-                    "inputSchema": tool_schema(tool, &required),
+                    "inputSchema": tool_schema(tool),
                     "annotations": tool.annotations()
                 })
             })
@@ -128,40 +124,43 @@ fn tools() -> Value {
     )
 }
 
-fn tool_schema(tool: Tool, required: &[&str]) -> Value {
-    let references = json!({"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}});
-    let defining_ingredients = json!({"type":["array","null"],"description":"Explicit defining ingredients and shared browse categories; null means unreviewed, [] means reviewed with none. Ingredient must occur in the Cooklang body.","items":{"type":"object","properties":{"ingredient":{"type":"string"},"category":{"type":"string"}},"required":["ingredient","category"],"additionalProperties":false}});
-    let recipe_fields = json!({
-        "id":{"type":"string"},
-        "recipe_id":{"type":"string","description":"Published recipe ID to start an edit draft."},
-        "expected_revision":{"type":"integer"},
-        "document":{"type":"object","description":"Draft fields; incomplete documents are allowed.","properties":{"defining_ingredients":defining_ingredients}},
-        "revision":{"type":"string"},
-        "base_revision":{"type":"string"},
-        "slug":{"type":"string","description":"Optional readable URL segment (lowercase letters, digits, single dashes). Defaults to the title; unique across recipes and drafts, never reused or suffixed; stays fixed once assigned."},
-        "title":{"type":"string"},
-        "description":{"type":"string"},
-        "servings":{"type":"integer","minimum":1},
-        "body":{"type":"string"},
-        "tags":{"type":"array","items":{"type":"string"}},
-        "source_url":{"type":["string","null"],"format":"uri"},
-        "references":references,
-        "notes":{"type":["string","null"]},
-        "path":{"type":"string"},
-        "image_ref":{"type":"string"},
-        "draft_id":{"type":"string"},
-        "dish_description":{"type":"string","description":"Short description of the finished dish."},
-        "replace":{"type":"boolean","default":false},
-        "alias":{"type":"string"},
-        "name":{"type":"string"},
-        "survivor":{"type":"string"},
-        "countable":{"type":"boolean","description":"Whether the ingredient is bought and counted in pieces."},
+fn object_schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type":"object",
+        "properties":properties,
+        "required":required,
+        "additionalProperties":false
+    })
+}
+
+/// One ingredient's settings, identified by `key`.
+fn ingredient_settings(key: &str, identifier: Value) -> Value {
+    let mut properties = json!({
         "categories":{
             "type":"array",
             "items":{"type":"string","enum":crate::ingredient_categories::CATEGORIES.iter().map(|category| category.key).collect::<Vec<_>>()},
-            "description":format!("Category keys: {}.", crate::ingredient_categories::describe())
-        }
+            "description":format!("Replaces the whole set, which groups the ingredient on the public ingredients page; usually one key, [] clears it, omit to leave it unchanged. Category keys: {}.", crate::ingredient_categories::describe())
+        },
+        "countable":{"type":"boolean","description":"Whether the ingredient is bought and counted in pieces, such as onion, carrot, egg or garlic clove; not sugar or flour. Omit to leave it unchanged. Validation warns when a countable ingredient is given by weight only, without a natural-unit note."}
     });
+    properties[key] = identifier;
+    let mut schema = object_schema(properties, &[key]);
+    schema["anyOf"] = json!([{"required":["categories"]},{"required":["countable"]}]);
+    schema
+}
+
+/// Each tool lists exactly the arguments it accepts; `check_arguments` rejects
+/// any others.
+fn tool_schema(tool: Tool) -> Value {
+    let references = json!({"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}});
+    let defining_ingredients = json!({"type":["array","null"],"description":"Explicit defining ingredients and shared browse categories; null means unreviewed, [] means reviewed with none. Ingredient must occur in the Cooklang body.","items":{"type":"object","properties":{"ingredient":{"type":"string"},"category":{"type":"string"}},"required":["ingredient","category"],"additionalProperties":false}});
+    let recipe_id = json!({"type":"string","description":"Recipe ID (rcp_...)."});
+    let draft_id = json!({"type":"string","description":"Draft ID."});
+    let ingredient_id = json!({"type":"string","description":"Ingredient ID (ing_...)."});
+    let expected_revision =
+        json!({"type":"integer","minimum":1,"description":"The draft's current revision."});
+    let base_revision = json!({"type":"string","description":"The recipe's current revision ID."});
+    let revision = json!({"type":"string","description":"Revision ID from list_revisions."});
     let search_filters = json!({
         "q":{"type":"string","description":"Substring search across title, description, notes and body."},
         "ingredients":{"type":"string","description":"Comma-separated canonical IDs, names or aliases."},
@@ -173,10 +172,10 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
         "min_servings":{"type":"integer","minimum":1},
         "max_servings":{"type":"integer","minimum":1},
         "has_image":{"type":"boolean"},
-        "include_deleted":{"type":"boolean","default":false},
+        "include_deleted":{"type":"boolean","default":false,"description":"Also return soft-deleted recipes; results do not mark them."},
         "updated_since":{"type":"string","format":"date-time"},
         "sort":{"type":"string","enum":["relevance","title","updated"]},
-        "limit":{"type":"integer","minimum":1,"maximum":200},
+        "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
         "offset":{"type":"integer","minimum":0}
     });
     match tool {
@@ -204,7 +203,7 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
                 "notes":{"type":["string","null"]},
                 "source_url":{"type":["string","null"],"format":"uri"},
                 "references":references,
-                "image_ref":{"type":["string","null"],"description":"Optional opaque uploaded image ref to validate as the candidate attachment."},
+                "image_ref":{"type":["string","null"],"description":"Optional existing img_... reference to validate as the attachment; not a draft cover candidate (dimg_...)."},
                 "body":{"type":"string"},
                 "target_servings":{"type":"integer","minimum":1,"maximum":1000,"description":"Optional servings count for the non-mutating scaled preview; defaults to servings."}
             },
@@ -236,68 +235,130 @@ fn tool_schema(tool: Tool, required: &[&str]) -> Value {
             },
             "additionalProperties":false
         }),
-        Tool::ListRecipes
-        | Tool::GetRecipe
-        | Tool::SaveDraft
-        | Tool::GetDraft
-        | Tool::ListDrafts
-        | Tool::DiscardDraft
-        | Tool::PublishDraft
-        | Tool::DeleteRecipe
-        | Tool::RestoreRecipe
-        | Tool::ListRevisions
-        | Tool::GetRevision
-        | Tool::RestoreRevision
-        | Tool::AttachImage
-        | Tool::DetachImage
-        | Tool::GetIngredient
-        | Tool::AddIngredientAlias
-        | Tool::RemoveIngredientAlias
-        | Tool::RenameIngredient
-        | Tool::SetIngredientCountable
-        | Tool::SetIngredientCategories
-        | Tool::MergeIngredients
-        | Tool::ListTags
-        | Tool::GetGuidelines => json!({
-            "type":"object",
-            "properties":recipe_fields,
-            "required":required,
-            "additionalProperties":true
-        }),
+        Tool::SaveDraft => {
+            let mut document = json!({
+                "slug":{"type":"string","description":"Optional readable URL segment (lowercase letters, digits, single dashes). Defaults to the title; unique across recipes and drafts, never reused or suffixed; stays fixed once assigned."},
+                "title":{"type":"string"},
+                "description":{"type":"string"},
+                "servings":{"type":"integer","minimum":1},
+                "body":{"type":"string","description":"Cooklang method."},
+                "tags":{"type":"array","items":{"type":"string"}},
+                "source_url":{"type":["string","null"],"format":"uri"},
+                "references":references,
+                "notes":{"type":["string","null"]}
+            });
+            document["defining_ingredients"] = defining_ingredients;
+            object_schema(
+                json!({
+                    "id":{"type":"string","description":"Existing draft to revise; requires expected_revision."},
+                    "expected_revision":expected_revision,
+                    "recipe_id":{"type":"string","description":"Published recipe ID to start an edit draft."},
+                    "document":{"type":"object","description":"Recipe fields to save; incomplete documents are allowed.","properties":document}
+                }),
+                &["document"],
+            )
+        }
+        Tool::GetDraft => object_schema(json!({"id":draft_id}), &["id"]),
+        Tool::DiscardDraft => object_schema(
+            json!({"id":draft_id,"expected_revision":expected_revision}),
+            &["id", "expected_revision"],
+        ),
+        Tool::PublishDraft => object_schema(
+            json!({
+                "id":draft_id,
+                "expected_revision":expected_revision,
+                "image_ref":{"type":["string","null"],"description":"Optional cover candidate (dimg_...) returned by generate_cover for this draft. An edit keeps the current cover when omitted."},
+                "ingredients":{
+                    "type":"array",
+                    "items":ingredient_settings("name", json!({"type":"string","description":"Name or alias of an ingredient used in this recipe."})),
+                    "description":"Categories and countable flags to save with the recipe. Required for every new or uncategorized ingredient, which the validation warnings list."
+                }
+            }),
+            &["id", "expected_revision"],
+        ),
+        Tool::GetRecipe | Tool::ListRevisions => object_schema(json!({"id":recipe_id}), &["id"]),
+        Tool::DeleteRecipe | Tool::RestoreRecipe | Tool::DetachImage => object_schema(
+            json!({"id":recipe_id,"base_revision":base_revision}),
+            &["id", "base_revision"],
+        ),
+        Tool::GetRevision => object_schema(
+            json!({"id":recipe_id,"revision":revision}),
+            &["id", "revision"],
+        ),
+        Tool::RestoreRevision => object_schema(
+            json!({"id":recipe_id,"revision":revision,"base_revision":base_revision}),
+            &["id", "revision", "base_revision"],
+        ),
+        Tool::AttachImage => object_schema(
+            json!({
+                "id":recipe_id,
+                "base_revision":base_revision,
+                "image_ref":{"type":"string","description":"Existing img_... reference, for example image.ref of an earlier revision."}
+            }),
+            &["id", "base_revision", "image_ref"],
+        ),
+        Tool::GetIngredient => object_schema(json!({"id":ingredient_id}), &["id"]),
+        Tool::AddIngredientAlias | Tool::RemoveIngredientAlias => object_schema(
+            json!({"id":ingredient_id,"alias":{"type":"string"}}),
+            &["id", "alias"],
+        ),
+        Tool::RenameIngredient => object_schema(
+            json!({"id":ingredient_id,"name":{"type":"string","description":"New canonical name."}}),
+            &["id", "name"],
+        ),
+        Tool::UpdateIngredients => object_schema(
+            json!({"ingredients":{
+                "type":"array",
+                "minItems":1,
+                "items":ingredient_settings("id", ingredient_id),
+                "description":"Ingredients to change, each listed once with categories, countable or both."
+            }}),
+            &["ingredients"],
+        ),
+        Tool::MergeIngredients => object_schema(
+            json!({
+                "id":ingredient_id,
+                "survivor":{"type":"string","description":"ID, name or alias of the ingredient to keep."}
+            }),
+            &["id", "survivor"],
+        ),
+        Tool::ListRecipes | Tool::ListDrafts | Tool::ListTags | Tool::GetGuidelines => {
+            object_schema(json!({}), &[])
+        }
     }
+}
+
+fn check_arguments(tool: Tool, args: &Value) -> Result<(), String> {
+    // Legacy clients may send `[]` or null to tools without arguments; the
+    // handlers report any argument that is missing.
+    let Some(args) = args.as_object() else {
+        return Ok(());
+    };
+    let schema = tool_schema(tool);
+    let accepted = schema["properties"].as_object().expect("tool properties");
+    let unknown: Vec<_> = args
+        .keys()
+        .filter(|key| !accepted.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let (name, _) = tool.metadata();
+    let accepted = if accepted.is_empty() {
+        "it takes no arguments".to_owned()
+    } else {
+        let keys: Vec<_> = accepted.keys().map(String::as_str).collect();
+        format!("accepted: {}", keys.join(", "))
+    };
+    Err(format!(
+        "unsupported {name} argument: {}; {accepted}",
+        unknown.join(", ")
+    ))
 }
 
 fn arguments<T: DeserializeOwned>(args: &Value) -> Result<T, String> {
     serde_json::from_value(args.clone()).map_err(|error| format!("invalid arguments: {error}"))
-}
-
-fn draft_arguments(args: &Value) -> Result<DraftWrite, String> {
-    let mut normalized = args.clone();
-    let object = normalized
-        .as_object_mut()
-        .ok_or_else(|| "invalid arguments: expected an object".to_owned())?;
-    let document = object
-        .entry("document")
-        .or_insert_with(|| Value::Object(Default::default()));
-    let document = document
-        .as_object_mut()
-        .ok_or_else(|| "invalid arguments: document must be an object".to_owned())?;
-    for field in [
-        "slug",
-        "title",
-        "description",
-        "servings",
-        "tags",
-        "source_url",
-        "references",
-        "notes",
-        "body",
-    ] {
-        if let Some(value) = args.get(field) {
-            document.insert(field.to_owned(), value.clone());
-        }
-    }
-    arguments(&normalized)
 }
 
 fn required_text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -382,15 +443,6 @@ fn search_query(value: Option<&Value>) -> Result<SearchQuery, String> {
 }
 
 fn ingredient_query(args: &Value) -> Result<IngredientQuery, String> {
-    let fields = args
-        .as_object()
-        .ok_or("ingredient-list arguments must be an object")?;
-    if let Some(key) = fields
-        .keys()
-        .find(|key| !matches!(key.as_str(), "q" | "queries"))
-    {
-        return Err(format!("unsupported ingredient-list parameter: {key}"));
-    }
     let q = args
         .get("q")
         .map(|value| value.as_str().ok_or("q must be a string"))
@@ -432,9 +484,18 @@ async fn invoke(
 ) -> Result<Vec<Value>, String> {
     let id = || required_text(args, "id");
     let base = || required_text(args, "base_revision");
+    check_arguments(tool, args)?;
     match tool {
         Tool::GetGuidelines => Ok(RECIPE_GUIDELINES.into()),
-        Tool::SaveDraft => result_text(save_draft(service, caller, draft_arguments(args)?).await),
+        Tool::SaveDraft => {
+            let draft = save_draft(service, caller, arguments(args)?).await.map_err(service_error)?;
+            let validation = validate_draft(service, &draft)
+                .await
+                .unwrap_or_else(|error| json!({"error": error}));
+            let mut saved = serde_json::to_value(draft).map_err(|_| "could not encode the tool result")?;
+            saved["validation"] = validation;
+            json_text(saved)
+        }
         Tool::GetDraft => result_text(get_draft(service, caller, id()?).await),
         Tool::ListDrafts => result_text(list_drafts(service, caller).await),
         Tool::DiscardDraft => {
@@ -537,31 +598,12 @@ async fn invoke(
             .map_err(service_error)?;
             Ok(String::new())
         }
-        Tool::SetIngredientCountable => {
-            let countable = args
-                .get("countable")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| "countable must be a boolean".to_owned())?;
-            set_ingredient_countable(service, caller, id()?, countable)
-                .await
-                .map_err(service_error)?;
-            Ok(String::new())
-        }
-        Tool::SetIngredientCategories => {
-            let categories = args
-                .get("categories")
+        Tool::UpdateIngredients => {
+            let items = args
+                .get("ingredients")
                 .and_then(Value::as_array)
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .map(|item| item.as_str().map(str::to_owned))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .ok_or_else(|| "categories must be an array of strings".to_owned())?;
-            let categories = set_ingredient_categories(service, caller, id()?, &categories)
-                .await
-                .map_err(service_error)?;
-            Ok(json!({"categories": categories}).to_string())
+                .ok_or("ingredients must be an array")?;
+            result_text(update_ingredients(service, caller, items).await)
         }
         Tool::MergeIngredients => {
             merge_ingredient(
@@ -588,24 +630,7 @@ async fn invoke_generate_cover(
     caller: &CallerIdentity,
     args: &Value,
 ) -> Result<Vec<Value>, String> {
-    let fields = args
-        .as_object()
-        .ok_or("generate_cover arguments must be an object")?;
-    let has = |key| fields.contains_key(key);
-    let allowed = [
-        "draft_id",
-        "expected_revision",
-        "recipe_id",
-        "base_revision",
-        "replace",
-        "dish_description",
-    ];
-    if let Some(field) = fields
-        .keys()
-        .find(|field| !allowed.contains(&field.as_str()))
-    {
-        return Err(format!("unsupported generate_cover argument: {field}"));
-    }
+    let has = |key| args.get(key).is_some();
     if has("draft_id") == has("recipe_id") {
         return Err("provide exactly one target: draft_id or recipe_id".into());
     }
@@ -895,10 +920,10 @@ mod tests {
 
     #[test]
     fn reference_schema_is_consistent_for_authoring_and_validation() {
-        let draft = tool_schema(Tool::SaveDraft, &["document"]);
-        let validation = tool_schema(Tool::ValidateRecipe, &["title", "servings", "body"]);
+        let draft = tool_schema(Tool::SaveDraft);
+        let validation = tool_schema(Tool::ValidateRecipe);
         assert_eq!(
-            draft["properties"]["references"],
+            draft["properties"]["document"]["properties"]["references"],
             validation["properties"]["references"]
         );
         assert_eq!(
@@ -947,13 +972,27 @@ mod tests {
 
         let listed = rpc(&service, &owner, "tools/list", json!({})).await;
         let catalog = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(catalog.len(), 27);
+        assert_eq!(catalog.len(), 26);
         let mut names = std::collections::HashSet::new();
-        for (entry, tool) in catalog.iter().zip(Tool::ALL) {
+        for (entry, kind) in catalog.iter().zip(Tool::ALL) {
             let name = entry["name"].as_str().unwrap();
             assert!(names.insert(name), "duplicate tool name: {name}");
-            assert_eq!(Tool::parse(name), Some(*tool));
+            assert_eq!(Tool::parse(name), Some(*kind));
             assert!(!entry["title"].as_str().unwrap().is_empty());
+            let schema = &entry["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            for field in schema["required"].as_array().into_iter().flatten() {
+                let field = field.as_str().unwrap();
+                assert!(schema["properties"][field].is_object(), "{name}: {field}");
+            }
+            // Extra arguments are rejected by every tool, before it does anything.
+            let extra = tool(&service, &owner, name, json!({"bogus":1})).await;
+            assert_eq!(extra["isError"], true, "{name}");
+            let message = extra["content"][0]["text"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!("unsupported {name} argument: bogus")),
+                "{message}"
+            );
             let hints = &entry["annotations"];
             for field in [
                 "readOnlyHint",
@@ -964,7 +1003,7 @@ mod tests {
                 assert!(hints[field].is_boolean(), "{name}: missing {field}");
             }
             let read_only = matches!(
-                tool,
+                kind,
                 Tool::SearchRecipes
                     | Tool::ListRecipes
                     | Tool::GetRecipe
@@ -982,20 +1021,20 @@ mod tests {
             assert_eq!(
                 hints["idempotentHint"],
                 !matches!(
-                    tool,
+                    kind,
                     Tool::SaveDraft | Tool::GenerateCover | Tool::RenameIngredient
                 ),
                 "{name}"
             );
             assert_eq!(
                 hints["openWorldHint"],
-                *tool == Tool::GenerateCover,
+                *kind == Tool::GenerateCover,
                 "{name}"
             );
             assert_eq!(
                 hints["destructiveHint"],
                 matches!(
-                    tool,
+                    kind,
                     Tool::SaveDraft
                         | Tool::DiscardDraft
                         | Tool::PublishDraft
@@ -1078,6 +1117,8 @@ mod tests {
             "save_draft",
             json!({"document":{"title":"Soup","servings":2,"body":"Heat @water{1%l}.","author_label":"forged"}}),
         ).await);
+        let mut stored = draft.clone();
+        stored.as_object_mut().unwrap().remove("validation");
         let id = &draft["id"];
         assert_eq!(
             result_json(&tool(&service, &other, "list_drafts", json!({})).await),
@@ -1087,14 +1128,14 @@ mod tests {
             tool(&service, &other, "get_draft", json!({"id":id})).await["isError"],
             true
         );
-        let publish = json!({"id":id,"expected_revision":draft["revision"]});
+        let publish = json!({"id":id,"expected_revision":draft["revision"],"ingredients":[{"name":"water","categories":["liquids"]}]});
         assert_eq!(
             tool(&service, &other, "publish_draft", publish.clone()).await["isError"],
             true
         );
         assert_eq!(
             result_json(&tool(&service, &owner, "get_draft", json!({"id":id})).await),
-            draft
+            stored
         );
         let published = result_json(&tool(&service, &owner, "publish_draft", publish).await);
         assert_eq!(published["recipe"]["author_label"], "cook");
@@ -1123,7 +1164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_draft_applies_top_level_recipe_fields() {
+    async fn save_draft_returns_validation_without_blocking_the_save() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path(), None).await;
         let owner = caller(&service, "Bearer owner-secret").await;
@@ -1132,20 +1173,49 @@ mod tests {
                 &service,
                 &owner,
                 "save_draft",
-                json!({
-                    "title":"Beef tantanmen",
-                    "description":"Creamy peanut ramen",
-                    "servings":2,
-                    "body":"Heat @water{1%l}.",
-                    "document":{}
-                }),
+                json!({"document":{"title":"Soup"}}),
             )
             .await,
         );
-        assert_eq!(draft["document"]["title"], "Beef tantanmen");
-        assert_eq!(draft["document"]["description"], "Creamy peanut ramen");
-        assert_eq!(draft["document"]["servings"], 2);
-        assert_eq!(draft["document"]["body"], "Heat @water{1%l}.");
+        assert_eq!(draft["revision"], 1);
+        assert_eq!(draft["validation"]["error"]["code"], "invalid_request");
+
+        // Fields are merged, and the result matches validate_recipe.
+        let draft = result_json(
+            &tool(
+                &service,
+                &owner,
+                "save_draft",
+                json!({"id":draft["id"],"expected_revision":1,
+                    "document":{"servings":2,"body":"Heat @water{1%l}."}}),
+            )
+            .await,
+        );
+        assert_eq!(draft["document"]["title"], "Soup");
+        assert_eq!(draft["validation"]["print_fit"]["fits"], true);
+        assert_eq!(draft["validation"]["warnings"].as_array().unwrap().len(), 1);
+        let validated = result_json(
+            &tool(
+                &service,
+                &owner,
+                "validate_recipe",
+                json!({"title":"Soup","servings":2,"body":"Heat @water{1%l}.","draft_id":draft["id"]}),
+            )
+            .await,
+        );
+        assert_eq!(draft["validation"], validated);
+
+        let broken = result_json(
+            &tool(
+                &service,
+                &owner,
+                "save_draft",
+                json!({"id":draft["id"],"expected_revision":2,"document":{"servings":0}}),
+            )
+            .await,
+        );
+        assert_eq!(broken["revision"], 3);
+        assert!(broken["validation"]["error"]["message"].is_string());
     }
 
     #[tokio::test]
@@ -1168,7 +1238,7 @@ mod tests {
 
         let draft =
             result_json(&tool(&service, &owner, "save_draft", json!({"document":doc})).await);
-        let args = json!({"id":draft["id"],"expected_revision":1});
+        let args = json!({"id":draft["id"],"expected_revision":1,"ingredients":[{"name":"water","categories":["liquids"]},{"name":"salt","categories":["spices"]}]});
         let published = result_json(&tool(&service, &owner, "publish_draft", args.clone()).await);
         assert_eq!(
             tool(&service, &owner, "publish_draft", args).await["isError"],
@@ -1186,8 +1256,12 @@ mod tests {
             "restore_recipe",
             "restore_revision",
         ] {
-            let args =
-                json!({"id":id,"base_revision":base,"revision":original,"image_ref":"img_test"});
+            let mut args = json!({"id":id,"base_revision":base});
+            match name {
+                "attach_image" => args["image_ref"] = json!("img_test"),
+                "restore_revision" => args["revision"] = original.clone(),
+                _ => {}
+            }
             let first = result_json(&tool(&service, &owner, name, args.clone()).await);
             let count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM recipe_revisions WHERE recipe_id=?")
@@ -1271,7 +1345,7 @@ mod tests {
                 &service,
                 &owner,
                 "publish_draft",
-                json!({"id":first["id"],"expected_revision":1}),
+                json!({"id":first["id"],"expected_revision":1,"ingredients":[{"name":"water","categories":["liquids"]}]}),
             )
             .await,
         );
@@ -1376,6 +1450,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publishing_requires_a_category_for_every_ingredient() {
+        // The file and in-memory databases use separate publish code.
+        for in_memory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let service = if in_memory {
+                let pool = database::connect(std::path::Path::new(":memory:"))
+                    .await
+                    .unwrap();
+                database::migrate(&pool).await.unwrap();
+                configure_tokens(&pool, &["cook:owner-secret".into()])
+                    .await
+                    .unwrap();
+                RecipeService::new(pool, Arc::new(FileImageStorage::new(dir.path())), None)
+            } else {
+                service(dir.path(), None).await
+            };
+            let owner = caller(&service, "Bearer owner-secret").await;
+            let draft = result_json(
+                &tool(
+                    &service,
+                    &owner,
+                    "save_draft",
+                    json!({"document":{"title":"Soup","servings":2,
+                        "body":"Fry @Onion{2} in @oil{10%ml}.\n\nAdd @&Onion{}."}}),
+                )
+                .await,
+            );
+            let publish = |ingredients: Value| {
+                let args =
+                    json!({"id":draft["id"],"expected_revision":1,"ingredients":ingredients});
+                tool(&service, &owner, "publish_draft", args)
+            };
+            let failure = |result: Value| -> Value {
+                assert_eq!(result["isError"], true, "{result}");
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+            };
+
+            let missing = failure(publish(json!([])).await);
+            assert_eq!(
+                missing["details"]["missing_categories"],
+                json!(["Onion", "oil"])
+            );
+            let partial = failure(
+                publish(json!([{"name":"onion","categories":["vegetables"]},{"name":"oil","countable":false}]))
+                    .await,
+            );
+            assert_eq!(partial["details"]["missing_categories"], json!(["oil"]));
+            let bad = failure(
+                publish(json!([{"name":"onion","categories":["vegetables"]},{"name":"garlic","categories":["vegetables"]}]))
+                    .await,
+            );
+            assert_eq!(bad["details"]["errors"][0]["ingredient"], "garlic");
+            let invalid = failure(publish(json!([{"name":"onion","categories":["veg"]}])).await);
+            assert_eq!(invalid["details"]["errors"][0]["index"], 0);
+            // Failures save nothing and keep the draft.
+            assert_eq!(
+                result_json(&tool(&service, &owner, "list_ingredients", json!({})).await),
+                json!([])
+            );
+            assert_eq!(
+                result_json(&tool(&service, &owner, "list_recipes", json!({})).await),
+                json!([])
+            );
+
+            let published = result_json(
+                &publish(json!([
+                    {"name":"onion","categories":["vegetables"],"countable":true},
+                    {"name":"oil","categories":["oils-vinegars"]}
+                ]))
+                .await,
+            );
+            let onion = result_json(
+                &tool(&service, &owner, "list_ingredients", json!({"q":"onion"})).await,
+            );
+            assert_eq!(onion[0]["categories"], json!(["vegetables"]));
+            assert_eq!(onion[0]["countable"], true);
+
+            // Settings already saved are enough for later edits, until cleared.
+            let edit = |servings: u32| {
+                let args = json!({"recipe_id":published["recipe"]["id"],"document":{"title":"Soup",
+                    "servings":servings,"body":"Fry @onion{2} in @oil{10%ml}."}});
+                tool(&service, &owner, "save_draft", args)
+            };
+            let draft = result_json(&edit(4).await);
+            result_json(
+                &tool(
+                    &service,
+                    &owner,
+                    "publish_draft",
+                    json!({"id":draft["id"],"expected_revision":1}),
+                )
+                .await,
+            );
+            result_json(
+                &tool(
+                    &service,
+                    &owner,
+                    "update_ingredients",
+                    json!({"ingredients":[{"id":onion[0]["id"],"categories":[]}]}),
+                )
+                .await,
+            );
+            let draft = result_json(&edit(6).await);
+            let cleared = failure(
+                tool(
+                    &service,
+                    &owner,
+                    "publish_draft",
+                    json!({"id":draft["id"],"expected_revision":1}),
+                )
+                .await,
+            );
+            assert_eq!(cleared["details"]["missing_categories"], json!(["Onion"]));
+        }
+    }
+
+    #[tokio::test]
     async fn in_memory_candidate_survives_draft_edits() {
         let dir = tempfile::tempdir().unwrap();
         let pool = database::connect(std::path::Path::new(":memory:"))
@@ -1449,7 +1640,8 @@ mod tests {
                 &owner,
                 "publish_draft",
                 json!({
-                    "id":id,"expected_revision":2,"image_ref":reference
+                    "id":id,"expected_revision":2,"image_ref":reference,
+                    "ingredients":[{"name":"tomato","categories":["vegetables"]}]
                 }),
             )
             .await,

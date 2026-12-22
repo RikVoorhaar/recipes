@@ -1511,6 +1511,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     assert!(no_match.contains("No recipes"));
     assert!(no_match.contains("Clear filters"));
 
+    clear_categories(&app).await;
     let directory = app.get("/ingredients").await;
     assert_eq!(directory.status(), 200);
     let directory = directory.text().await.unwrap();
@@ -2677,6 +2678,18 @@ async fn ok(app: &support::TestApp, name: &str, arguments: Value) {
     assert_ne!(result["isError"], true, "{result}");
 }
 
+/// Undo the placeholder categories that `mcp::call` adds when publishing.
+async fn clear_categories(app: &support::TestApp) {
+    let listed = tool(app, "list_ingredients", json!({})).await;
+    let items: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!({"id":item["id"],"categories":[]}))
+        .collect();
+    ok(app, "update_ingredients", json!({"ingredients":items})).await;
+}
+
 async fn ingredient_id(app: &support::TestApp, name: &str) -> String {
     let listed = tool(app, "list_ingredients", json!({})).await;
     listed
@@ -2763,8 +2776,8 @@ async fn countable_ingredients_default_off_and_can_be_toggled_by_mcp() {
 
     ok(
         &app,
-        "set_ingredient_countable",
-        json!({"id":onion,"countable":true}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"countable":true}]}),
     )
     .await;
     assert_eq!(
@@ -2787,19 +2800,19 @@ async fn countable_ingredients_default_off_and_can_be_toggled_by_mcp() {
     let bad = call(
         &app,
         "test-secret",
-        "set_ingredient_countable",
-        json!({"id":onion,"countable":"yes"}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"countable":"yes"}]}),
     )
     .await;
     assert_eq!(bad["isError"], true);
     let missing = call(
         &app,
         "test-secret",
-        "set_ingredient_countable",
-        json!({"id":"ing_missing","countable":true}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":"ing_missing","countable":true}]}),
     )
     .await;
-    assert_eq!(error(&missing)["code"], "not_found");
+    assert_eq!(error(&missing)["details"]["errors"][0]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2817,8 +2830,8 @@ async fn validation_warns_when_a_countable_ingredient_is_weight_only() {
     for id in [&onion, &egg] {
         ok(
             &app,
-            "set_ingredient_countable",
-            json!({"id":id,"countable":true}),
+            "update_ingredients",
+            json!({"ingredients":[{"id":id,"countable":true}]}),
         )
         .await;
     }
@@ -2892,6 +2905,7 @@ async fn ingredient_categories_are_set_by_mcp_and_survive_merges() {
         json!({"title":"Soup","servings":2,"body":"@onion{300%g}\n@shallot{20%g}\n@thyme{1%g}"}),
     )
     .await;
+    clear_categories(&app).await;
     let onion = ingredient_id(&app, "onion").await;
     let shallot = ingredient_id(&app, "shallot").await;
     let thyme = ingredient_id(&app, "thyme").await;
@@ -2905,11 +2919,14 @@ async fn ingredient_categories_are_set_by_mcp_and_survive_merges() {
     // Keys are checked, deduplicated and put in display order.
     let set = tool(
         &app,
-        "set_ingredient_categories",
-        json!({"id":onion,"categories":["spices","Vegetables","vegetables"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"categories":["spices","Vegetables","vegetables"]}]}),
     )
     .await;
-    assert_eq!(set["categories"], json!(["vegetables", "spices"]));
+    assert_eq!(
+        set["ingredients"],
+        json!([{"id":onion,"categories":["vegetables","spices"]}])
+    );
     assert_eq!(
         tool(&app, "get_ingredient", json!({"id":onion})).await["categories"],
         json!(["vegetables", "spices"])
@@ -2917,14 +2934,14 @@ async fn ingredient_categories_are_set_by_mcp_and_survive_merges() {
     // Setting replaces the previous set.
     ok(
         &app,
-        "set_ingredient_categories",
-        json!({"id":onion,"categories":["vegetables"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"categories":["vegetables"]}]}),
     )
     .await;
     ok(
         &app,
-        "set_ingredient_categories",
-        json!({"id":shallot,"categories":["vegetables","herbs"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":shallot,"categories":["vegetables","herbs"]}]}),
     )
     .await;
     let listed = tool(&app, "list_ingredients", json!({"q":"onion"})).await;
@@ -2957,38 +2974,140 @@ async fn ingredient_categories_are_set_by_mcp_and_survive_merges() {
     let unknown = call(
         &app,
         "test-secret",
-        "set_ingredient_categories",
-        json!({"id":thyme,"categories":["veg"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":thyme,"categories":["veg"]}]}),
     )
     .await;
     assert_eq!(error(&unknown)["code"], "invalid_request");
     let bad = call(
         &app,
         "test-secret",
-        "set_ingredient_categories",
-        json!({"id":thyme,"categories":"herbs"}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":thyme,"categories":"herbs"}]}),
     )
     .await;
     assert_eq!(bad["isError"], true);
     let missing = call(
         &app,
         "test-secret",
-        "set_ingredient_categories",
-        json!({"id":"ing_missing","categories":["herbs"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":"ing_missing","categories":["herbs"]}]}),
     )
     .await;
-    assert_eq!(error(&missing)["code"], "not_found");
+    assert_eq!(error(&missing)["details"]["errors"][0]["code"], "not_found");
     // An empty list clears the categories.
     ok(
         &app,
-        "set_ingredient_categories",
-        json!({"id":onion,"categories":[]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"categories":[]}]}),
     )
     .await;
     assert_eq!(
         tool(&app, "get_ingredient", json!({"id":onion})).await["categories"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn ingredient_batches_save_everything_or_nothing() {
+    let app = support::TestApp::start().await;
+    publish(
+        &app,
+        json!({"title":"Soup","servings":2,"body":"@onion{300%g}\n@thyme{1%g}\n@salt{1%g}"}),
+    )
+    .await;
+    clear_categories(&app).await;
+    let onion = ingredient_id(&app, "onion").await;
+    let thyme = ingredient_id(&app, "thyme").await;
+    let salt = ingredient_id(&app, "salt").await;
+
+    // Every bad item is reported, whether it fails parsing or lookup.
+    let failed = call(
+        &app,
+        "test-secret",
+        "update_ingredients",
+        json!({"ingredients":[
+            {"id":onion,"categories":["vegetables"],"countable":true},
+            {"id":"ing_missing","countable":true},
+            {"id":thyme,"categories":["veg"]},
+            {"id":onion,"countable":false},
+            {"id":salt},
+            {"id":salt,"category":"spices"},
+            {"countable":true},
+        ]}),
+    )
+    .await;
+    let failed = error(&failed);
+    assert_eq!(failed["code"], "invalid_request");
+    let errors = failed["details"]["errors"].as_array().unwrap();
+    let summary: Vec<_> = errors
+        .iter()
+        .map(|error| json!([error["index"], error["ingredient"], error["code"]]))
+        .collect();
+    assert_eq!(
+        json!(summary),
+        json!([
+            [1, "ing_missing", "not_found"],
+            [2, thyme, "invalid_request"],
+            [3, onion, "invalid_request"],
+            [4, salt, "invalid_request"],
+            [5, salt, "invalid_request"],
+            [6, null, "invalid_request"],
+        ])
+    );
+    let unchanged = tool(&app, "get_ingredient", json!({"id":onion})).await;
+    assert_eq!(unchanged["countable"], false);
+    assert_eq!(unchanged["categories"], json!([]));
+
+    // An unknown ID alone also rolls back the valid items before it.
+    let missing = call(
+        &app,
+        "test-secret",
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"countable":true},{"id":"ing_missing","countable":true}]}),
+    )
+    .await;
+    assert_eq!(missing["isError"], true);
+    assert_eq!(
+        tool(&app, "get_ingredient", json!({"id":onion})).await["countable"],
+        false
+    );
+
+    let saved = tool(
+        &app,
+        "update_ingredients",
+        json!({"ingredients":[
+            {"id":onion,"categories":["vegetables"],"countable":true},
+            {"id":thyme,"categories":["herbs"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        saved["ingredients"],
+        json!([
+            {"id":onion,"categories":["vegetables"],"countable":true},
+            {"id":thyme,"categories":["herbs"]},
+        ])
+    );
+    // Omitted fields keep their value.
+    ok(
+        &app,
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"countable":false}]}),
+    )
+    .await;
+    let onion = tool(&app, "get_ingredient", json!({"id":onion})).await;
+    assert_eq!(onion["countable"], false);
+    assert_eq!(onion["categories"], json!(["vegetables"]));
+
+    let empty = call(
+        &app,
+        "test-secret",
+        "update_ingredients",
+        json!({"ingredients":[]}),
+    )
+    .await;
+    assert_eq!(error(&empty)["code"], "invalid_request");
 }
 
 #[tokio::test]
@@ -2999,12 +3118,13 @@ async fn validation_warns_about_ingredients_without_a_category() {
         json!({"title":"Soup","servings":2,"body":"@onion{2}\n@thyme{1%g}"}),
     )
     .await;
+    clear_categories(&app).await;
     let onion = ingredient_id(&app, "onion").await;
     let thyme = ingredient_id(&app, "thyme").await;
     ok(
         &app,
-        "set_ingredient_categories",
-        json!({"id":onion,"categories":["vegetables"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":onion,"categories":["vegetables"]}]}),
     )
     .await;
     let warnings = all_warnings_for(&app, "@onion{2}\n@thyme{1%g}\n@saffron{1%pinch}").await;
@@ -3013,15 +3133,14 @@ async fn validation_warns_about_ingredients_without_a_category() {
         warnings[0].starts_with("thyme has no category"),
         "{warnings:?}"
     );
-    assert!(warnings[0].contains(&thyme), "{warnings:?}");
     assert!(
         warnings[1].starts_with("saffron is a new ingredient"),
         "{warnings:?}"
     );
     ok(
         &app,
-        "set_ingredient_categories",
-        json!({"id":thyme,"categories":["herbs"]}),
+        "update_ingredients",
+        json!({"ingredients":[{"id":thyme,"categories":["herbs"]}]}),
     )
     .await;
     assert_eq!(

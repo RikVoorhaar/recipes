@@ -369,8 +369,9 @@ async fn registry_alias_rename_merge_and_rebuild_keep_recipe_history_immutable()
     .await;
     assert_eq!(redirected.as_array().unwrap().len(), 1);
     assert_eq!(redirected[0]["id"], tomato);
-    assert_eq!(app.ingredient_history_count(&tomato).await, 5);
-    assert_eq!(app.ingredient_history_count(&tomatoes).await, 2);
+    // Includes the category set when each was first published.
+    assert_eq!(app.ingredient_history_count(&tomato).await, 6);
+    assert_eq!(app.ingredient_history_count(&tomatoes).await, 3);
     let removed_merge_alias = call(
         &app,
         "remove_ingredient_alias",

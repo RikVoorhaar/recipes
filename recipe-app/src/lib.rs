@@ -533,6 +533,17 @@ struct DraftRevision {
     expected_revision: i64,
     #[serde(default)]
     image_ref: Option<String>,
+    /// Categories and countable flags to save with the recipe, by name.
+    #[serde(default)]
+    ingredients: Vec<serde_json::Value>,
+}
+
+impl DraftRevision {
+    fn ingredient_updates(&self) -> Result<Vec<IngredientUpdate>, ApiError> {
+        let (updates, errors) = parse_ingredient_updates(&self.ingredients, "name");
+        check_ingredient_updates(errors)?;
+        Ok(updates)
+    }
 }
 
 #[derive(Deserialize)]
@@ -820,6 +831,7 @@ async fn publish_draft(
             "expected_revision must be positive",
         ));
     }
+    let ingredient_updates = expected.ingredient_updates()?;
     let (write, base_recipe) = diesel_drafts::publish_write(
         &state.pool,
         caller.token_id.clone(),
@@ -840,6 +852,7 @@ async fn publish_draft(
         expected.expected_revision,
         expected.image_ref,
         slug,
+        ingredient_updates,
     )
     .await?;
     let recipe = fetch_revision(&state.pool, &recipe_id, &revision_id)
@@ -2249,6 +2262,25 @@ async fn validate_recipe(
             "minimum_font_size_pt": 8
         }
     }))
+}
+
+/// Validate a saved draft as `validate_recipe` would.
+async fn validate_draft(
+    state: &RecipeService,
+    draft: &DraftDocument,
+) -> Result<serde_json::Value, ApiError> {
+    let mut request: ValidationRequest =
+        serde_json::from_value(draft.document.clone()).map_err(|error| {
+            ApiError::new(
+                "invalid_request",
+                format!("Draft is not ready to publish: {error}"),
+            )
+        })?;
+    request.draft_id = Some(draft.id.clone());
+    request.recipe_id = draft.base_recipe_id.clone();
+    request.image_ref = None;
+    request.target_servings = None;
+    validate_recipe(state, request).await
 }
 
 fn escape_html(value: &str) -> String {
@@ -3880,12 +3912,12 @@ async fn uncategorized_warnings(
                 .map_err(internal_error)?;
                 if !has_category {
                     warnings.push(format!(
-                        "{name} has no category; set one with set_ingredient_categories (id {id})"
+                        "{name} has no category; publish_draft requires one, so pass it in its ingredients argument"
                     ));
                 }
             }
             None => warnings.push(format!(
-                "{name} is a new ingredient; after publishing, give it a category with set_ingredient_categories"
+                "{name} is a new ingredient; publish_draft requires a category for it, so pass one in its ingredients argument"
             )),
         }
     }
@@ -4225,90 +4257,315 @@ async fn rename_ingredient(
     .await
 }
 
-async fn set_ingredient_countable(
+/// One item of an ingredient batch; omitted fields stay unchanged.
+struct IngredientUpdate {
+    index: usize,
+    /// The ID for `update_ingredients`, a name or alias for `publish_draft`.
+    ingredient: String,
+    categories: Option<Vec<String>>,
+    countable: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct IngredientUpdateError {
+    index: usize,
+    ingredient: Option<String>,
+    code: &'static str,
+    message: String,
+}
+
+impl IngredientUpdateError {
+    fn new(update: &IngredientUpdate, code: &'static str, message: &str) -> Self {
+        Self {
+            index: update.index,
+            ingredient: Some(update.ingredient.clone()),
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(update: &IngredientUpdate) -> Self {
+        Self::new(update, "not_found", "Ingredient not found")
+    }
+}
+
+/// Fail the whole batch when any item is bad, listing every bad item.
+fn check_ingredient_updates(mut errors: Vec<IngredientUpdateError>) -> Result<(), ApiError> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    errors.sort_by_key(|error| error.index);
+    Err(ApiError::new(
+        "invalid_request",
+        "Nothing was saved: fix the ingredients in details.errors and resend the whole call",
+    )
+    .with_details(serde_json::json!({"errors": errors})))
+}
+
+/// `key` names the field that identifies the ingredient: `id` or `name`.
+fn parse_ingredient_update(
+    index: usize,
+    item: &serde_json::Value,
+    key: &str,
+) -> Result<IngredientUpdate, String> {
+    let fields = item.as_object().ok_or("item must be an object")?;
+    if let Some(field) = fields
+        .keys()
+        .find(|field| *field != key && !matches!(field.as_str(), "categories" | "countable"))
+    {
+        return Err(format!(
+            "unsupported field: {field}; accepted: {key}, categories, countable"
+        ));
+    }
+    let ingredient = fields
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{key} must be a string"))?;
+    let categories = fields
+        .get("categories")
+        .map(|value| {
+            let keys = value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or("categories must be an array of strings")?;
+            normalize_categories(&keys).map_err(|error| error.message)
+        })
+        .transpose()?;
+    let countable = fields
+        .get("countable")
+        .map(|value| value.as_bool().ok_or("countable must be a boolean"))
+        .transpose()?;
+    if categories.is_none() && countable.is_none() {
+        return Err("give categories, countable or both".into());
+    }
+    Ok(IngredientUpdate {
+        index,
+        ingredient: ingredient.to_owned(),
+        categories,
+        countable,
+    })
+}
+
+fn parse_ingredient_updates(
+    items: &[serde_json::Value],
+    key: &str,
+) -> (Vec<IngredientUpdate>, Vec<IngredientUpdateError>) {
+    let mut updates = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        match parse_ingredient_update(index, item, key) {
+            Ok(update) if !seen.insert(update.ingredient.clone()) => errors.push(
+                IngredientUpdateError::new(&update, "invalid_request", LISTED_TWICE),
+            ),
+            Ok(update) => updates.push(update),
+            Err(message) => errors.push(IngredientUpdateError {
+                index,
+                ingredient: item
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                code: "invalid_request",
+                message,
+            }),
+        }
+    }
+    (updates, errors)
+}
+
+const LISTED_TWICE: &str = "ingredient is listed more than once";
+
+/// An ingredient of the revision being published, after resolving its wording.
+struct PublishedIngredient {
+    normalized_wording: String,
+    id: String,
+    name: String,
+}
+
+/// Match the ingredient settings given to `publish_draft` with the recipe's
+/// ingredients, by wording or canonical name.
+fn match_publish_updates<'a>(
+    updates: &'a [IngredientUpdate],
+    used: &'a [PublishedIngredient],
+) -> Result<Vec<(&'a PublishedIngredient, &'a IngredientUpdate)>, ApiError> {
+    let mut matched = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for update in updates {
+        let wanted = normalize(&update.ingredient);
+        let found = used
+            .iter()
+            .find(|item| item.normalized_wording == wanted || normalize(&item.name) == wanted);
+        match found {
+            None => errors.push(IngredientUpdateError::new(
+                update,
+                "not_found",
+                "not an ingredient of this recipe",
+            )),
+            Some(item) if !seen.insert(&item.id) => errors.push(IngredientUpdateError::new(
+                update,
+                "invalid_request",
+                LISTED_TWICE,
+            )),
+            Some(item) => matched.push((item, update)),
+        }
+    }
+    check_ingredient_updates(errors)?;
+    Ok(matched)
+}
+
+/// Every ingredient of a published recipe needs a category.
+fn require_categories(missing: Vec<String>) -> Result<(), ApiError> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        "invalid_request",
+        format!(
+            "Not published: these ingredients have no category: {}. Pass their categories in the ingredients argument of publish_draft",
+            missing.join(", ")
+        ),
+    )
+    .with_details(serde_json::json!({"missing_categories": missing})))
+}
+
+/// Apply a batch of ingredient changes in one transaction: all items or none.
+async fn update_ingredients(
     s: &RecipeService,
     caller: &CallerIdentity,
-    id: &str,
-    countable: bool,
-) -> Result<(), ApiError> {
-    if database::is_memory(&s.pool) {
-        // In-memory-only SQLx path; see the note in `in_memory_save_draft`.
-        let mut tx = s
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(internal_error)?;
+    items: &[serde_json::Value],
+) -> Result<serde_json::Value, ApiError> {
+    if items.is_empty() {
+        return Err(ApiError::new(
+            "invalid_request",
+            "ingredients must not be empty",
+        ));
+    }
+    let (updates, errors) = parse_ingredient_updates(items, "id");
+    let updates = if database::is_memory(&s.pool) {
+        in_memory_update_ingredients(s, caller, updates, errors).await?
+    } else {
+        persistence::update_ingredients(&s.pool, updates, errors, caller.label.clone()).await?
+    };
+    let saved: Vec<_> = updates
+        .into_iter()
+        .map(|update| {
+            let mut item = serde_json::json!({"id": update.ingredient});
+            if let Some(categories) = update.categories {
+                item["categories"] = categories.into();
+            }
+            if let Some(countable) = update.countable {
+                item["countable"] = countable.into();
+            }
+            item
+        })
+        .collect();
+    Ok(serde_json::json!({"ingredients": saved}))
+}
+
+/// In-memory-only SQLx path; see the note in `in_memory_save_draft`.
+async fn in_memory_update_ingredients(
+    s: &RecipeService,
+    caller: &CallerIdentity,
+    updates: Vec<IngredientUpdate>,
+    mut errors: Vec<IngredientUpdateError>,
+) -> Result<Vec<IngredientUpdate>, ApiError> {
+    let mut tx = s
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let mut names = Vec::new();
+    for update in &updates {
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-                .bind(id)
+                .bind(&update.ingredient)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(internal_error)?;
-        let name = name.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+        match name {
+            Some(name) => names.push(name),
+            None => errors.push(IngredientUpdateError::not_found(update)),
+        }
+    }
+    check_ingredient_updates(errors)?;
+    for (update, name) in updates.iter().zip(&names) {
+        in_memory_apply_ingredient_update(&mut tx, &update.ingredient, name, update, &caller.label)
+            .await?;
+    }
+    tx.commit().await.map_err(internal_error)?;
+    Ok(updates)
+}
+
+async fn in_memory_apply_ingredient_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    name: &str,
+    update: &IngredientUpdate,
+    author: &str,
+) -> Result<(), ApiError> {
+    if let Some(countable) = update.countable {
         sqlx::query("UPDATE ingredients SET countable=? WHERE id=?")
             .bind(countable)
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(internal_error)?;
         let details = serde_json::json!({"countable": countable}).to_string();
-        history(&mut tx, id, "countable", &name, &details, &caller.label).await?;
-        tx.commit().await.map_err(internal_error)?;
-        return Ok(());
+        history(tx, id, "countable", name, &details, author).await?;
     }
-    persistence::set_ingredient_countable(&s.pool, id.to_owned(), countable, caller.label.clone())
-        .await
-}
-
-async fn set_ingredient_categories(
-    s: &RecipeService,
-    caller: &CallerIdentity,
-    id: &str,
-    categories: &[String],
-) -> Result<Vec<String>, ApiError> {
-    let categories = normalize_categories(categories)?;
-    if database::is_memory(&s.pool) {
-        // In-memory-only SQLx path; see the note in `in_memory_save_draft`.
-        let mut tx = s
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(internal_error)?;
-        let name: Option<String> =
-            sqlx::query_scalar("SELECT name FROM ingredients WHERE id=? AND deleted=0")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(internal_error)?;
-        let name = name.ok_or_else(|| ApiError::new("not_found", "Ingredient not found"))?;
+    if let Some(categories) = &update.categories {
         sqlx::query("DELETE FROM ingredient_categories WHERE ingredient_id=?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(internal_error)?;
-        for category in &categories {
+        for category in categories {
             sqlx::query(
                 "INSERT INTO ingredient_categories (ingredient_id, category) VALUES (?, ?)",
             )
             .bind(id)
             .bind(category)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(internal_error)?;
         }
         let details = serde_json::json!({"categories": categories}).to_string();
-        history(&mut tx, id, "categories", &name, &details, &caller.label).await?;
-        tx.commit().await.map_err(internal_error)?;
-        return Ok(categories);
+        history(tx, id, "categories", name, &details, author).await?;
     }
-    persistence::set_ingredient_categories(
-        &s.pool,
-        id.to_owned(),
-        categories.clone(),
-        caller.label.clone(),
-    )
-    .await?;
-    Ok(categories)
+    Ok(())
+}
+
+/// Save the ingredient settings given with a publish, then require a category
+/// on every ingredient. Runs after the revision's ingredients are resolved.
+async fn in_memory_categorize_published(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    revision: &str,
+    updates: &[IngredientUpdate],
+    author: &str,
+) -> Result<(), ApiError> {
+    let used: Vec<_> = sqlx::query_as::<_, (String, String, String)>("SELECT o.normalized_wording, i.id, i.name FROM ingredient_occurrences o JOIN ingredients i ON i.id=o.ingredient_id WHERE o.revision_id=? ORDER BY o.ordinal")
+        .bind(revision)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .map(|(normalized_wording, id, name)| PublishedIngredient { normalized_wording, id, name })
+        .collect();
+    for (item, update) in match_publish_updates(updates, &used)? {
+        in_memory_apply_ingredient_update(tx, &item.id, &item.name, update, author).await?;
+    }
+    let missing = sqlx::query_scalar("SELECT i.name FROM ingredient_occurrences o JOIN ingredients i ON i.id=o.ingredient_id WHERE o.revision_id=? AND NOT EXISTS(SELECT 1 FROM ingredient_categories c WHERE c.ingredient_id=i.id) GROUP BY i.id ORDER BY MIN(o.ordinal)")
+        .bind(revision)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal_error)?;
+    require_categories(missing)
 }
 
 async fn add_alias(
@@ -4916,6 +5173,7 @@ async fn in_memory_publish_draft(
             "expected_revision must be positive",
         ));
     }
+    let ingredient_updates = expected.ingredient_updates()?;
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     // Acquire SQLite's write lock before reading so concurrent publishers serialize
     // instead of both opening deferred read transactions and failing lock upgrade.
@@ -5054,6 +5312,7 @@ async fn in_memory_publish_draft(
             .map_err(internal_error)?;
     }
     derive_revision(&mut tx, &revision_id, &write.body, author).await?;
+    in_memory_categorize_published(&mut tx, &revision_id, &ingredient_updates, author).await?;
     sqlx::query("DELETE FROM recipe_drafts WHERE id=? AND owner_token_id=? AND revision=?")
         .bind(id)
         .bind(owner_id)

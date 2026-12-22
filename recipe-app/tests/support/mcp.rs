@@ -14,8 +14,34 @@ pub async fn tool(
         .expect("tool JSON")
 }
 
-/// Return the tool result, including errors and non-text content.
+/// Return the tool result, including errors and non-text content. Most tests do
+/// not care about categories, so a publish that lacks them is repeated with a
+/// placeholder; use `call_exact` to test the requirement itself.
 pub async fn call(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    name: &str,
+    mut arguments: Value,
+) -> Value {
+    let result = call_exact(client, base, token, name, arguments.clone()).await;
+    let missing = result["content"][0]["text"]
+        .as_str()
+        .filter(|_| name == "publish_draft" && result["isError"] == true)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|error| error["details"]["missing_categories"].as_array().cloned());
+    let Some(missing) = missing else {
+        return result;
+    };
+    arguments["ingredients"] = missing
+        .iter()
+        .map(|name| json!({"name":name,"categories":["baking"]}))
+        .collect();
+    call_exact(client, base, token, name, arguments).await
+}
+
+/// Return the tool result for exactly these arguments.
+pub async fn call_exact(
     client: &reqwest::Client,
     base: &str,
     token: &str,

@@ -128,6 +128,7 @@ body:has(.browse-layout) { background: var(--color-surface); }
 main:has(.browse-layout) { padding-top: var(--space-5); }
 .filter-panel { position: sticky; top: var(--space-4); font-family: var(--font-ui); }
 .filter-sheet-head { display: none; }
+.sheet-backdrop { display: none; }
 .filter-group { margin-bottom: var(--space-4); }
 .filter-group h2 { margin: 0 0 .5rem; color: var(--color-accent-2-text); font: 750 .7rem/1 var(--font-ui); letter-spacing: .12em; text-transform: uppercase; }
 .filter-panel .browse-filters, .filter-panel .sort-form { display: flex; flex-direction: column; align-items: stretch; gap: .1rem; margin: 0; }
@@ -306,6 +307,10 @@ body:has(.ingredients-page), body:has(.graph-page) { background: var(--color-sur
   .filter-panel:target { display: block; position: fixed; z-index: 10; inset: auto 0 0; max-height: 85vh; overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-5); border-radius: var(--radius-card) var(--radius-card) 0 0; background: var(--color-paper); box-shadow: 0 0 0 100vmax #0006; }
   .filter-panel:focus { outline: none; }
   .ingredient-panel:target { inset: auto 0 0; top: auto; right: 0; width: 100%; max-height: 80vh; border-radius: var(--radius-card) var(--radius-card) 0 0; box-shadow: 0 0 0 100vmax #0006; }
+  /* The dimmed area behind a sheet is a link that closes it, so taps do not
+     reach the page underneath. */
+  .filter-panel:target + .sheet-backdrop, .ingredient-panel:target ~ .sheet-backdrop { display: block; position: fixed; z-index: 9; inset: 0; touch-action: none; }
+  .sheet-backdrop { -webkit-tap-highlight-color: transparent; }
   .category-jump { flex-wrap: nowrap; overflow-x: auto; margin: 0 -1rem; padding: 0 1rem 2px; scrollbar-width: none; }
   .category-jump .browse-filter { flex: none; white-space: nowrap; }
   .ingredient-tools input[type="search"] { width: 100%; }
@@ -319,7 +324,7 @@ body:has(.ingredients-page), body:has(.graph-page) { background: var(--color-sur
   .results-count { flex-basis: 100%; order: 3; }
   .filter-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-3); }
   .filter-sheet-head h2 { margin: 0; font: 800 1.35rem/1.1 var(--font-display); }
-  .filter-sheet-done { font: 700 var(--text-small)/1 var(--font-ui); }
+  .filter-sheet-head .panel-close { padding: .5rem .75rem; margin: -.5rem -.75rem -.5rem 0; }
   .quick-filters { display: flex; gap: .4rem; overflow-x: auto; margin: 0 -1rem var(--space-3); padding: 0 1rem 2px; scrollbar-width: none; font: 650 var(--text-small)/1.3 var(--font-ui); }
   .quick-filters::-webkit-scrollbar { display: none; }
   .quick-filters .browse-filter { flex: none; background: var(--color-paper); white-space: nowrap; }

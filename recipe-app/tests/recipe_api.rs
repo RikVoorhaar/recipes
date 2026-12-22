@@ -2084,7 +2084,8 @@ async fn shared_outputs_preserve_timers_tiny_quantities_ranges_notes_tags_and_so
 #[tokio::test]
 async fn oversized_recipe_returns_structured_422_without_a_partial_pdf() {
     let app = support::TestApp::start().await;
-    let body = (0..300)
+    // Three pages at the minimum size: safely over one page without slowing every font-size attempt.
+    let body = (0..40)
         .map(|index| format!("Step {index}: {}", "carefully stir and cook ".repeat(14)))
         .collect::<Vec<_>>()
         .join("\n");

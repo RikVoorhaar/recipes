@@ -1,0 +1,9 @@
+# PDF layout spends most of its time shaping text. Without optimization these
+# two crates make rendering several times slower in debug builds and tests.
+# This lives here, not in Cargo.toml, because the CI cache key includes this file
+# but not the workspace manifest. Release builds are unaffected.
+[profile.dev.package.rustybuzz]
+opt-level = 1
+
+[profile.dev.package.ttf-parser]
+opt-level = 1

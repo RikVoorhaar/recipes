@@ -258,7 +258,7 @@ async fn recipe_page_has_metadata_json_ld_and_alt_text() {
     assert_eq!(ld["description"], "A silky custard.");
     assert_eq!(ld["image"][0], format!("{base}/images/img_seo_fixture"));
     assert_eq!(ld["recipeYield"], "4 servings");
-    assert_eq!(ld["recipeCategory"], "dessert");
+    assert_eq!(ld["recipeCategory"], "Dessert");
     assert_eq!(ld["keywords"], "dessert, quick");
     assert!(ld["datePublished"].as_str().unwrap().len() == 10);
     assert!(ld["recipeIngredient"].as_array().unwrap().len() >= 2);
@@ -299,7 +299,7 @@ async fn json_ld_omits_fields_without_data_and_escapes_script_text() {
         .await
         .unwrap();
     let ld = json_ld(&html);
-    for missing in ["image", "description", "keywords", "recipeCategory"] {
+    for missing in ["image", "description", "recipeCuisine"] {
         assert!(ld.get(missing).is_none(), "{missing}");
     }
     assert_eq!(ld["name"], "Plain </script><b>");

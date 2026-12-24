@@ -763,6 +763,7 @@ mod tests {
             base_servings: 2,
             servings: 2,
             tags: vec![],
+            cuisine: None,
             image: None,
             ingredients: vec![],
             gather_ingredients: (0..32)

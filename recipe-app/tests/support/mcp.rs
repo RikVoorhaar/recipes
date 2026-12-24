@@ -14,9 +14,40 @@ pub async fn tool(
         .expect("tool JSON")
 }
 
+const DISH_TYPES: [&str; 6] = [
+    "main dish",
+    "side dish",
+    "dessert",
+    "bread",
+    "drink",
+    "condiment",
+];
+
+/// Add a placeholder dish type to tags that have none. `new` recipes get one
+/// even without a tags field; an edit without it keeps the recipe's tags.
+fn add_dish_type(recipe: &mut Value, new: bool) {
+    let Some(recipe) = recipe.as_object_mut() else {
+        return;
+    };
+    if new {
+        recipe.entry("tags").or_insert_with(|| json!([]));
+    }
+    let Some(tags) = recipe.get_mut("tags").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_dish = tags
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|tag| DISH_TYPES.contains(&tag.to_lowercase().as_str()));
+    if !has_dish {
+        tags.push("Side dish".into());
+    }
+}
+
 /// Return the tool result, including errors and non-text content. Most tests do
-/// not care about categories, so a publish that lacks them is repeated with a
-/// placeholder; use `call_exact` to test the requirement itself.
+/// not care about dish types and categories, so recipes without a dish type get
+/// a placeholder, and a publish that lacks categories is repeated with one; use
+/// `call_exact` to test the requirements themselves.
 pub async fn call(
     client: &reqwest::Client,
     base: &str,
@@ -24,6 +55,14 @@ pub async fn call(
     name: &str,
     mut arguments: Value,
 ) -> Value {
+    match name {
+        "save_draft" => {
+            let new = arguments["id"].is_null() && arguments["recipe_id"].is_null();
+            add_dish_type(&mut arguments["document"], new);
+        }
+        "validate_recipe" => add_dish_type(&mut arguments, true),
+        _ => {}
+    }
     let result = call_exact(client, base, token, name, arguments.clone()).await;
     let missing = result["content"][0]["text"]
         .as_str()

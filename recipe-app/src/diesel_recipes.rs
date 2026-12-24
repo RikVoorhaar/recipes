@@ -23,6 +23,7 @@ struct RevisionRecord {
     image_ref: Option<String>,
     reference_json: String,
     defining_ingredients: Option<String>,
+    cuisine: Option<String>,
 }
 
 impl RevisionRecord {
@@ -46,6 +47,7 @@ impl From<RevisionRecord> for RevisionRow {
             servings: record.servings,
             tags: record.tags,
             defining_ingredients: record.defining_ingredients,
+            cuisine: record.cuisine,
             source_url: record.source_url,
             reference_json: record.reference_json,
             notes: record.notes,

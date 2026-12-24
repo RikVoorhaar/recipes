@@ -854,7 +854,8 @@ async fn complete_workflow_for_both_headers_and_private_drafts() {
             true
         );
         let title = format!("Tomato soup {value}");
-        let document = json!({"title":title,"servings":2,"body":"Cook @tomato{2}."});
+        let document =
+            json!({"title":title,"tags":["Main dish"],"servings":2,"body":"Cook @tomato{2}."});
         let draft = tool_json(
             &tool(
                 &client,
@@ -888,7 +889,7 @@ async fn complete_workflow_for_both_headers_and_private_drafts() {
                 header,
                 value,
                 "validate_recipe",
-                json!({"title":title,"servings":2,"body":"Cook @tomato{2}.","draft_id":draft["id"]})
+                json!({"title":title,"tags":["Main dish"],"servings":2,"body":"Cook @tomato{2}.","draft_id":draft["id"]})
             )
             .await["isError"],
             true

@@ -154,6 +154,8 @@ fn ingredient_settings(key: &str, identifier: Value) -> Value {
 fn tool_schema(tool: Tool) -> Value {
     let references = json!({"type":"array","description":"Credits: name and optional HTTP(S) url or published recipe_id.","items":{"type":"object","properties":{"name":{"type":"string"},"url":{"type":["string","null"]},"recipe_id":{"type":["string","null"]}},"required":["name"],"additionalProperties":false}});
     let defining_ingredients = json!({"type":["array","null"],"description":"Explicit defining ingredients and shared browse categories; null means unreviewed, [] means reviewed with none. Ingredient must occur in the Cooklang body.","items":{"type":"object","properties":{"ingredient":{"type":"string"},"category":{"type":"string"}},"required":["ingredient","category"],"additionalProperties":false}});
+    let cuisine = json!({"type":["object","null"],"description":"Optional cuisine, shown with its country's flag; null or omitted when none is clear. At most one, and never also a tag.","properties":{"name":{"type":"string","description":"For example Dutch or South African. A name already in use keeps its spelling and country."},"country":{"type":["string","null"],"description":"Flag to show: a two-letter ISO 3166-1 code such as nl, or gb-eng, gb-nir, gb-sct, gb-wls, es-ct, es-ga or es-pv. Required for a cuisine no other recipe has."}},"required":["name"],"additionalProperties":false});
+    let tags = json!({"type":"array","items":{"type":"string"},"description":"Needs at least one dish type to publish: Main dish, Side dish, Dessert, Bread, Drink or Condiment."});
     let recipe_id = json!({"type":"string","description":"Recipe ID (rcp_...)."});
     let draft_id = json!({"type":"string","description":"Draft ID."});
     let ingredient_id = json!({"type":"string","description":"Ingredient ID (ing_...)."});
@@ -169,6 +171,7 @@ fn tool_schema(tool: Tool) -> Value {
         "tags":{"type":"string","description":"Comma-separated tags."},
         "tag_mode":{"type":"string","enum":["all","any"]},
         "exclude_tags":{"type":"string","description":"Comma-separated tags to exclude."},
+        "cuisine":{"type":"string","description":"Cuisine name, for example Italian."},
         "min_servings":{"type":"integer","minimum":1},
         "max_servings":{"type":"integer","minimum":1},
         "has_image":{"type":"boolean"},
@@ -198,7 +201,8 @@ fn tool_schema(tool: Tool) -> Value {
                 "title":{"type":"string"},
                 "description":{"type":"string"},
                 "servings":{"type":"integer","minimum":1},
-                "tags":{"type":"array","items":{"type":"string"}},
+                "tags":tags,
+                "cuisine":cuisine,
                 "defining_ingredients":defining_ingredients,
                 "notes":{"type":["string","null"]},
                 "source_url":{"type":["string","null"],"format":"uri"},
@@ -242,7 +246,8 @@ fn tool_schema(tool: Tool) -> Value {
                 "description":{"type":"string"},
                 "servings":{"type":"integer","minimum":1},
                 "body":{"type":"string","description":"Cooklang method."},
-                "tags":{"type":"array","items":{"type":"string"}},
+                "tags":tags,
+                "cuisine":cuisine,
                 "source_url":{"type":["string","null"],"format":"uri"},
                 "references":references,
                 "notes":{"type":["string","null"]}
@@ -428,6 +433,7 @@ fn search_query(value: Option<&Value>) -> Result<SearchQuery, String> {
             | "exclude_ingredients"
             | "tags"
             | "exclude_tags"
+            | "cuisine"
             | "updated_since" => value.is_string(),
             "ingredient_mode" | "tag_mode" => matches!(value.as_str(), Some("all" | "any")),
             "sort" => matches!(value.as_str(), Some("relevance" | "title" | "updated")),
@@ -1115,7 +1121,7 @@ mod tests {
             &service,
             &owner,
             "save_draft",
-            json!({"document":{"title":"Soup","servings":2,"body":"Heat @water{1%l}.","author_label":"forged"}}),
+            json!({"document":{"title":"Soup","tags":["Main dish"],"servings":2,"body":"Heat @water{1%l}.","author_label":"forged"}}),
         ).await);
         let mut stored = draft.clone();
         stored.as_object_mut().unwrap().remove("validation");
@@ -1173,7 +1179,7 @@ mod tests {
                 &service,
                 &owner,
                 "save_draft",
-                json!({"document":{"title":"Soup"}}),
+                json!({"document":{"title":"Soup","tags":["Main dish"]}}),
             )
             .await,
         );
@@ -1199,7 +1205,7 @@ mod tests {
                 &service,
                 &owner,
                 "validate_recipe",
-                json!({"title":"Soup","servings":2,"body":"Heat @water{1%l}.","draft_id":draft["id"]}),
+                json!({"title":"Soup","tags":["Main dish"],"servings":2,"body":"Heat @water{1%l}.","draft_id":draft["id"]}),
             )
             .await,
         );
@@ -1223,7 +1229,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path(), None).await;
         let owner = caller(&service, "Bearer owner-secret").await;
-        let doc = json!({"title":"Soup","servings":2,"body":"Heat @water and @salt."});
+        let doc = json!({"title":"Soup","tags":["Main dish"],"servings":2,"body":"Heat @water and @salt."});
         let discarded =
             result_json(&tool(&service, &owner, "save_draft", json!({"document":{}})).await);
         let args = json!({"id":discarded["id"],"expected_revision":1});
@@ -1334,7 +1340,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path(), None).await;
         let owner = caller(&service, "Bearer owner-secret").await;
-        let args = json!({"document":{"title":"Soup","servings":2,"body":"Heat @water."}});
+        let args = json!({"document":{"title":"Soup","tags":["Main dish"],"servings":2,"body":"Heat @water."}});
         let first = result_json(&tool(&service, &owner, "save_draft", args.clone()).await);
         let mut other = args;
         other["document"]["title"] = json!("Other soup");
@@ -1472,7 +1478,7 @@ mod tests {
                     &service,
                     &owner,
                     "save_draft",
-                    json!({"document":{"title":"Soup","servings":2,
+                    json!({"document":{"title":"Soup","tags":["Main dish"],"servings":2,
                         "body":"Fry @Onion{2} in @oil{10%ml}.\n\nAdd @&Onion{}."}}),
                 )
                 .await,
@@ -1588,7 +1594,7 @@ mod tests {
                 &owner,
                 "save_draft",
                 json!({
-                    "document":{"title":"Soup","servings":2,"body":"@tomato{200%g}"}
+                    "document":{"title":"Soup","tags":["Main dish"],"servings":2,"body":"@tomato{200%g}"}
                 }),
             )
             .await,

@@ -613,3 +613,79 @@ async fn slug_migration_backfills_titles_and_suffixes_only_collisions() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn cuisine_migration_moves_known_tags_of_current_revisions() {
+    let temp = TempDir::new().unwrap();
+    let migrations = temp.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("0016_") {
+            continue;
+        }
+        std::fs::copy(entry.path(), migrations.join(entry.file_name())).unwrap();
+    }
+    let pool = database::connect(&temp.path().join("cuisine.sqlite"))
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    for (id, current, tags) in [
+        ("rcp_a", "rev_a2", r#"["Main dish","Dutch"]"#),
+        ("rcp_a", "rev_a1", r#"["Main dish","Dutch"]"#),
+        ("rcp_b", "rev_b", r#"["south african","Quick","Main dish"]"#),
+        ("rcp_c", "rev_c", r#"["Bread","baking"]"#),
+        ("rcp_d", "rev_d", "[]"),
+        ("rcp_e", "rev_e", r#"["Thai"]"#),
+    ] {
+        sqlx::query("INSERT OR IGNORE INTO recipes(id,current_revision_id,slug) VALUES(?,?,?)")
+            .bind(id)
+            .bind(current)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO recipe_revisions(id,recipe_id,created_at,author_label,title,description,servings,tags,body) VALUES(?,?,'2026-01-01T00:00:00Z','cook','Dish','',1,?,'water')")
+            .bind(current)
+            .bind(id)
+            .bind(tags)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    database::migrate(&pool).await.unwrap();
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, tags, cuisine FROM recipe_revisions ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let expected = [
+        ("rev_a1", r#"["Main dish","Dutch"]"#, None),
+        (
+            "rev_a2",
+            r#"["Main dish"]"#,
+            Some(r#"{"name":"Dutch","country":"nl"}"#),
+        ),
+        (
+            "rev_b",
+            r#"["Quick","Main dish"]"#,
+            Some(r#"{"name":"South African","country":"za"}"#),
+        ),
+        ("rev_c", r#"["Bread","baking"]"#, None),
+        ("rev_d", "[]", None),
+        ("rev_e", "[]", Some(r#"{"name":"Thai","country":"th"}"#)),
+    ];
+    assert_eq!(
+        rows,
+        expected.map(|(id, tags, cuisine)| (
+            id.to_owned(),
+            tags.to_owned(),
+            cuisine.map(str::to_owned)
+        ))
+    );
+}

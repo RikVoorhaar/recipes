@@ -120,6 +120,7 @@ diesel::table! {
         image_ref -> Nullable<Text>,
         reference_json -> Text,
         defining_ingredients -> Nullable<Text>,
+        cuisine -> Nullable<Text>,
     }
 }
 

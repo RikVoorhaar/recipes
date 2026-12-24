@@ -33,6 +33,7 @@ serde_yaml = "0.9"
 tempfile = "3"
 base64 = "0.22"
 regex = "1"
+include_dir = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]

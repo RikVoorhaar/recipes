@@ -32,3 +32,11 @@ pyftsubset inst.ttf --unicodes="U+0020-007E,U+00A0-00FF,U+2018-201D,U+2026,U+201
 ```
 
 It is only used by the website; PDFs use Lora.
+
+## Country flags (cuisines)
+
+`flags/` holds the 4:3 flags of [flag-icons](https://github.com/lipis/flag-icons)
+7.9.0 (MIT, see `flags-LICENSE.txt`), minified with SVGO 3. It has every
+two-letter code except the placeholder `xx`, plus the flags of England, Northern Ireland, Scotland, Wales,
+Catalonia, Galicia and the Basque Country. A file's name is the country code a
+cuisine can use, and the files are compiled into the application.

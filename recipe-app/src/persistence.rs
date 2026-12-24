@@ -65,6 +65,7 @@ struct NewRevision<'a> {
     servings: i64,
     tags: &'a str,
     defining_ingredients: Option<&'a str>,
+    cuisine: Option<&'a str>,
     source_url: Option<&'a str>,
     reference_json: &'a str,
     notes: Option<&'a str>,
@@ -298,6 +299,7 @@ fn insert_revision(
         .map(serde_json::to_string)
         .transpose()
         .map_err(internal_error)?;
+    let cuisine = crate::cuisine::encode(write.cuisine.as_ref())?;
     let references = serde_json::to_string(&write.references).map_err(internal_error)?;
     diesel::insert_into(recipe_revisions::table)
         .values(&NewRevision {
@@ -310,6 +312,7 @@ fn insert_revision(
             servings: i64::from(write.servings),
             tags: &tags,
             defining_ingredients: defining.as_deref(),
+            cuisine: cuisine.as_deref(),
             source_url: write.source_url.as_deref(),
             reference_json: &references,
             notes: write.notes.as_deref(),
@@ -498,6 +501,7 @@ pub(crate) async fn publish_draft(
     expected: i64,
     selected_image: Option<String>,
     slug: String,
+    cuisine: Option<crate::cuisine::Cuisine>,
     ingredient_updates: Vec<IngredientUpdate>,
 ) -> Result<(String, String), ApiError> {
     database::diesel_call(pool, move |conn| {
@@ -533,13 +537,14 @@ pub(crate) async fn publish_draft(
             }
             let value: serde_json::Value =
                 serde_json::from_str(&draft.2).map_err(internal_error)?;
-            let write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
+            let mut write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
                 ApiError::new(
                     "invalid_request",
                     "Draft is incomplete; title, servings, and body are required",
                 )
             })?;
             crate::validate_write(&write)?;
+            write.cuisine = cuisine;
             if let Some(reference) = selected_image.as_deref() {
                 let candidate = draft_cover_candidates::table
                     .filter(draft_cover_candidates::image_ref.eq(reference))

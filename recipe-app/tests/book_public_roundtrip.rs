@@ -33,7 +33,7 @@ async fn publish(base: &str, document: Value) -> Value {
 async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     let source = support::TestApp::start().await;
     let base = source.url("");
-    let seed = publish(&base, json!({"title":"Tomato soup","description":"A warming lunch","servings":2,"tags":["soup"],"source_url":"https://example.org/legacy","references":[{"name":"Grandma’s notebook"},{"name":"Web","url":"https://example.org/web"}],"body":"Cook @tomato{200%g} with @salt{2%g}."})).await;
+    let seed = publish(&base, json!({"title":"Tomato soup","description":"A warming lunch","servings":2,"tags":["soup"],"cuisine":{"name":"Italian","country":"it"},"source_url":"https://example.org/legacy","references":[{"name":"Grandma’s notebook"},{"name":"Web","url":"https://example.org/web"}],"body":"Cook @tomato{200%g} with @salt{2%g}."})).await;
     sqlx::query("UPDATE recipe_revisions SET created_at='2020-01-02T00:00:00Z' WHERE id=?")
         .bind(seed["revision"].as_str().unwrap())
         .execute(source.pool())
@@ -123,6 +123,7 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
         .split_once("\n---\n")
         .unwrap();
     assert!(front.contains("Grandma’s notebook"));
+    assert!(front.contains("cuisine:\n  name: Italian\n  country: it"));
     let metadata: serde_yaml::Value = serde_yaml::from_str(front).unwrap();
     assert_eq!(
         metadata["added_at"].as_str(),
@@ -161,6 +162,7 @@ async fn public_and_mcp_outputs_survive_readable_book_roundtrip() {
     for path in [
         "/".to_owned(),
         "/recipes?tag=soup".to_owned(),
+        "/recipes?cuisine=italian".to_owned(),
         "/ingredients".to_owned(),
         format!("/recipes/{id}"),
         format!("/recipes/{id}?servings=4"),

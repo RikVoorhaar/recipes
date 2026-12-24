@@ -2,6 +2,7 @@ pub mod book_archive;
 pub mod book_snapshot;
 pub mod config;
 pub mod cover;
+mod cuisine;
 pub mod database;
 mod diesel_auth;
 mod diesel_drafts;
@@ -32,6 +33,7 @@ use axum::{
 };
 use cooklang::CooklangParser;
 use cover::Generator;
+use cuisine::Cuisine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
@@ -222,6 +224,7 @@ fn app_router(
         )
         .route("/assets/Lora.ttf", get(public_font))
         .route("/assets/BricolageGrotesque.woff2", get(public_display_font))
+        .route("/assets/flags/:file", get(cuisine::public_flag))
         .route("/tags/:tag", get(public_tag))
         .route("/recipes/:id", get(public_recipe))
         .route("/images/:ref", get(get_image))
@@ -435,6 +438,8 @@ pub struct RecipeDocument {
     #[serde(default)]
     pub defining_ingredients: Option<Vec<DefiningIngredient>>,
     #[serde(default)]
+    pub cuisine: Option<Cuisine>,
+    #[serde(default)]
     pub source_url: Option<String>,
     #[serde(default)]
     pub references: Vec<RecipeReference>,
@@ -469,6 +474,8 @@ pub struct RecipeWrite {
     pub tags: Vec<String>,
     #[serde(default)]
     pub defining_ingredients: Option<Vec<DefiningIngredient>>,
+    #[serde(default)]
+    pub cuisine: Option<Cuisine>,
     #[serde(default)]
     pub source_url: Option<String>,
     #[serde(default)]
@@ -562,6 +569,7 @@ struct RevisionRow {
     servings: i64,
     tags: String,
     defining_ingredients: Option<String>,
+    cuisine: Option<String>,
     source_url: Option<String>,
     reference_json: String,
     notes: Option<String>,
@@ -592,6 +600,7 @@ impl RevisionRow {
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(internal_error)?,
+            cuisine: cuisine::decode(self.cuisine.as_deref())?,
             source_url: self.source_url,
             references: decode_references(&self.reference_json).map_err(internal_error)?,
             notes: self.notes,
@@ -606,7 +615,7 @@ impl RevisionRow {
     }
 }
 
-const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label, r.title, r.description, r.servings, r.tags, r.defining_ingredients, r.source_url, r.reference_json, r.notes, r.body, r.deleted, r.image_ref, (SELECT slug FROM recipes WHERE id = r.recipe_id) AS slug";
+const REVISION_COLUMNS: &str = "r.id, r.recipe_id, r.created_at, r.author_label, r.title, r.description, r.servings, r.tags, r.defining_ingredients, r.cuisine, r.source_url, r.reference_json, r.notes, r.body, r.deleted, r.image_ref, (SELECT slug FROM recipes WHERE id = r.recipe_id) AS slug";
 
 async fn save_draft(
     state: &RecipeService,
@@ -839,10 +848,14 @@ async fn publish_draft(
         expected.expected_revision,
     )
     .await?;
-    let warnings = state.parse_body(&write.body)?;
-    let slug = {
+    let mut warnings = state.parse_body(&write.body)?;
+    let (slug, cuisine) = {
         let mut conn = state.pool.acquire().await.map_err(internal_error)?;
-        slug::resolve(&mut conn, &write, base_recipe.as_deref(), Some(id)).await?
+        let (cuisine, warning) =
+            cuisine::resolve(&mut conn, &write, base_recipe.as_deref()).await?;
+        warnings.extend(warning);
+        let slug = slug::resolve(&mut conn, &write, base_recipe.as_deref(), Some(id)).await?;
+        (slug, cuisine)
     };
     let (recipe_id, revision_id) = persistence::publish_draft(
         &state.pool,
@@ -852,6 +865,7 @@ async fn publish_draft(
         expected.expected_revision,
         expected.image_ref,
         slug,
+        cuisine,
         ingredient_updates,
     )
     .await?;
@@ -915,6 +929,7 @@ async fn append_state_revision(
             .map(serde_json::from_str)
             .transpose()
             .map_err(internal_error)?,
+        cuisine: cuisine::decode(source.cuisine.as_deref())?,
         source_url: source.source_url,
         references: decode_references(&source.reference_json).map_err(internal_error)?,
         notes: source.notes,
@@ -1019,6 +1034,7 @@ struct ScaledRecipe {
     base_servings: u32,
     servings: u32,
     tags: Vec<String>,
+    cuisine: Option<Cuisine>,
     image: Option<ImageReference>,
     ingredients: Vec<ScaledIngredient>,
     #[serde(skip)]
@@ -1160,6 +1176,7 @@ fn scaled_view_with<T>(
         base_servings: base,
         servings: target,
         tags: serde_json::from_str(&row.tags).unwrap_or_default(),
+        cuisine: cuisine::decode(row.cuisine.as_deref())?,
         image: row.image_ref.clone().map(|reference| ImageReference {
             url: format!("/images/{reference}"),
             r#ref: reference,
@@ -2123,6 +2140,8 @@ struct ValidationRequest {
     #[serde(default)]
     defining_ingredients: Option<Vec<DefiningIngredient>>,
     #[serde(default)]
+    cuisine: Option<Cuisine>,
+    #[serde(default)]
     image_ref: Option<String>,
     /// Explicit slug to check; defaults to the one derived from the title.
     #[serde(default)]
@@ -2149,6 +2168,7 @@ async fn validate_recipe(
         servings: request.servings,
         tags: request.tags.clone(),
         defining_ingredients: request.defining_ingredients.clone(),
+        cuisine: request.cuisine.clone(),
         source_url: request.source_url.clone(),
         references: request.references.clone(),
         notes: request.notes.clone(),
@@ -2171,6 +2191,8 @@ async fn validate_recipe(
             }
             (None, None) => None,
         };
+        let (_, warning) = cuisine::resolve(&mut conn, &write, recipe_id.as_deref()).await?;
+        warnings.extend(warning);
         slug::resolve(
             &mut conn,
             &write,
@@ -2215,6 +2237,7 @@ async fn validate_recipe(
         servings: request.servings as i64,
         tags: serde_json::to_string(&request.tags).map_err(internal_error)?,
         defining_ingredients: None,
+        cuisine: None,
         source_url: request.source_url,
         reference_json: serde_json::to_string(&request.references).map_err(internal_error)?,
         notes: request.notes,
@@ -2442,15 +2465,55 @@ fn public_page_with_search(
     ))
 }
 
-const DISH_TYPES: &[(&str, Option<&str>)] = &[
-    ("All", None),
-    ("Main dish", Some("main dish")),
-    ("Side dish", Some("side dish")),
-    ("Dessert", Some("dessert")),
-    ("Bread", Some("bread")),
-    ("Drink", Some("drink")),
-    ("Condiment", Some("condiment")),
+/// A controlled kind of dish, set as a recipe tag.
+struct DishType {
+    label: &'static str,
+    /// The normalized tag.
+    tag: &'static str,
+    /// CSS class that sets the `--dish` colour.
+    class: &'static str,
+}
+
+const DISH_TYPES: &[DishType] = &[
+    DishType {
+        label: "Main dish",
+        tag: "main dish",
+        class: "dish-main",
+    },
+    DishType {
+        label: "Side dish",
+        tag: "side dish",
+        class: "dish-side",
+    },
+    DishType {
+        label: "Dessert",
+        tag: "dessert",
+        class: "dish-dessert",
+    },
+    DishType {
+        label: "Bread",
+        tag: "bread",
+        class: "dish-bread",
+    },
+    DishType {
+        label: "Drink",
+        tag: "drink",
+        class: "dish-drink",
+    },
+    DishType {
+        label: "Condiment",
+        tag: "condiment",
+        class: "dish-condiment",
+    },
 ];
+
+/// The dish type that represents a recipe: the first in list order if it has
+/// several.
+fn dish_type(tags: &[String]) -> Option<&'static DishType> {
+    DISH_TYPES
+        .iter()
+        .find(|dish| tags.iter().any(|tag| normalize(tag) == dish.tag))
+}
 
 /// Filters on the recipe index, parsed from the query string. `tag` may repeat:
 /// at most one dish type plus any number of other recipe tags, all of which a
@@ -2465,6 +2528,8 @@ struct Browse {
     tags: Vec<String>,
     /// Normalized defining-ingredient category; only used with "main dish".
     category: Option<String>,
+    /// Normalized cuisine name.
+    cuisine: Option<String>,
     quick: bool,
     newest: bool,
 }
@@ -2485,6 +2550,7 @@ impl Browse {
                 "q" => browse.q = value.to_owned(),
                 "tag" if !value.is_empty() => browse.add_tag(value),
                 "category" if !value.is_empty() => category = Some(normalize(value)),
+                "cuisine" if !value.is_empty() => browse.cuisine = Some(normalize(value)),
                 "quick" => browse.quick |= value == "true",
                 "sort" => browse.newest = value == "added",
                 _ => {}
@@ -2505,10 +2571,7 @@ impl Browse {
         let tag = normalize(tag);
         if tag == "quick" {
             self.quick = true;
-        } else if DISH_TYPES
-            .iter()
-            .any(|(_, value)| *value == Some(tag.as_str()))
-        {
+        } else if DISH_TYPES.iter().any(|dish| dish.tag == tag) {
             self.set_dish(Some(tag));
         } else if !self.tags.contains(&tag) {
             self.tags.push(tag);
@@ -2534,6 +2597,9 @@ impl Browse {
         params.extend(self.tags.iter().map(|tag| ("tag", tag.clone())));
         if let Some(category) = &self.category {
             params.push(("category", category.clone()));
+        }
+        if let Some(cuisine) = &self.cuisine {
+            params.push(("cuisine", cuisine.clone()));
         }
         if self.quick {
             params.push(("quick", "true".to_owned()));
@@ -2577,6 +2643,7 @@ impl Browse {
         self.dish.is_some()
             || !self.tags.is_empty()
             || self.category.is_some()
+            || self.cuisine.is_some()
             || self.quick
             || !self.q.is_empty()
     }
@@ -2593,6 +2660,8 @@ impl Browse {
         self.dish.as_deref().is_none_or(has)
             && self.tags.iter().all(|tag| has(tag))
             && (!self.quick || has("quick"))
+            && (self.cuisine.is_none()
+                || row.cuisine().map(|cuisine| normalize(&cuisine.name)) == self.cuisine)
             && self.category.as_ref().is_none_or(|category| {
                 row.revision
                     .defining_ingredients
@@ -2616,24 +2685,31 @@ fn count_badge(count: usize) -> String {
     )
 }
 
-fn filter_link(label: &str, href: &str, selected: bool, count: usize) -> String {
+/// `icon` is trusted HTML shown before the label.
+fn filter_link(icon: &str, label: &str, href: &str, selected: bool, count: usize) -> String {
     let count_label = count_badge(count);
+    let label = if icon.is_empty() {
+        escape_html(label)
+    } else {
+        format!(
+            "<span class=\"filter-label\">{icon}{}</span>",
+            escape_html(label)
+        )
+    };
     if count == 0 && !selected {
         return format!(
-            "<span class=\"browse-filter is-empty\" aria-disabled=\"true\">{} {count_label}</span>",
-            escape_html(label)
+            "<span class=\"browse-filter is-empty\" aria-disabled=\"true\">{label} {count_label}</span>"
         );
     }
     format!(
-        "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{} {count_label}</a>",
+        "<a class=\"browse-filter{}\" data-sort-link href=\"{}\"{}>{label} {count_label}</a>",
         if selected { " is-active" } else { "" },
         escape_html(href),
         if selected {
             " aria-current=\"page\""
         } else {
             ""
-        },
-        escape_html(label)
+        }
     )
 }
 
@@ -2683,15 +2759,62 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
             .count()
     };
     let mut filters = String::new();
-    for (label, value) in DISH_TYPES {
+    let mut all_dishes = browse.clone();
+    all_dishes.set_dish(None);
+    filters.push_str(&filter_link(
+        "",
+        "All",
+        &all_dishes.href(),
+        browse.dish.is_none(),
+        count(&all_dishes),
+    ));
+    for dish in DISH_TYPES {
         let mut next = browse.clone();
-        next.set_dish(value.map(str::to_owned));
+        next.set_dish(Some(dish.tag.to_owned()));
         filters.push_str(&filter_link(
-            label,
+            &format!("<span class=\"dish-dot {}\"></span>", dish.class),
+            dish.label,
             &next.href(),
-            browse.dish.as_deref() == *value,
+            browse.dish.as_deref() == Some(dish.tag),
             count(&next),
         ));
+    }
+    let cuisines = cuisine_totals(&rows);
+    let active_cuisine = browse.cuisine.as_ref().map(|key| {
+        cuisines
+            .iter()
+            .map(|(cuisine, _)| cuisine)
+            .find(|cuisine| normalize(&cuisine.name) == *key)
+            .cloned()
+            .unwrap_or_else(|| Cuisine {
+                name: key.clone(),
+                country: None,
+            })
+    });
+    let without_cuisine = Browse {
+        cuisine: None,
+        ..browse.clone()
+    };
+    let mut cuisine_filters = String::new();
+    if !cuisines.is_empty() {
+        cuisine_filters.push_str("<div class=\"filter-group\"><h2>Cuisine</h2><nav class=\"browse-filters\" aria-label=\"Cuisine\">");
+        for (cuisine, _) in &cuisines {
+            let next = Browse {
+                cuisine: Some(normalize(&cuisine.name)),
+                ..browse.clone()
+            };
+            let selected = next.cuisine == browse.cuisine;
+            // Choosing the active cuisine again clears it.
+            let target = if selected { &without_cuisine } else { &next };
+            cuisine_filters.push_str(&filter_link(
+                &cuisine::flag(cuisine, ""),
+                &cuisine.name,
+                &target.href(),
+                selected,
+                count(&next),
+            ));
+        }
+        cuisine_filters.push_str("</nav></div>");
     }
     let mut quick = browse.clone();
     quick.quick = !browse.quick;
@@ -2705,6 +2828,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         let mut all = browse.clone();
         all.category = None;
         category_filters.push_str(&filter_link(
+            "",
             "All",
             &all.href(),
             browse.category.is_none(),
@@ -2714,6 +2838,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
             let mut next = browse.clone();
             next.category = Some(key.clone());
             category_filters.push_str(&filter_link(
+                "",
                 label,
                 &next.href(),
                 browse.category.as_ref() == Some(key),
@@ -2730,10 +2855,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         // Stable: equally good matches keep the chosen sort order.
         shown_rows.sort_by_key(|row| scores[&row.revision.id]);
     }
-    let cards = shown_rows
-        .into_iter()
-        .map(|row| public_card(row, &browse))
-        .collect::<Vec<_>>();
+    let cards = shown_rows.into_iter().map(public_card).collect::<Vec<_>>();
     let shown = cards.len();
     let cards = cards.concat();
     let empty = if cards.is_empty() {
@@ -2753,7 +2875,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     } else {
         String::new()
     };
-    // Active recipe tags (from tag links on cards), each with a remove link.
+    // Active recipe tags (from tag links on recipe pages), each with a remove link.
     let mut tag_chips = String::new();
     for tag in &browse.tags {
         let mut next = browse.clone();
@@ -2798,23 +2920,28 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     let dish_label = browse.dish.as_deref().and_then(|dish| {
         DISH_TYPES
             .iter()
-            .find(|(_, value)| *value == Some(dish))
-            .map(|(label, _)| *label)
+            .find(|item| item.tag == dish)
+            .map(|item| item.label)
     });
     let heading = if !q.is_empty() {
         format!("Results for “{}”", escape_html(q))
     } else {
-        let base = dish_label.unwrap_or(if browse.tags.is_empty() {
+        let details: Vec<&str> = active_cuisine
+            .iter()
+            .map(|cuisine| cuisine.name.as_str())
+            .chain(browse.tags.iter().map(String::as_str))
+            .collect();
+        let base = dish_label.unwrap_or(if details.is_empty() {
             "All recipes"
         } else {
             "Recipes"
         });
-        if browse.tags.is_empty() {
+        if details.is_empty() {
             base.to_owned()
         } else {
             format!(
                 "{base} <span class=\"heading-tags\">· {}</span>",
-                escape_html(&browse.tags.join(", "))
+                escape_html(&details.join(", "))
             )
         }
     };
@@ -2826,6 +2953,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     // Filters that live only in the panel, counted on the mobile Filters button.
     let panel_filters = usize::from(browse.quick)
         + usize::from(browse.category.is_some())
+        + usize::from(browse.cuisine.is_some())
         + usize::from(newest)
         + browse.tags.len();
     let filter_badge = if panel_filters > 0 {
@@ -2833,9 +2961,22 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
     } else {
         String::new()
     };
-    // The mobile shortcut row repeats active tags and dish types; only the panel
-    // marks the current page.
-    let shortcut_filters = format!("{tag_chips}{filters}").replace(" aria-current=\"page\"", "");
+    let cuisine_chip = active_cuisine
+        .as_ref()
+        .map(|cuisine| {
+            format!(
+                "<a class=\"browse-filter is-active filter-remove\" data-sort-link href=\"{}\" aria-label=\"Remove cuisine {}\"><span class=\"filter-label\">{}{}</span> <span aria-hidden=\"true\">×</span></a>",
+                escape_html(&without_cuisine.href()),
+                escape_html(&cuisine.name),
+                cuisine::flag(cuisine, ""),
+                escape_html(&cuisine.name)
+            )
+        })
+        .unwrap_or_default();
+    // The mobile shortcut row repeats the active cuisine, active tags and dish
+    // types; only the panel marks the current page.
+    let shortcut_filters =
+        format!("{cuisine_chip}{tag_chips}{filters}").replace(" aria-current=\"page\"", "");
     let search = header_search(
         &format!(
             "{hidden}<input type=\"hidden\" name=\"sort\" value=\"{}\">",
@@ -2845,7 +2986,7 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         &format!("Search {total} recipes"),
     );
     let content = format!(
-        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"panel-close\" href=\"#\" aria-label=\"Close filters\">×</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2>{sort}</div></aside><a class=\"sheet-backdrop\" href=\"#\" tabindex=\"-1\" aria-hidden=\"true\"></a><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\" aria-live=\"polite\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
+        "<div class=\"browse-layout\"><aside id=\"filters\" class=\"filter-panel\" aria-label=\"Filter recipes\"><div class=\"filter-sheet-head\"><h2>Filters</h2><a class=\"panel-close\" href=\"#\" aria-label=\"Close filters\">×</a></div><div class=\"filter-group filter-group-dish\"><h2>Dish type</h2><nav class=\"browse-filters\" aria-label=\"Dish type\">{filters}</nav></div>{category_filters}{cuisine_filters}{tag_filters}<div class=\"filter-group\"><h2>Effort</h2>{quick_toggle}</div><div class=\"filter-group\"><h2>Sort</h2>{sort}</div></aside><a class=\"sheet-backdrop\" href=\"#\" tabindex=\"-1\" aria-hidden=\"true\"></a><div class=\"results\"><nav class=\"quick-filters\" aria-label=\"Filter shortcuts\"><a class=\"filters-button\" href=\"#filters\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\"><path d=\"M3 6h18M6 12h12M10 18h4\"/></svg>Filters{filter_badge}</a>{shortcut_filters}</nav><div class=\"results-head\"><h1 class=\"collection-title\">{heading}</h1><p class=\"results-count\" aria-live=\"polite\">{shown_label}{}</p></div>{empty}<section class=\"recipe-grid\" aria-label=\"Recipes\">{cards}</section></div></div><script src=\"/assets/recipe-sort.js?v={}\" defer></script>",
         if clear.is_empty() { String::new() } else { format!(" · {clear}") },
         asset_version(RECIPE_SORT_JS)
     );
@@ -2961,6 +3102,22 @@ async fn public_recipe(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let cuisine = view
+        .cuisine
+        .as_ref()
+        .map(|cuisine| {
+            let browse = Browse {
+                cuisine: Some(normalize(&cuisine.name)),
+                ..Browse::default()
+            };
+            format!(
+                "<a class=\"tag tag-cuisine\" href=\"{}\">{}{}</a> ",
+                escape_html(&browse.href()),
+                cuisine::flag(cuisine, ""),
+                escape_html(&cuisine.name)
+            )
+        })
+        .unwrap_or_default();
     let mut entries = Vec::new();
     for reference in &view.references {
         let link = if let Some(id) = &reference.recipe_id {
@@ -3027,7 +3184,7 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
+        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{cuisine}{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
         escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(&slug_path), escape_html(&slug_path)
     );
     let mut meta = seo::PageMeta::new(
@@ -3050,10 +3207,28 @@ async fn public_recipe(
     Ok(public_page(&state, meta, &content).into_response())
 }
 
-fn public_card(public: &PublicRow, browse: &Browse) -> String {
+/// Every cuisine in use with its number of recipes, most common first.
+fn cuisine_totals(rows: &[PublicRow]) -> Vec<(Cuisine, usize)> {
+    let mut totals: Vec<(Cuisine, usize)> = Vec::new();
+    for cuisine in rows.iter().filter_map(PublicRow::cuisine) {
+        match totals
+            .iter_mut()
+            .find(|(item, _)| item.name == cuisine.name)
+        {
+            Some((_, total)) => *total += 1,
+            None => totals.push((cuisine, 1)),
+        }
+    }
+    totals.sort_by(|(a, a_total), (b, b_total)| {
+        b_total.cmp(a_total).then_with(|| a.name.cmp(&b.name))
+    });
+    totals
+}
+
+const QUICK_ICON: &str = "<svg aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\"><path fill=\"currentColor\" d=\"M13 2 4 14h6l-1 8 9-12h-6z\"/></svg>";
+
+fn public_card(public: &PublicRow) -> String {
     let row = &public.revision;
-    let added =
-        book_archive::publication_time(&public.added).unwrap_or_else(|_| public.added.clone());
     let image = row
         .image_ref
         .as_ref()
@@ -3068,31 +3243,31 @@ fn public_card(public: &PublicRow, browse: &Browse) -> String {
             "<div class=\"placeholder\" role=\"img\" aria-label=\"No picture\">No picture</div>"
                 .to_owned()
         });
-    let tags = serde_json::from_str::<Vec<String>>(&row.tags)
-        .unwrap_or_default()
-        .iter()
-        .map(|tag| {
-            format!(
-                "<a class=\"tag{}\" data-sort-link href=\"{}\">{}</a>",
-                if normalize(tag) == "quick" {
-                    " tag-quick"
-                } else {
-                    ""
-                },
-                escape_html(&browse.with_tag(tag).href()),
-                escape_html(tag)
+    let tags = serde_json::from_str::<Vec<String>>(&row.tags).unwrap_or_default();
+    // The border colour shows the dish type; screen readers get its name.
+    let (dish_class, dish_label) = dish_type(&tags)
+        .map(|dish| {
+            (
+                format!(" {}", dish.class),
+                format!("<span class=\"sr-only\">{}</span>", dish.label),
             )
         })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .unwrap_or_default();
+    let quick = if tags.iter().any(|tag| normalize(tag) == "quick") {
+        format!("<span class=\"card-quick\">{QUICK_ICON}Quick</span>")
+    } else {
+        String::new()
+    };
+    let flag = public
+        .cuisine()
+        .map(|cuisine| cuisine::flag(&cuisine, &cuisine.name))
+        .unwrap_or_default();
     format!(
-        "<article class=\"recipe-card\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time></p></div></a><div class=\"tag-list\">{tags}</div></article>",
+        "<article class=\"recipe-card{dish_class}\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2>{dish_label}</div>{quick}{flag}</a></article>",
         public.title_rank,
         public.added_rank,
         escape_html(row.slug.as_deref().unwrap_or(&row.recipe_id)),
         escape_html(&row.title),
-        escape_html(&added),
-        escape_html(added.get(..10).unwrap_or(&added))
     )
 }
 
@@ -3133,7 +3308,8 @@ async fn search_scores(
         .iter()
         .map(|row| {
             let revision = &row.revision;
-            let tags: Vec<String> = serde_json::from_str(&revision.tags).unwrap_or_default();
+            let mut tags: Vec<String> = serde_json::from_str(&revision.tags).unwrap_or_default();
+            tags.extend(row.cuisine().map(|cuisine| cuisine.name));
             recipe_search::SearchDoc::new(
                 &revision.title,
                 ingredients
@@ -3163,6 +3339,14 @@ struct PublicRow {
     title_rank: usize,
     #[sqlx(skip)]
     added_rank: usize,
+}
+
+impl PublicRow {
+    fn cuisine(&self) -> Option<Cuisine> {
+        cuisine::decode(self.revision.cuisine.as_deref())
+            .ok()
+            .flatten()
+    }
 }
 
 async fn public_rows(state: &RecipeService, newest: bool) -> Result<Vec<PublicRow>, ApiError> {
@@ -3717,6 +3901,7 @@ async fn append_image_revision(
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(internal_error)?,
+            cuisine: cuisine::decode(source.cuisine.as_deref())?,
             source_url: source.source_url,
             references: decode_references(&source.reference_json).map_err(internal_error)?,
             notes: source.notes,
@@ -3776,6 +3961,7 @@ async fn append_image_revision(
             .map(serde_json::from_str)
             .transpose()
             .map_err(internal_error)?,
+        cuisine: cuisine::decode(source.cuisine.as_deref())?,
         source_url: source.source_url.clone(),
         references: decode_references(&source.reference_json).map_err(internal_error)?,
         notes: source.notes.clone(),
@@ -4658,6 +4844,7 @@ struct SearchQuery {
     tags: Option<String>,
     tag_mode: Option<String>,
     exclude_tags: Option<String>,
+    cuisine: Option<String>,
     min_servings: Option<u32>,
     max_servings: Option<u32>,
     has_image: Option<bool>,
@@ -4777,6 +4964,13 @@ async fn search_recipes(
         if no_tags.iter().any(|t| recipe_tags.contains(t)) {
             continue;
         }
+        if q.cuisine.as_deref().is_some_and(|wanted| {
+            doc.cuisine
+                .as_ref()
+                .is_none_or(|cuisine| normalize(&cuisine.name) != normalize(wanted))
+        }) {
+            continue;
+        }
         let revision = doc.revision.clone().unwrap_or_default();
         let linked: Vec<(String, String)> = sqlx::query_as(
             "SELECT ingredient_id, wording FROM ingredient_occurrences WHERE revision_id=? ORDER BY ordinal",
@@ -4848,7 +5042,7 @@ async fn search_recipes(
     }
     let offset = q.offset.unwrap_or(0) as usize;
     let limit = q.limit.unwrap_or(50).min(200) as usize;
-    let result=found.into_iter().skip(offset).take(limit).map(|(doc,linked,needle)|{let matched:Vec<String>=linked.into_iter().filter(|(id,word)|if has_requested_ingredients { want.contains(id) } else { !needle.is_empty() && normalize(word).contains(&normalize(&needle)) }).map(|(_,word)|word).collect();let snippet=doc.body.chars().take(180).collect::<String>();serde_json::json!({"id":doc.id,"slug":doc.slug,"title":doc.title,"tags":doc.tags,"matched_ingredients":matched,"snippet":snippet})}).collect();
+    let result=found.into_iter().skip(offset).take(limit).map(|(doc,linked,needle)|{let matched:Vec<String>=linked.into_iter().filter(|(id,word)|if has_requested_ingredients { want.contains(id) } else { !needle.is_empty() && normalize(word).contains(&normalize(&needle)) }).map(|(_,word)|word).collect();let snippet=doc.body.chars().take(180).collect::<String>();serde_json::json!({"id":doc.id,"slug":doc.slug,"title":doc.title,"tags":doc.tags,"cuisine":doc.cuisine,"matched_ingredients":matched,"snippet":snippet})}).collect();
     Ok(result)
 }
 
@@ -4961,6 +5155,16 @@ fn validate_write(write: &RecipeWrite) -> Result<(), ApiError> {
         return Err(ApiError::new(
             "invalid_request",
             "title and positive servings are required",
+        ));
+    }
+    if dish_type(&write.tags).is_none() {
+        let types: Vec<_> = DISH_TYPES.iter().map(|dish| dish.label).collect();
+        return Err(ApiError::new(
+            "invalid_request",
+            format!(
+                "A recipe needs a dish type; add at least one of these tags: {}",
+                types.join(", ")
+            ),
         ));
     }
     validate_defining_ingredients(write.defining_ingredients.as_deref(), &write.body)?;
@@ -5131,11 +5335,12 @@ async fn insert_revision(
     deleted: bool,
     image_ref: Option<&str>,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO recipe_revisions(id, recipe_id, created_at, author_label, title, description, servings, tags, defining_ingredients, source_url, reference_json, notes, body, deleted, image_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO recipe_revisions(id, recipe_id, created_at, author_label, title, description, servings, tags, defining_ingredients, cuisine, source_url, reference_json, notes, body, deleted, image_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(revision_id).bind(id).bind(created_at).bind(author).bind(&write.title)
         .bind(&write.description).bind(i64::from(write.servings))
         .bind(serde_json::to_string(&write.tags).map_err(internal_error)?)
         .bind(write.defining_ingredients.as_ref().map(serde_json::to_string).transpose().map_err(internal_error)?)
+        .bind(cuisine::encode(write.cuisine.as_ref())?)
         .bind(&write.source_url).bind(serde_json::to_string(&write.references).map_err(internal_error)?).bind(&write.notes).bind(&write.body).bind(i64::from(deleted)).bind(image_ref)
         .execute(&mut **tx).await.map_err(internal_error)?;
     Ok(())
@@ -5222,14 +5427,18 @@ async fn in_memory_publish_draft(
         }
     }
     let value: serde_json::Value = serde_json::from_str(&row.document).map_err(internal_error)?;
-    let write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
+    let mut write: RecipeWrite = serde_json::from_value(value).map_err(|_| {
         ApiError::new(
             "invalid_request",
             "Draft is incomplete; title, servings, and body are required",
         )
     })?;
     validate_write(&write)?;
-    let warnings = state.parse_body(&write.body)?;
+    let mut warnings = state.parse_body(&write.body)?;
+    let (cuisine, warning) =
+        cuisine::resolve(&mut tx, &write, row.base_recipe_id.as_deref()).await?;
+    write.cuisine = cuisine;
+    warnings.extend(warning);
     let slug = slug::resolve(&mut tx, &write, row.base_recipe_id.as_deref(), Some(id)).await?;
     if let Some(reference) = expected.image_ref.as_deref() {
         let candidate: Option<i64> = sqlx::query_scalar(
@@ -5366,6 +5575,7 @@ async fn in_memory_append_state_revision(
             .map(serde_json::from_str)
             .transpose()
             .map_err(internal_error)?,
+        cuisine: cuisine::decode(source.cuisine.as_deref())?,
         source_url: source.source_url,
         references: decode_references(&source.reference_json).map_err(internal_error)?,
         notes: source.notes,

@@ -8,7 +8,15 @@ A personal recipe collection organized around deciding what to cook.
 A controlled category for what kind of dish a recipe makes, such as Main dish,
 Side dish, Dessert, Bread, Drink, or Condiment. Cakes are desserts; Bread is not a catch-all for
 baked goods.
+Every published recipe has at least one; the first in this order gives its card
+its colour.
 _Avoid_: Using free-form tags as dish types.
+
+**Cuisine**:
+The culinary tradition a recipe clearly belongs to, such as Dutch or South
+African, shown with a country's flag. Optional, and at most one per recipe; a
+dish with no obvious cuisine has none.
+_Avoid_: Cuisine tags; naming the country (Netherlands) instead of the cuisine.
 
 **Main ingredient**:
 An ingredient that defines a dish for someone deciding what to cook, such as

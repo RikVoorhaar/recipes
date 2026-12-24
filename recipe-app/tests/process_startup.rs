@@ -141,7 +141,7 @@ async fn configured_public_base_url_is_used_by_binary() {
         &client,
         address,
         "save_draft",
-        serde_json::json!({"document":{"title":"Soup","servings":2,"body":"Cook @carrot{1}."}}),
+        serde_json::json!({"document":{"title":"Soup","tags":["Main dish"],"servings":2,"body":"Cook @carrot{1}."}}),
     )
     .await;
     let published = mcp_tool(

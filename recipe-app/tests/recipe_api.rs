@@ -179,12 +179,11 @@ async fn browse_added_date_sort_and_revision_survive_edits_and_restore() {
     let page = app.get("/recipes").await.text().await.unwrap();
     assert!(page.find("Apple soup").unwrap() < page.find("Banana bread").unwrap());
     assert!(page.find("Banana bread").unwrap() < page.find("Zebra soup").unwrap());
-    assert!(page.contains("2020-01-01"));
     let newest = app.get("/recipes?sort=added").await.text().await.unwrap();
     assert!(newest.contains("value=\"added\" aria-pressed=\"true\""));
     assert!(newest.find("Apple soup").unwrap() < newest.find("Banana bread").unwrap());
     assert!(newest.find("Banana bread").unwrap() < newest.find("Zebra soup").unwrap());
-    assert!(newest.contains("tag=soup&amp;sort=added"));
+    assert!(newest.contains("tag=side%20dish&amp;sort=added"));
     let filtered = app
         .get("/recipes?sort=added&q=soup&tag=soup")
         .await
@@ -680,12 +679,11 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     }
     assert!(css.contains(":focus-visible"));
     assert!(css.contains(".recipe-card:focus-within"));
-    assert!(css.contains(".recipe-card .tag:focus-visible"));
     assert!(css.contains(":focus-visible { outline: 3px solid var(--color-focus);"));
     assert!(css.contains("--color-focus: #216b62;"));
     assert!(css.contains("overflow: hidden"));
     assert!(css.contains(
-        ".recipe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));"
+        ".recipe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr));"
     ));
     assert!(css.contains(".recipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr));"));
     assert!(css.contains("--color-paper"));
@@ -1379,21 +1377,21 @@ async fn declaration_detection_is_structural_and_only_suppresses_block_reference
 }
 
 #[tokio::test]
-async fn card_tags_combine_with_dish_types_and_show_in_the_panel() {
+async fn tags_combine_with_dish_types_and_show_in_the_panel() {
     let app = support::TestApp::start().await;
     publish(&app, json!({"title":"Dutch Stew","servings":2,"tags":["Main dish","dutch"],"body":"@beef{500%g}"})).await;
     publish(&app, json!({"title":"Dutch Cake","servings":2,"tags":["Dessert","dutch"],"body":"@flour{200%g}"})).await;
     publish(&app, json!({"title":"Quick Pasta","servings":2,"tags":["Main dish","Quick"],"body":"@pasta{200%g}"})).await;
 
-    // The Quick card tag turns on the Quick filter instead of a plain tag filter.
-    let index = app.get("/recipes").await.text().await.unwrap();
-    assert!(index.contains("href=\"/recipes?quick=true\">Quick</a>"));
+    // The Quick tag turns on the Quick filter instead of a plain tag filter.
+    let recipe = app.get("/recipes/quick-pasta").await.text().await.unwrap();
+    assert!(recipe.contains("href=\"/recipes?quick=true\">Quick</a>"));
     let quick = app.get("/recipes?tag=Quick").await.text().await.unwrap();
     assert!(quick.contains("class=\"filter-check is-active\""));
     assert!(quick.contains("<h2 class=\"card-title\">Quick Pasta</h2>"));
     assert!(!quick.contains("<h2 class=\"card-title\">Dutch Stew</h2>"));
 
-    // Other card tags are listed in the panel and kept when picking a dish type.
+    // Other tags are listed in the panel and kept when picking a dish type.
     let dutch = app.get("/recipes?tag=dutch").await.text().await.unwrap();
     assert!(dutch.contains("aria-label=\"Remove tag dutch\""));
     assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\""));
@@ -1411,8 +1409,8 @@ async fn card_tags_combine_with_dish_types_and_show_in_the_panel() {
         dutch_mains.contains("href=\"/recipes?tag=main%20dish\" aria-label=\"Remove tag dutch\"")
     );
     // Options show how many recipes they would leave; empty ones are greyed out.
-    assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\">Main dish <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
-    assert!(dutch.contains("<span class=\"browse-filter is-empty\" aria-disabled=\"true\">Bread <span class=\"filter-count-inline\" aria-label=\"0 recipes\">0</span></span>"));
+    assert!(dutch.contains("href=\"/recipes?tag=main%20dish&amp;tag=dutch\"><span class=\"filter-label\"><span class=\"dish-dot dish-main\"></span>Main dish</span> <span class=\"filter-count-inline\" aria-label=\"1 recipe\">1</span></a>"));
+    assert!(dutch.contains("<span class=\"browse-filter is-empty\" aria-disabled=\"true\"><span class=\"filter-label\"><span class=\"dish-dot dish-bread\"></span>Bread</span> <span class=\"filter-count-inline\" aria-label=\"0 recipes\">0</span></span>"));
     assert!(dutch_mains
         .contains("<span class=\"filter-check is-empty\" aria-disabled=\"true\">Quick only"));
     let mains = app
@@ -1436,7 +1434,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     let second = publish(&app, json!({"title":"Chicken Stew","servings":2,"tags":["soup","dinner"],"body":"@chicken{300%g}"})).await;
     let unrelated = publish(
         &app,
-        json!({"title":"Toast","servings":2,"tags":["quick"],"body":"@bread{2%slice}"}),
+        json!({"title":"Toast","servings":2,"tags":["main dish","quick"],"body":"@bread{2%slice}"}),
     )
     .await;
     publish(&app, json!({"title":"<script>alert(1)</script>","servings":2,"tags":["soup"],"body":"@pepper\n@chicken"})).await;
@@ -1501,7 +1499,7 @@ async fn public_browsing_filters_and_canonical_ingredient_directory_work_over_ht
     let drinks = app.get("/recipes?tag=Drink").await.text().await.unwrap();
     assert!(drinks.contains("<h2 class=\"card-title\">AeroPress Coffee</h2>"));
     assert!(!drinks.contains("<h2 class=\"card-title\">Quick Bread</h2>"));
-    assert!(drinks.contains("aria-disabled=\"true\">Condiment"));
+    assert!(drinks.contains("<span class=\"dish-dot dish-condiment\"></span>Condiment</span> <span class=\"filter-count-inline\" aria-label=\"0 recipes\">"));
     let no_match = app
         .get("/recipes?tag=dessert&quick=true")
         .await
@@ -3196,8 +3194,9 @@ async fn index_search_matches_ingredients_tags_and_method_ranked_by_field() {
     );
     assert!(coffee.contains("/assets/recipe-search.js?v="));
     // Filter counts follow the query: two of the three coffee matches are desserts.
-    assert!(coffee
-        .contains("Dessert <span class=\"filter-count-inline\" aria-label=\"2 recipes\">2</span>"));
+    assert!(coffee.contains(
+        "Dessert</span> <span class=\"filter-count-inline\" aria-label=\"2 recipes\">2</span>"
+    ));
 
     // Every word must match, in any field; tags and prefixes count.
     assert_eq!(titles(&page("q=coffee%20mascarp").await), ["Tiramisu"]);
@@ -3229,4 +3228,184 @@ async fn index_search_matches_ingredients_tags_and_method_ranked_by_field() {
     let all = page("").await;
     assert!(all.contains("class=\"sort-form\""));
     assert_eq!(titles(&all).len(), 4);
+}
+
+#[tokio::test]
+async fn publishing_requires_a_dish_type() {
+    let app = support::TestApp::start().await;
+    let client = app.client();
+    let url = app.url("");
+    let exact = |name: &'static str, arguments: Value| {
+        mcp::call_exact(&client, &url, "test-secret", name, arguments)
+    };
+    let text = |result: &Value| result["content"][0]["text"].as_str().unwrap().to_owned();
+    let saved = exact(
+        "save_draft",
+        json!({"document":{"title":"Rice","servings":2,"tags":["rice"],"body":"Cook @rice{100%g}."}}),
+    )
+    .await;
+    let draft: Value = serde_json::from_str(&text(&saved)).unwrap();
+    assert!(draft["validation"]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("needs a dish type"));
+    let refused = exact(
+        "publish_draft",
+        json!({"id":draft["id"],"expected_revision":1,"ingredients":[{"name":"rice","categories":["grains"]}]}),
+    )
+    .await;
+    assert_eq!(refused["isError"], true);
+    assert!(text(&refused).contains("needs a dish type"));
+}
+
+#[tokio::test]
+async fn cuisines_are_filterable_reused_and_kept_apart_from_tags() {
+    let app = support::TestApp::start().await;
+    let recipe = |title: &str, tags: Value, cuisine: Value| json!({"title":title,"servings":2,"tags":tags,"cuisine":cuisine,"body":"Cook @rice{100%g}."});
+    let stew = publish(
+        &app,
+        recipe(
+            "Stew",
+            json!(["Main dish"]),
+            json!({"name":" Dutch ","country":"NL"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stew["recipe"]["cuisine"],
+        json!({"name":"Dutch","country":"nl"})
+    );
+    // A known cuisine needs only its name and keeps the existing spelling.
+    let cake = publish(
+        &app,
+        recipe("Cake", json!(["Dessert", "Quick"]), json!({"name":"dutch"})),
+    )
+    .await;
+    assert_eq!(cake["recipe"]["cuisine"], stew["recipe"]["cuisine"]);
+    publish(
+        &app,
+        recipe(
+            "Ragu",
+            json!(["Main dish"]),
+            json!({"name":"Italian","country":"it"}),
+        ),
+    )
+    .await;
+    publish(
+        &app,
+        recipe("Plain rice", json!(["Side dish"]), json!(null)),
+    )
+    .await;
+
+    // Problems are reported when saving and refused when publishing.
+    for (index, (tags, cuisine, message)) in [
+        (
+            json!(["Main dish"]),
+            json!({"name":"Thai"}),
+            "Existing cuisines: Dutch, Italian",
+        ),
+        (
+            json!(["Main dish"]),
+            json!({"name":"Thai","country":"xx"}),
+            "No flag",
+        ),
+        (
+            json!(["Main dish"]),
+            json!({"name":"Dutch","country":"be"}),
+            "already uses country nl",
+        ),
+        (json!(["Main dish"]), json!({"name":" "}), "needs a name"),
+        (
+            json!(["Main dish", "italian"]),
+            json!(null),
+            "is a cuisine, not a tag",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let document = recipe(&format!("Bad {index}"), tags, cuisine);
+        let draft = tool(&app, "save_draft", json!({"document":document})).await;
+        let error = draft["validation"]["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{draft}"));
+        assert!(error.contains(message), "{error}");
+        let refused = call(
+            &app,
+            "test-secret",
+            "publish_draft",
+            json!({"id":draft["id"],"expected_revision":1}),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{message}");
+    }
+    let similar = tool(
+        &app,
+        "save_draft",
+        json!({"document":recipe("Pizza", json!(["Main dish"]), json!({"name":"Sicilian","country":"it"}))}),
+    )
+    .await;
+    assert!(similar["validation"]["warnings"]
+        .to_string()
+        .contains("same flag as the existing cuisine Italian"));
+
+    let page = |path: &'static str| {
+        let app = &app;
+        async move { app.get(path).await.text().await.unwrap() }
+    };
+    let index = page("/recipes").await;
+    let flag = |country: &str, alt: &str, name: &str| {
+        format!("<img class=\"flag\" src=\"/assets/flags/{country}.svg\" alt=\"{alt}\" title=\"{name}\"")
+    };
+    // Cards show the dish type colour, the Quick marker and the flag.
+    assert!(index.contains("class=\"recipe-card dish-main\""));
+    assert!(index.contains("<span class=\"sr-only\">Dessert</span>"));
+    assert!(index.contains(&flag("nl", "Dutch", "Dutch")));
+    assert_eq!(index.matches("class=\"card-quick\"").count(), 1);
+    // The most common cuisine comes first in the panel.
+    let dutch = index.find("href=\"/recipes?cuisine=dutch\"").unwrap();
+    assert!(dutch < index.find("href=\"/recipes?cuisine=italian\"").unwrap());
+
+    let filtered = page("/recipes?cuisine=dutch&tag=dessert").await;
+    assert!(filtered.contains("<h2 class=\"card-title\">Cake</h2>"));
+    assert!(!filtered.contains("<h2 class=\"card-title\">Stew</h2>"));
+    assert!(filtered.contains("Dessert <span class=\"heading-tags\">· Dutch</span>"));
+    // Choosing the active cuisine again clears it; the other filters stay.
+    assert!(filtered.contains(
+        "<a class=\"browse-filter is-active\" data-sort-link href=\"/recipes?tag=dessert\" aria-current=\"page\"><span class=\"filter-label\"><img class=\"flag\""
+    ));
+    assert!(filtered.contains("aria-label=\"Remove cuisine Dutch\""));
+    assert!(filtered.contains("name=\"cuisine\" value=\"dutch\""));
+    assert!(page("/recipes?q=italian").await.contains(">Ragu</h2>"));
+
+    let detail = page("/recipes/stew").await;
+    assert!(detail.contains("class=\"tag tag-cuisine\" href=\"/recipes?cuisine=dutch\""));
+    assert!(detail.contains("\"recipeCuisine\":\"Dutch\""));
+    assert!(!page("/recipes/plain-rice").await.contains("tag-cuisine"));
+
+    let found = tool(&app, "search_recipes", json!({"query":{"cuisine":"DUTCH"}})).await;
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    assert_eq!(found[0]["cuisine"]["country"], "nl");
+
+    let flag = app.get("/assets/flags/nl.svg").await;
+    assert_eq!(flag.headers()["content-type"], "image/svg+xml");
+    assert_eq!(app.get("/assets/flags/xx.svg").await.status(), 404);
+
+    // The only recipe of a cuisine can change its country, and clear it.
+    let ragu = tool(&app, "search_recipes", json!({"query":{"q":"Ragu"}})).await;
+    for cuisine in [json!({"name":"Italian","country":"sm"}), json!(null)] {
+        let draft = tool(
+            &app,
+            "save_draft",
+            json!({"recipe_id":ragu[0]["id"],"document":{"cuisine":cuisine}}),
+        )
+        .await;
+        let saved = tool(
+            &app,
+            "publish_draft",
+            json!({"id":draft["id"],"expected_revision":1}),
+        )
+        .await;
+        assert_eq!(saved["recipe"]["cuisine"], cuisine);
+    }
 }

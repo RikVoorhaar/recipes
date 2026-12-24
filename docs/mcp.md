@@ -153,6 +153,24 @@ is still missing, nothing is published, the draft is kept, and
 `details.missing_categories` lists the names. Validation reports them
 beforehand as warnings. Restoring a recipe or revision does not check this.
 
+## Dish types and cuisines
+
+Validation and `publish_draft` require at least one dish type among the tags
+(`Main dish`, `Side dish`, `Dessert`, `Bread`, `Drink` or `Condiment`). Restoring
+a recipe or revision does not check this.
+
+`cuisine` is an optional field of the draft document with a `name` and a
+`country`, for example `{"name": "Dutch", "country": "nl"}`; `null` clears it.
+`country` picks the flag: a two-letter ISO 3166-1 code, or a region such as
+`gb-sct` that has a file in `recipe-app/assets/flags`. There is no fixed list of
+cuisines. A name that another live recipe uses takes that recipe's spelling and
+country, so `country` can be omitted, and a different country is an error. A new
+name needs a country; validation warns if an existing cuisine has the same flag.
+A tag with the name of a cuisine is an error. `search_recipes` filters by
+`cuisine`. The readable-book export and import include the field.
+
+## About annotations
+
 Annotations are advisory, not a security boundary or a promise that a client
 will skip confirmation. Authentication, draft ownership and revision checks
 remain the controls. Perplexity's actual use of hints is unverified.

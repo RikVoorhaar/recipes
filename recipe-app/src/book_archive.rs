@@ -363,6 +363,8 @@ struct Recipe {
     tags: Vec<String>,
     #[serde(default)]
     defining_ingredients: Option<Vec<crate::DefiningIngredient>>,
+    #[serde(default)]
+    cuisine: Option<crate::cuisine::Cuisine>,
     source_url: Option<String>,
     #[serde(default)]
     references: Vec<crate::RecipeReference>,
@@ -571,6 +573,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                     .map(serde_json::to_string)
                     .transpose()
                     .map_err(crate::internal_error)?;
+                let cuisine = crate::cuisine::encode(recipe.cuisine.as_ref())?;
                 let references =
                     serde_json::to_string(&recipe.references).map_err(crate::internal_error)?;
                 diesel::insert_into(recipe_revisions::table)
@@ -584,6 +587,7 @@ pub async fn import_tree(src: &Path, db: &Path, content: &Path) -> Result<()> {
                         recipe_revisions::servings.eq(recipe.servings),
                         recipe_revisions::tags.eq(tags),
                         recipe_revisions::defining_ingredients.eq(defining),
+                        recipe_revisions::cuisine.eq(cuisine),
                         recipe_revisions::source_url.eq(&recipe.source_url),
                         recipe_revisions::reference_json.eq(references),
                         recipe_revisions::notes.eq(&recipe.notes),

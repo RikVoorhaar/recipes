@@ -77,15 +77,6 @@ pub(crate) fn head_tags(state: &RecipeService, meta: &PageMeta) -> String {
     tags
 }
 
-const DISH_TYPES: [&str; 6] = [
-    "main dish",
-    "side dish",
-    "dessert",
-    "bread",
-    "drink",
-    "condiment",
-];
-
 /// schema.org Recipe built from data already shown on the page. Fields without
 /// data are omitted. Deliberately absent: time estimates, author and license.
 pub(crate) fn recipe_json_ld(
@@ -142,12 +133,11 @@ pub(crate) fn recipe_json_ld(
         "recipeYield".into(),
         json!(format!("{} servings", view.base_servings)),
     );
-    if let Some(category) = view
-        .tags
-        .iter()
-        .find(|tag| DISH_TYPES.contains(&tag.to_lowercase().as_str()))
-    {
-        recipe.insert("recipeCategory".into(), json!(category));
+    if let Some(dish) = crate::dish_type(&view.tags) {
+        recipe.insert("recipeCategory".into(), json!(dish.label));
+    }
+    if let Some(cuisine) = &view.cuisine {
+        recipe.insert("recipeCuisine".into(), json!(cuisine.name));
     }
     if !view.tags.is_empty() {
         recipe.insert("keywords".into(), json!(view.tags.join(", ")));

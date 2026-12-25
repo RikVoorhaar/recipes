@@ -95,7 +95,7 @@ const TEXT_CHECK: &str = r#"
   if too-wide { pagebreak(); [x] }
 }
 "#;
-const LORA: &[u8] = include_bytes!("../assets/Lora.ttf");
+pub(super) const LORA: &[u8] = include_bytes!("../assets/Lora.ttf");
 const FIT_SIZES: [u8; 4] = [11, 10, 9, 8];
 const METHOD_SIZES: [u8; 5] = [12, 11, 10, 9, 8];
 const IMAGE_HEIGHTS: [u8; 6] = [60, 54, 48, 42, 36, 30];

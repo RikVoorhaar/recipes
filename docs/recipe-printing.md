@@ -74,3 +74,16 @@ recipe returns a fit error instead of silently clipping content or adding pages.
 fails if any recipe cannot fit rather than omitting it. Titles shrink to fit
 one line down to 9 pt; a title that cannot fit returns a specific fit error
 instead of wrapping or shrinking further.
+
+## Kitchen guides
+
+The charts at `/guides` print from `recipe-app/templates/guide.typ`. Their
+content lives in `recipe-app/assets/guides.yaml`, which also drives the web
+pages, so a value is changed in one place. Each entry in a guide's `panels` is
+one A5 panel: one panel prints on A5, two print on a landscape A4 sheet that
+folds like a recipe. Each panel uses the largest text and row spacing that fits,
+and a test fails if a guide no longer fits on its sheet.
+
+Temperatures are in °C only. Take every value from a source listed with the
+guide. Storage places and times follow the Voedingscentrum Bewaarwijzer unless
+the guide names another source for them.

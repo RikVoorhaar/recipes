@@ -1,0 +1,292 @@
+# Kitchen guides, shown at /guides and printed as PDFs. One entry in `panels` is
+# one A5 panel: a guide with one panel prints on A5, one with two on a folded A4.
+# Temperatures are in °C only. Check every value against the listed sources.
+- slug: doneness-temperatures
+  title: Doneness temperatures
+  summary: Core temperatures, measured in the thickest part and away from the bone.
+  panels:
+    - - kind: steaks
+        title: Steak, beef and lamb
+        intro: Temperature after resting, at its peak.
+        items:
+          - { name: Rare, from: 49, to: 54, text: "Red centre, soft", color: "#a51f35", core: 0.78 }
+          - { name: Medium rare, from: 54, to: 57, text: "Warm red centre, firmer", color: "#c23a4c", core: 0.62 }
+          - { name: Medium, from: 57, to: 63, text: "Pink and firm", color: "#dc7f86", core: 0.5 }
+          - { name: Medium well, from: 63, to: 68, text: "A little pink in the centre", color: "#d5a197", core: 0.26 }
+          - { name: Well done, from: 68, text: "Grey-brown throughout, firm", color: "#a98268", core: 0.1 }
+      - kind: notes
+        title: Take it off early
+        items:
+          - "The centre keeps warming while meat rests: about 2–3 °C for a steak, 6–8 °C for a large roast. Remove it that much sooner."
+      - kind: notes
+        title: Food safety
+        items:
+          - "The official safe minimum for whole cuts of beef, lamb and pork is 63 °C plus 3 minutes of rest. Anything rarer is your own call, and not for young children, older or pregnant people, or anyone with weak immunity."
+          - "Minced meat always needs 71 °C, because mincing spreads bacteria from the surface through the meat."
+    - - kind: ranges
+        title: Everything else
+        min: 45
+        max: 100
+        ticks: [50, 60, 70, 80, 90, 100]
+        legend: true
+        rows:
+          - { name: Pork chops and roasts, from: 63, to: 66, safe: 63, color: "#c9707a" }
+          - { name: "Minced meat, sausages", safe: 71 }
+          - { name: "Rabbit, venison", safe: 71 }
+          - { name: "Brisket, ribs, pulled pork", from: 88, to: 96, safe: 63, color: "#8a4a33" }
+          - { name: Chicken breast, safe: 74 }
+          - { name: Chicken legs and thighs, from: 77, to: 79, safe: 74, color: "#c08a3e" }
+          - { name: Duck breast, note: "safe: 74", from: 54, safe: 74, color: "#a8324a" }
+          - { name: "Salmon, tuna", note: "safe: 63", from: 52, safe: 63, color: "#e08a63" }
+          - { name: White fish, note: "safe: 63", from: 54, to: 60, safe: 63, color: "#6aa5d8" }
+          - { name: Prawns, note: until opaque, from: 57, to: 60, color: "#e08a63" }
+          - { name: Scallops, note: until opaque, from: 54, color: "#e08a63" }
+          - { name: Lobster, note: until opaque, from: 60, color: "#e08a63" }
+          - { name: "Egg dishes, quiche", safe: 71 }
+          - { name: "Leftovers, stuffing", safe: 74 }
+      - kind: pairs
+        title: Chicken, lower for longer
+        intro: Holding the core at these temperatures is as safe as 74 °C (lean white meat).
+        items:
+          - { value: 63 °C, label: 10 min }
+          - { value: 66 °C, label: 3 min }
+          - { value: 68 °C, label: 1 min }
+          - { value: 70 °C, label: 25 s }
+  sources:
+    - { name: "FoodSafety.gov minimum temperatures, via University of Maine Extension", url: "https://extension.umaine.edu/food-health/2024/03/01/internal-temperatures/" }
+    - { name: ThermoWorks chef-recommended temperatures, url: "https://www.thermoworks.com/pdf/chef_recommended_temps.pdf" }
+    - { name: ThermoWorks on steak and resting, url: "https://blog.thermoworks.com/steak-temps/" }
+    - { name: ThermoWorks on chicken (USDA time and temperature table), url: "https://blog.thermoworks.com/chicken-internal-temps-everything-you-need-to-know/" }
+    - { name: ThermoWorks on seafood, url: "https://blog.thermoworks.com/recommended-temperatures-seafood/" }
+    - { name: ThermoWorks on duck breast, url: "https://blog.thermoworks.com/pan-seared-duck-breast/" }
+    - { name: "Wikipedia: Doneness", url: "https://en.wikipedia.org/wiki/Doneness" }
+
+- slug: key-temperatures
+  title: Key temperatures
+  summary: Where starch, eggs, cheese, chocolate and sugar change.
+  panels:
+    - - kind: ranges
+        title: Starch thickens
+        intro: Gelatinization range. Sugar and salt raise it.
+        min: 25
+        max: 95
+        ticks: [30, 50, 70, 90]
+        rows:
+          - { name: Wheat flour, from: 51, to: 60, color: "#b08a55" }
+          - { name: Potato starch, from: 60, to: 65, color: "#b08a55" }
+          - { name: Cornflour, from: 62, to: 72, color: "#b08a55" }
+          - { name: Tapioca, from: 67, to: 70, color: "#b08a55" }
+          - { name: Rice, from: 68, to: 78, color: "#b08a55" }
+      - kind: ranges
+        title: Eggs set
+        min: 25
+        max: 95
+        ticks: [30, 50, 70, 90]
+        rows:
+          - { name: Egg white, from: 60, to: 65, color: "#e0a92e" }
+          - { name: Egg yolk, from: 62, to: 70, color: "#e0a92e" }
+          - { name: Custard thickens, from: 80, to: 85, color: "#e0a92e" }
+          - { name: Custard curdles, from: 88, to: 90, color: "#b8433a" }
+      - kind: ranges
+        title: Cheese melts
+        min: 25
+        max: 95
+        ticks: [30, 50, 70, 90]
+        rows:
+          - { name: Milk fat melts, from: 32, color: "#6aa5d8" }
+          - { name: Soft cheeses flow, from: 55, color: "#6aa5d8" }
+          - { name: "Cheddar, Swiss types flow", from: 65, color: "#6aa5d8" }
+          - { name: "Parmesan, pecorino flow", from: 82, color: "#6aa5d8" }
+          - { name: Starch-free sauce clumps, from: 65, color: "#b8433a" }
+      - kind: notes
+        items:
+          - "Keep cheese sauces below 65 °C, or add starch: 2–3% of the cheese’s weight kept a pecorino and water sauce smooth when hotter."
+    - - kind: temper
+        title: Tempering chocolate
+        intro: Cocoa butter melts at about 34 °C. Melt, cool, then warm to work.
+        rows:
+          - { name: Dark, melt: 40–50, cool: "27", work: 31–32, limit: "34.5", color: "#4a2c22" }
+          - { name: Milk, melt: "45", cool: "27", work: 29–30, limit: "32.5", color: "#9a6a45" }
+          - { name: White, melt: "45", cool: "27", work: 28–29, limit: "31.5", color: "#e2cf9f" }
+      - kind: ranges
+        title: Sugar stages
+        intro: Syrup temperature at sea level.
+        min: 105
+        max: 180
+        ticks: [110, 130, 150, 170]
+        rows:
+          - { name: Thread, note: syrup, from: 110, to: 112, color: "#f0d9a0" }
+          - { name: Soft ball, note: "fudge, fondant", from: 112, to: 116, color: "#ecc878" }
+          - { name: Firm ball, note: soft caramels, from: 118, to: 120, color: "#e6b455" }
+          - { name: Hard ball, note: "nougat, marshmallow", from: 121, to: 130, color: "#dd9c3c" }
+          - { name: Soft crack, note: "taffy, butterscotch", from: 132, to: 143, color: "#cf7f2c" }
+          - { name: Hard crack, note: "brittle, lollipops", from: 149, to: 154, color: "#b9621f" }
+          - { name: Caramel, note: burns above 177, from: 160, to: 177, color: "#7d3514" }
+      - kind: facts
+        title: Good to know
+        items:
+          - { name: Fridge, value: 4 °C }
+          - { name: Bacteria grow fast, value: 4–60 °C }
+          - { name: Butter melts, value: 32–35 °C }
+          - { name: Water for dry yeast, value: 41–46 °C }
+          - { name: Yeast dies, value: 60 °C }
+          - { name: Poaching, value: 71–82 °C }
+          - { name: Simmering, value: 85 °C }
+          - { name: Rich bread is done, value: 88–93 °C }
+          - { name: Lean bread is done, value: 93–99 °C }
+          - { name: Jam sets, value: 104 °C }
+          - { name: Browning speeds up, value: 140–165 °C }
+          - { name: Deep-frying, value: 175–190 °C }
+  sources:
+    - { name: "BAKERpedia: starch gelatinization", url: "https://bakerpedia.com/processes/starch-gelatinization/" }
+    - { name: "LibreTexts Food Chemistry: coagulation", url: "https://chem.libretexts.org/Courses/Shasta_College/Food_Chemistry/10%3A_Coagulation" }
+    - { name: "Harold McGee, On Food and Cooking: cheese melting", url: "https://app.ckbk.com/reference/food00011c01s001e006se006se001/cheese-melting" }
+    - { name: "Phase behavior of cacio e pepe sauce (arXiv)", url: "https://arxiv.org/abs/2501.00536" }
+    - { name: Callebaut tempering guide, url: "https://www.callebaut.com/en-GB/guide-different-tempering-methods" }
+    - { name: "Wikipedia: Cocoa butter", url: "https://en.wikipedia.org/wiki/Cocoa_butter" }
+    - { name: "Exploratorium: candy stages", url: "https://annex.exploratorium.edu/cooking/candy/sugar-stages.html" }
+    - { name: "ThermoWorks temperature chart (sugar, bread, water)", url: "https://www.thermoworks.com/pdf/chef_recommended_temps.pdf" }
+    - { name: ThermoWorks on bread and yeast, url: "https://blog.thermoworks.com/homemade-bread-temperature-is-key/" }
+    - { name: ThermoWorks on brisket (danger zone), url: "https://blog.thermoworks.com/thermal-tips-smoked-brisket/" }
+    - { name: "National Center for Home Food Preservation: jelly test", url: "https://nchfp.uga.edu/how/make-jam-jelly/general-information-on-canning/testing-jelly-without-added-pectin/" }
+    - { name: "Webstaurant: deep-frying temperatures", url: "https://www.webstaurantstore.com/article/933/deep-frying-temperatures.html" }
+    - { name: "Wikipedia: Maillard reaction", url: "https://en.wikipedia.org/wiki/Maillard_reaction" }
+    - { name: "Wikipedia: Butter", url: "https://en.wikipedia.org/wiki/Butter" }
+    - { name: "Voedingscentrum: storing food (fridge temperature)", url: "https://www.voedingscentrum.nl/Assets/Uploads/voedingscentrum/Documents/Professionals/Pers/Factsheets/Factsheet%20Bewaren%20van%20voedsel_Voedingscentrum_mei%202016.pdf" }
+
+- slug: fridge-or-pantry
+  title: Fridge or pantry?
+  summary: Where whole fruit and vegetables keep best, and for how long.
+  panels:
+    - - kind: lists
+        groups:
+          - title: In the fridge
+            hint: In the vegetable drawer
+            color: "#4b6cb7"
+            wide: true
+            items:
+              - { name: "Apples", note: weeks to months }
+              - { name: "Asparagus", note: 1 week }
+              - { name: "Beetroot", note: 2 weeks }
+              - { name: "Berries, cherries", note: 1–3 days }
+              - { name: "Broccoli, kale", note: 3–5 days }
+              - { name: "Brussels sprouts", note: 5–7 days }
+              - { name: "Cabbage", note: 2–4 weeks }
+              - { name: "Carrots, parsnips", note: 2 weeks }
+              - { name: "Cauliflower", note: 7–10 days }
+              - { name: "Celery, fennel", note: 1 week }
+              - { name: "Chicory", note: 1–2 weeks }
+              - { name: "Ginger", note: 3 weeks }
+              - { name: "Grapes", note: 1–2 weeks }
+              - { name: "Leeks", note: 3 weeks }
+              - { name: "Lettuce", note: 2–5 days }
+              - { name: "Limes", note: 2 weeks }
+              - { name: "Mushrooms", note: 3 days }
+              - { name: "Parsley, coriander", note: 4 days }
+              - { name: "Radishes", note: 6 days }
+              - { name: "Spinach, pak choi", note: 2 days }
+              - { name: "Spring onions", note: 1 week }
+              - { name: "Sweetcorn", note: 2–3 days }
+          - title: Pantry
+            hint: Cool, dark and airy
+            color: "#7a5230"
+            items:
+              - { name: Garlic, note: 2 months }
+              - { name: Onions, note: 2 months }
+              - { name: Potatoes, note: 1 month }
+              - { name: Pumpkin, note: 2 months }
+              - { name: Celeriac, note: 4 weeks }
+              - { name: Sweet potatoes }
+          - title: Counter
+            hint: Cold harms these
+            color: "#d0643a"
+            items:
+              - { name: "Aubergines, peppers", note: 1 week }
+              - { name: "Bananas, pineapple", note: 3–7 days }
+              - { name: Basil, note: in water }
+              - { name: Courgettes, note: 6 days }
+              - { name: Cucumbers, note: 1 week }
+              - { name: Green beans, note: 3–5 days }
+              - { name: "Lemons, oranges", note: 1–2 weeks }
+              - { name: Mangoes, note: 8 days }
+              - { name: Tomatoes, note: 1 week }
+          - title: Ripen on the counter, then chill
+            hint: Time in the fridge once ripe
+            color: "#3f8f4e"
+            wide: true
+            items:
+              - { name: Avocados, note: up to 5 days }
+              - { name: Kiwis, note: 1–3 weeks }
+              - { name: "Peaches, nectarines", note: 3–7 days }
+              - { name: Pears, note: 2–4 weeks }
+      - kind: notes
+        items:
+          - "Once cut or peeled, everything goes in the fridge."
+          - "Apples, pears and bananas give off ethylene. Keep them away from potatoes, carrots, cucumbers, lettuce and cabbage, which spoil faster near it."
+  sources:
+    - { name: "Voedingscentrum Bewaarwijzer (places and times)", url: "https://www.voedingscentrum.nl/bewaarwijzer" }
+    - { name: "Voedingscentrum: storing food (ethylene, chilling damage)", url: "https://www.voedingscentrum.nl/Assets/Uploads/voedingscentrum/Documents/Professionals/Pers/Factsheets/Factsheet%20Bewaren%20van%20voedsel_Voedingscentrum_mei%202016.pdf" }
+    - { name: "Kansas State University: storing fresh produce (sweet potatoes, ripening, cut produce)", url: "https://bookstore.ksre.ksu.edu/pubs/mf3594.pdf" }
+    - { name: "UC Davis Health (avocados, basil)", url: "https://health.ucdavis.edu/blog/good-food/how-to-make-your-produce-last-longer/2025/09" }
+
+- slug: fridge-life
+  title: How long does it keep?
+  summary: Days in the fridge once opened, cut or cooked.
+  panels:
+    - - kind: days
+        title: Raw meat and fish
+        rows:
+          - { name: Minced meat, days: 1 }
+          - { name: "Cod, fresh tuna, mussels", days: 1 }
+          - { name: Salmon, days: 2 }
+          - { name: Chicken, days: 2 }
+          - { name: "Steak, pork, lamb", days: 2 }
+      - kind: days
+        title: Cooked food and leftovers
+        rows:
+          - { name: "Meat, chicken, fish", days: 2 }
+          - { name: "Rice, pasta, potatoes", days: 2 }
+          - { name: "Vegetables, beans, lentils", days: 2 }
+          - { name: "Soup, stock", days: 2 }
+          - { name: Pasta sauce without meat, days: 3 }
+          - { name: Hard-boiled eggs in the shell, days: 7 }
+      - kind: days
+        title: Cold cuts
+        rows:
+          - { name: Smoked salmon, days: 2 }
+          - { name: "Cooked ham, sliced meats", days: 3, max: 5 }
+          - { name: "Salami, raw ham, bacon", days: 5, max: 7 }
+      - kind: notes
+        title: Make it last
+        items:
+          - "Set the fridge to 4 °C. Leftovers then keep 3 days; the 2 days shown here allow for a warmer fridge."
+          - "Chill leftovers within 2 hours, or freeze them."
+          - "“Use by” is a safety limit. After “best before”, look, smell and taste, except for chilled meat, smoked fish and soft raw-milk cheese."
+    - - kind: days
+        title: Dairy and eggs
+        rows:
+          - { name: Grated cheese, days: 3 }
+          - { name: "Mozzarella, ricotta, feta, brie", days: 4 }
+          - { name: Cream and cottage cheese, days: 4 }
+          - { name: Cooking cream, days: 3, max: 5 }
+          - { name: "Whipping cream, buttermilk", days: 4, max: 6 }
+          - { name: "Yoghurt, quark, sour cream", days: 5, max: 7 }
+          - { name: Milk, days: 7 }
+          - { name: Gouda-style cheese, days: 14 }
+          - { name: Raw eggs, days: 28 }
+          - { name: Butter, days: 30 }
+          - { name: Parmesan, days: 60 }
+      - kind: days
+        title: Opened jars, tins and packs
+        rows:
+          - { name: Tofu, days: 2 }
+          - { name: "Tomato purée, wine", days: 3 }
+          - { name: "Pesto, coconut milk", days: 4 }
+          - { name: Shop-bought hummus, days: 5, max: 10 }
+          - { name: "Olives, gherkins", days: 30 }
+          - { name: Mayonnaise, days: 60, max: 120 }
+          - { name: "Ketchup, mustard, soy sauce", days: 270, max: 365 }
+          - { name: Jam, days: 365, upto: true }
+  sources:
+    - { name: "Voedingscentrum Bewaarwijzer (all times)", url: "https://www.voedingscentrum.nl/bewaarwijzer" }
+    - { name: "Voedingscentrum: storing food (fridge temperature, leftovers, dates)", url: "https://www.voedingscentrum.nl/Assets/Uploads/voedingscentrum/Documents/Professionals/Pers/Factsheets/Factsheet%20Bewaren%20van%20voedsel_Voedingscentrum_mei%202016.pdf" }

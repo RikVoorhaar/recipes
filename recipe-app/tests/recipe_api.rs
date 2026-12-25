@@ -3459,3 +3459,39 @@ async fn cards_identify_recipes_for_printing_and_print_links_share_the_pdf() {
     assert_ne!(original, scaled);
     assert_eq!(original, again.bytes().await.unwrap());
 }
+
+#[tokio::test]
+async fn kitchen_guides_have_pages_pdfs_and_sources() {
+    let app = support::TestApp::start().await;
+    let index = app.get("/guides").await.text().await.unwrap();
+    let sitemap = app.get("/sitemap.xml").await.text().await.unwrap();
+    for slug in [
+        "doneness-temperatures",
+        "key-temperatures",
+        "fridge-or-pantry",
+        "fridge-life",
+    ] {
+        assert!(index.contains(&format!("href=\"/guides/{slug}\"")));
+        assert!(sitemap.contains(&format!("/guides/{slug}</loc>")));
+        let page = app.get(&format!("/guides/{slug}")).await;
+        assert_eq!(page.status(), 200, "{slug}");
+        let page = page.text().await.unwrap();
+        assert!(page.contains(&format!("href=\"/guides/{slug}.pdf\"")));
+        assert!(page.contains("<h2>Sources</h2><ul><li><a"));
+        assert!(page.contains("data-print") && page.contains("/assets/pdf-share.js?v="));
+        let pdf = app.get(&format!("/guides/{slug}.pdf")).await;
+        assert_eq!(pdf.headers()["content-type"], "application/pdf");
+        let disposition = pdf.headers()["content-disposition"].to_str().unwrap();
+        assert!(disposition.ends_with(&format!("filename*=UTF-8''{slug}.pdf")));
+        assert!(pdf.bytes().await.unwrap().starts_with(b"%PDF"));
+    }
+    assert!(app
+        .get("/recipes")
+        .await
+        .text()
+        .await
+        .unwrap()
+        .contains("<a href=\"/guides\">Guides</a>"));
+    assert_eq!(app.get("/guides/nope").await.status(), 404);
+    assert_eq!(app.get("/guides/nope.pdf").await.status(), 404);
+}

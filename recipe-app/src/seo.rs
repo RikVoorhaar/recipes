@@ -168,10 +168,15 @@ pub(crate) async fn sitemap(State(state): State<RecipeService>) -> Result<Respon
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
-    for path in ["/recipes", "/ingredients", "/ingredients/graph"] {
+    let guides = crate::guides::all().iter().map(crate::guides::Guide::path);
+    for path in ["/recipes", "/ingredients", "/ingredients/graph", "/guides"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(guides)
+    {
         xml.push_str(&format!(
             "<url><loc>{}</loc></url>\n",
-            escape_html(&state.absolute_url(path))
+            escape_html(&state.absolute_url(&path))
         ));
     }
     for (slug, modified) in rows {

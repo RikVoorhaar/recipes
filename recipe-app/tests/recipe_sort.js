@@ -25,7 +25,7 @@ test("sorts in place, updates filter links and restores history", () => {
   };
   const form = {
     querySelectorAll: () => buttons,
-    addEventListener: (_, callback) => { listeners.submit = callback; },
+    matches: (selector) => selector === ".sort-form",
   };
   const input = { value: "title" };
   const links = [{ href: "https://example.test/recipes?tag=soup&q=pie" }, { href: "https://example.test/recipes" }];
@@ -33,12 +33,13 @@ test("sorts in place, updates filter links and restores history", () => {
   const document = {
     querySelector: (selector) => selector === ".sort-form" ? form : selector === ".recipe-grid" ? grid : input,
     querySelectorAll: () => links,
+    addEventListener: (name, callback) => { listeners[name] = callback; },
   };
   const window = { location, addEventListener: (name, callback) => { listeners[name] = callback; } };
   const history = { pushState: (_, __, url) => { location.href = url.href; } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/recipe-sort.js"), "utf8"), { document, window, history, URL });
   let prevented = false;
-  listeners.submit({ submitter: buttons[1], preventDefault() { prevented = true; } });
+  listeners.submit({ target: form, submitter: buttons[1], preventDefault() { prevented = true; } });
   assert.ok(prevented);
   assert.deepEqual(grid.children, [initial[1], initial[0]]);
   assert.equal(buttons[1].attrs["aria-pressed"], "true");

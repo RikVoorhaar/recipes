@@ -212,6 +212,7 @@ fn app_router(
         .route("/robots.txt", get(seo::robots))
         .route("/assets/site.css", get(public_stylesheet))
         .route("/assets/recipe-sort.js", get(public_recipe_sort))
+        .route("/assets/pdf-share.js", get(public_pdf_share))
         .route("/assets/recipe-selection.js", get(public_recipe_selection))
         .route("/assets/recipe-search.js", get(public_recipe_search))
         .route(
@@ -1419,24 +1420,28 @@ async fn pdf_workers_are_bounded_and_permits_released() {
     drop((other, released));
 }
 
-async fn render_pdf_response(
+async fn recipe_pdf(
     state: &RecipeService,
-    view: ScaledRecipe,
+    row: RevisionRow,
+    servings: u32,
 ) -> Result<Response, ApiError> {
-    let disposition = single_pdf_disposition(&view.title);
+    let disposition = single_pdf_disposition(&row.title);
     let permit = pdf_permit().await?;
-    let image = match &view.image {
-        Some(image) => Some(state.images.get(&image.r#ref).map_err(internal_error)?),
-        None => None,
-    };
-    let rendered = tokio::task::spawn_blocking(move || {
+    let state = state.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
-        pdf::render(&view, image.as_deref())
+        // The cache holds recipes at their original serving count. Touch
+        // devices fetch the PDF on every recipe page, so use it here too.
+        if servings == row.servings as u32 {
+            return Ok(cached_pdf(&state, &row)?.to_vec());
+        }
+        let (view, image) = pdf_input(&state, &row, servings)?;
+        let rendered = pdf::render(&view, image.as_deref()).map_err(render_error)?;
+        Ok(rendered.bytes)
     })
     .await
-    .map_err(internal_error)?
-    .map_err(render_error)?;
-    let mut response = rendered.bytes.into_response();
+    .map_err(internal_error)??;
+    let mut response = bytes.into_response();
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/pdf"),
@@ -1493,7 +1498,7 @@ fn single_pdf_disposition(title: &str) -> HeaderValue {
         }
     }
     HeaderValue::from_str(&format!(
-        "attachment; filename=\"{fallback}.pdf\"; filename*=UTF-8''{encoded}"
+        "inline; filename=\"{fallback}.pdf\"; filename*=UTF-8''{encoded}"
     ))
     .expect("sanitized PDF filename is a valid header")
 }
@@ -1522,15 +1527,15 @@ fn collection_pdf_disposition(recipes: &[RevisionRow]) -> HeaderValue {
 fn single_pdf_filenames_are_safe_and_support_unicode() {
     assert_eq!(
         single_pdf_disposition("Crème brûlée").to_str().unwrap(),
-        "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf"
+        "inline; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf"
     );
     assert_eq!(
         single_pdf_disposition("../a\\b\"\r\n%2F").to_str().unwrap(),
-        "attachment; filename=\"_a_b____2F.pdf\"; filename*=UTF-8''_a_b___%252F.pdf"
+        "inline; filename=\"_a_b____2F.pdf\"; filename*=UTF-8''_a_b___%252F.pdf"
     );
     assert_eq!(
         single_pdf_disposition("...").to_str().unwrap(),
-        "attachment; filename=\"recipe.pdf\"; filename*=UTF-8''recipe.pdf"
+        "inline; filename=\"recipe.pdf\"; filename*=UTF-8''recipe.pdf"
     );
     assert!(single_pdf_disposition("CON")
         .to_str()
@@ -1617,16 +1622,7 @@ async fn collection_pdf(
             let mut pages = Vec::new();
             let mut input_size = 0;
             for row in recipes {
-                let page = match state.pdf_cache.get(&row.id) {
-                    Some(bytes) => bytes,
-                    None => {
-                        let (view, image) = pdf_input(&state, &row)?;
-                        state
-                            .pdf_cache
-                            .render(&row.id, &view, image.as_deref())
-                            .map_err(|error| render_error(error.with_recipe_title(&view.title)))?
-                    }
-                };
+                let page = cached_pdf(&state, &row)?;
                 input_size =
                     pdf::add_stitch_input_size(input_size, page.len()).map_err(render_error)?;
                 pages.push(page);
@@ -1635,7 +1631,7 @@ async fn collection_pdf(
         } else {
             let recipes = recipes
                 .iter()
-                .map(|row| pdf_input(&state, row))
+                .map(|row| pdf_input(&state, row, row.servings as u32))
                 .collect::<Result<Vec<_>, _>>()?;
             pdf::render_collection(&recipes).map_err(render_error)
         }
@@ -1653,11 +1649,24 @@ async fn collection_pdf(
     Ok(response)
 }
 
+/// A recipe's PDF at its original serving count, rendered on a cache miss.
+fn cached_pdf(state: &RecipeService, row: &RevisionRow) -> Result<Arc<Vec<u8>>, ApiError> {
+    if let Some(bytes) = state.pdf_cache.get(&row.id) {
+        return Ok(bytes);
+    }
+    let (view, image) = pdf_input(state, row, row.servings as u32)?;
+    state
+        .pdf_cache
+        .render(&row.id, &view, image.as_deref())
+        .map_err(|error| render_error(error.with_recipe_title(&view.title)))
+}
+
 fn pdf_input(
     state: &RecipeService,
     row: &RevisionRow,
+    servings: u32,
 ) -> Result<(ScaledRecipe, Option<Vec<u8>>), ApiError> {
-    let view = scaled_view(state, row, row.servings as u32)?;
+    let view = scaled_view(state, row, servings)?;
     let image = view
         .image
         .as_ref()
@@ -1779,7 +1788,7 @@ async fn warm_pass(state: &RecipeService, revision_set: String) {
             if let Some(stored) = state.pdf_cache.warm_cached(&row.id) {
                 return if stored { Some(true) } else { None };
             }
-            if let Ok((view, image)) = pdf_input(&state, &row) {
+            if let Ok((view, image)) = pdf_input(&state, &row, row.servings as u32) {
                 return match state.pdf_cache.warm(&row.id, &view, image.as_deref()) {
                     Ok(true) => Some(true),
                     Ok(false) => None,
@@ -2347,6 +2356,7 @@ const PUBLIC_CSS: &str = concat!(
 );
 use ingredient_pages::{INGREDIENT_FILTER_JS, INGREDIENT_GRAPH_JS};
 const RECIPE_SORT_JS: &str = include_str!("../assets/recipe-sort.js");
+const PDF_SHARE_JS: &str = include_str!("../assets/pdf-share.js");
 const RECIPE_SELECTION_JS: &str = include_str!("../assets/recipe-selection.js");
 const RECIPE_SEARCH_JS: &str = include_str!("../assets/recipe-search.js");
 
@@ -2399,6 +2409,16 @@ async fn public_recipe_search() -> impl IntoResponse {
             "text/javascript; charset=utf-8",
         )],
         RECIPE_SEARCH_JS,
+    )
+}
+
+async fn public_pdf_share() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        PDF_SHARE_JS,
     )
 }
 
@@ -2991,7 +3011,8 @@ async fn render_index(state: &RecipeService, browse: Browse) -> Result<Response,
         asset_version(RECIPE_SORT_JS)
     );
     let content = format!(
-        "{content}<script src=\"/assets/recipe-selection.js?v={}\" defer></script><script src=\"/assets/recipe-search.js?v={}\" defer></script>",
+        "{content}<script src=\"/assets/pdf-share.js?v={}\" defer></script><script src=\"/assets/recipe-selection.js?v={}\" defer></script><script src=\"/assets/recipe-search.js?v={}\" defer></script>",
+        asset_version(PDF_SHARE_JS),
         asset_version(RECIPE_SELECTION_JS),
         asset_version(RECIPE_SEARCH_JS)
     );
@@ -3058,8 +3079,7 @@ async fn public_recipe(
     let slug_path = format!("/recipes/{}", row.slug.as_deref().unwrap_or(id));
     let target = query.servings.unwrap_or(row.servings as u32);
     if is_pdf {
-        let view = scaled_view(&state, &row, target)?;
-        return render_pdf_response(&state, view)
+        return recipe_pdf(&state, row, target)
             .await
             .map(IntoResponse::into_response);
     }
@@ -3184,8 +3204,8 @@ async fn public_recipe(
         format!("<p class=\"lede\">{}</p>", escape_html(&view.description))
     };
     let content = format!(
-        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{cuisine}{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" href=\"{}.pdf?servings={target}\">Printable PDF</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article>",
-        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(&slug_path), escape_html(&slug_path)
+        "<article class=\"recipe-detail\"><a class=\"button button-secondary recipe-back\" href=\"/recipes\">← Back to recipes</a><header class=\"recipe-hero\"><div class=\"recipe-heading\"><h1>{}</h1>{description}<p class=\"recipe-yield\">Serves {target}</p><p class=\"recipe-meta\">Added <time datetime=\"{}\">{}</time> · Revision {}</p><div class=\"tag-list recipe-tags\" aria-label=\"Recipe tags\">{cuisine}{tags}</div></div>{image}</header><div class=\"recipe-actions\"><form class=\"servings-form\" action=\"{}#ingredients\" method=\"get\"><label for=\"servings\">Servings</label><input id=\"servings\" type=\"number\" name=\"servings\" min=\"1\" max=\"1000\" value=\"{target}\"><button class=\"button\" type=\"submit\">Update</button></form><a class=\"button button-secondary\" data-print target=\"_blank\" rel=\"noopener\" href=\"{}.pdf?servings={target}\">Print</a></div><div class=\"recipe-columns\"><section class=\"recipe-section ingredients-section\" aria-labelledby=\"ingredients\"><details class=\"ingredients-details\" open><summary><h2 id=\"ingredients\">Ingredients</h2></summary>{ingredients}</details></section>{method}</div>{source}{notes}</article><script src=\"/assets/pdf-share.js?v={}\" defer></script>",
+        escape_html(&view.title), escape_html(&added), escape_html(added.get(..10).unwrap_or(&added)), escape_html(&row.id.chars().take(12).collect::<String>()), escape_html(&slug_path), escape_html(&slug_path), asset_version(PDF_SHARE_JS)
     );
     let mut meta = seo::PageMeta::new(
         &view.title,
@@ -3263,9 +3283,10 @@ fn public_card(public: &PublicRow) -> String {
         .map(|cuisine| cuisine::flag(&cuisine, &cuisine.name))
         .unwrap_or_default();
     format!(
-        "<article class=\"recipe-card{dish_class}\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2>{dish_label}</div>{quick}{flag}</a></article>",
+        "<article class=\"recipe-card{dish_class}\" data-sort-title=\"{}\" data-sort-added=\"{}\"><a class=\"card-link\" data-recipe-id=\"{}\" href=\"/recipes/{}\"><div class=\"card-image\">{image}</div><div class=\"card-copy\"><h2 class=\"card-title\">{}</h2>{dish_label}</div>{quick}{flag}</a></article>",
         public.title_rank,
         public.added_rank,
+        escape_html(&row.recipe_id),
         escape_html(row.slug.as_deref().unwrap_or(&row.recipe_id)),
         escape_html(&row.title),
     )

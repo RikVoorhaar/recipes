@@ -1,10 +1,10 @@
-.PHONY: ci fmt clippy test test-python schema-check container-build clear-pdf-cache
+.PHONY: ci fmt clippy test test-js test-python schema-check container-build clear-pdf-cache
 
 # Keep CI and local runs on the same smaller debug profiles.
 export CARGO_PROFILE_DEV_DEBUG ?= 0
 export CARGO_PROFILE_TEST_DEBUG ?= 0
 
-ci: fmt clippy test test-python schema-check
+ci: fmt clippy test test-js test-python schema-check
 
 fmt:
 	cargo fmt --all -- --check
@@ -14,6 +14,9 @@ clippy:
 
 test:
 	cargo test --workspace
+
+test-js:
+	node --test recipe-app/tests/*.js
 
 test-python:
 	python3 -m unittest discover -s tests -p 'ops*_test.py' -v

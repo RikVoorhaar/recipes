@@ -705,8 +705,9 @@ async fn public_pages_scaled_view_and_validation_are_read_only() {
     );
     // The brand is the only link back to the index.
     assert_eq!(detail.matches(">Recipes</a>").count(), 0);
-    assert!(!detail.contains("<script src"));
-    assert!(detail.contains(">Printable PDF</a>"));
+    // Printing is the only script on a recipe page.
+    assert_eq!(detail.matches("<script src").count(), 1);
+    assert!(detail.contains(">Print</a>"));
     assert!(detail.contains("value=\"4\""));
     assert!(detail.contains("gather-name\">pasta</span> <span class=\"gather-amount\">400 <span class=\"gather-unit\">g</span></span>"));
     assert!(detail.contains("action=\"/recipes/"));
@@ -1644,7 +1645,8 @@ async fn unicode_pdf_filename_is_shared_by_individual_and_selection() {
     let id = recipe["recipe"]["id"].as_str().unwrap();
     let individual = app.get(&format!("/recipes/{id}.pdf")).await;
     assert_eq!(individual.status(), 200);
-    let expected = "attachment; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf";
+    let expected =
+        "inline; filename=\"Cr_me br_l_e.pdf\"; filename*=UTF-8''Cr%C3%A8me%20br%C3%BBl%C3%A9e.pdf";
     assert_eq!(individual.headers()["content-disposition"], expected);
     let selected = app
         .client()
@@ -1684,7 +1686,7 @@ async fn selected_pdfs_are_stitched_in_title_order() {
     let individual = app.get(&format!("/recipes/{apple_id}.pdf")).await;
     assert_eq!(
         individual.headers()["content-disposition"],
-        "attachment; filename=\"Apple pie.pdf\"; filename*=UTF-8''Apple%20pie.pdf"
+        "inline; filename=\"Apple pie.pdf\"; filename*=UTF-8''Apple%20pie.pdf"
     );
     let one = app
         .client()
@@ -1708,7 +1710,7 @@ async fn selected_pdfs_are_stitched_in_title_order() {
         assert_eq!(response.status(), 200);
         assert_eq!(
             response.headers()["content-disposition"],
-            "attachment; filename=\"apple-pie-and-1-more.pdf\"; filename*=UTF-8''apple-pie-and-1-more.pdf"
+            "inline; filename=\"apple-pie-and-1-more.pdf\"; filename*=UTF-8''apple-pie-and-1-more.pdf"
         );
         let bytes = response.bytes().await.unwrap();
         let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes).unwrap();
@@ -1728,12 +1730,12 @@ async fn selected_pdfs_are_stitched_in_title_order() {
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()["content-disposition"],
-        "attachment; filename=\"Zebra soup.pdf\"; filename*=UTF-8''Zebra%20soup.pdf"
+        "inline; filename=\"Zebra soup.pdf\"; filename*=UTF-8''Zebra%20soup.pdf"
     );
     let collection = app.get("/recipes.pdf").await;
     assert_eq!(
         collection.headers()["content-disposition"],
-        "attachment; filename=\"apple-pie-and-2-more.pdf\"; filename*=UTF-8''apple-pie-and-2-more.pdf"
+        "inline; filename=\"apple-pie-and-2-more.pdf\"; filename*=UTF-8''apple-pie-and-2-more.pdf"
     );
 }
 
@@ -3408,4 +3410,52 @@ async fn cuisines_are_filterable_reused_and_kept_apart_from_tags() {
         .await;
         assert_eq!(saved["recipe"]["cuisine"], cuisine);
     }
+}
+
+#[tokio::test]
+async fn cards_identify_recipes_for_printing_and_print_links_share_the_pdf() {
+    let app = support::TestApp::start().await;
+    let created = publish(
+        &app,
+        json!({"title":"Leek soup","servings":2,"body":"Simmer @leek{200%g}."}),
+    )
+    .await;
+    let id = created["recipe"]["id"].as_str().unwrap();
+    // The card links to the slug; printing a selection sends the recipe ID.
+    let index = app.get("/recipes").await.text().await.unwrap();
+    let selected = index
+        .split("data-recipe-id=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(selected, id);
+    assert!(index.contains("href=\"/recipes/leek-soup\""));
+    let printed = app
+        .client()
+        .post(app.url("/recipes.pdf"))
+        .form(&[("selected", selected)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(printed.status(), 200);
+
+    let page = app.get("/recipes/leek-soup?servings=4").await;
+    let page = page.text().await.unwrap();
+    assert!(page.contains("data-print target=\"_blank\" rel=\"noopener\" href=\"/recipes/leek-soup.pdf?servings=4\">Print</a>"));
+    assert!(page.contains("/assets/pdf-share.js?v="));
+    assert!(
+        index.find("/assets/pdf-share.js").unwrap()
+            < index.find("/assets/recipe-selection.js").unwrap()
+    );
+    assert_eq!(app.get("/assets/pdf-share.js").await.status(), 200);
+    // The cached PDF is only for the original serving count.
+    let original = app.get("/recipes/leek-soup.pdf").await.bytes().await;
+    let scaled = app.get("/recipes/leek-soup.pdf?servings=4").await;
+    let scaled = scaled.bytes().await.unwrap();
+    let again = app.get("/recipes/leek-soup.pdf?servings=2").await;
+    let original = original.unwrap();
+    assert_ne!(original, scaled);
+    assert_eq!(original, again.bytes().await.unwrap());
 }

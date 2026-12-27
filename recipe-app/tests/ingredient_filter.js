@@ -9,15 +9,17 @@ test("filters canonical names and aliases as the input changes", () => {
   let onInput;
   const input = { value: "", addEventListener: (_, callback) => { onInput = callback; } };
   const empty = { hidden: true };
-  const card = (name, aliases) => ({
-    hidden: false,
-    dataset: { aliases: JSON.stringify(aliases) },
-    querySelector: () => ({ textContent: name }),
-  });
-  const cards = [card("Tomato", ["Love Apple", "Pomodoro"]), card("Onion", [])];
+  const item = (...names) => ({ hidden: false, names });
+  const cards = [item("Tomato", "Love Apple", "Pomodoro"), item("Onion")];
+  const chips = cards.map((entry) => ({
+    dataset: { names: JSON.stringify(entry.names) },
+    closest: () => entry,
+  }));
+  const category = { id: "cat-vegetables", hidden: false, querySelectorAll: () => chips };
+  const jump = { hidden: false };
   const document = {
-    querySelector: (selector) => selector === "#ingredient-filter" ? input : empty,
-    querySelectorAll: () => cards,
+    querySelector: (selector) => ({ "#ingredient-filter": input, "#ingredient-filter-empty": empty }[selector] ?? jump),
+    querySelectorAll: () => [category],
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../assets/ingredient-filter.js"), "utf8"), { document });
 
@@ -29,6 +31,7 @@ test("filters canonical names and aliases as the input changes", () => {
   type("missing");
   assert.deepEqual(cards.map((item) => item.hidden), [true, true]);
   assert.equal(empty.hidden, false);
+  assert.ok(category.hidden && jump.hidden);
   type("");
   assert.deepEqual(cards.map((item) => item.hidden), [false, false]);
   assert.equal(empty.hidden, true);

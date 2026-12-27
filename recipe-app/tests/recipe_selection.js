@@ -93,13 +93,15 @@ test("a print link shares its prepared PDF under the readable name", async () =>
   assert.equal(page.shared[0].type, "application/pdf");
 });
 
-test("cancelling keeps sharing available, another failure falls back to the link", async () => {
+test("cancelling or tapping twice keeps sharing available, another failure falls back to the link", async () => {
   const link = printLink();
   const page = load({ link, respond: pdf });
   await settle();
-  page.failSharing(Object.assign(new Error(), { name: "AbortError" }));
-  assert.equal(page.tap(link), true);
-  await settle();
+  for (const name of ["AbortError", "InvalidStateError"]) {
+    page.failSharing(Object.assign(new Error(), { name }));
+    assert.equal(page.tap(link), true);
+    await settle();
+  }
   page.failSharing(Object.assign(new Error(), { name: "NotAllowedError" }));
   assert.equal(page.tap(link), true);
   await settle();

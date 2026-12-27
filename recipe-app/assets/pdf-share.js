@@ -48,7 +48,8 @@ const pdfShare = (() => {
     if (!file || event.defaultPrevented) return;
     event.preventDefault();
     navigator.share({ files: [file] }).catch((error) => {
-      if (error.name === "AbortError") return;
+      // Cancelled, or a second tap while the share sheet is still open.
+      if (["AbortError", "InvalidStateError"].includes(error.name)) return;
       console.error("Sharing failed", error);
       files.delete(link); // The next tap opens the PDF instead.
     });

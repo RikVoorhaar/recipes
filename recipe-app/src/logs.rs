@@ -35,7 +35,14 @@ pub struct LogFile {
     dir: PathBuf,
     max_bytes: u64,
     max_files: usize,
-    current: Mutex<(File, u64)>,
+    current: Mutex<Current>,
+}
+
+struct Current {
+    file: File,
+    size: u64,
+    /// The last write failed, possibly halfway through a line.
+    torn: bool,
 }
 
 impl LogFile {
@@ -47,7 +54,11 @@ impl LogFile {
             dir: dir.to_owned(),
             max_bytes,
             max_files: max_files.max(1),
-            current: Mutex::new((file, size)),
+            current: Mutex::new(Current {
+                file,
+                size,
+                torn: false,
+            }),
         })
     }
 
@@ -69,21 +80,49 @@ impl LogFile {
 
     fn write_line(&self, line: &[u8]) -> io::Result<()> {
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if current.1 > 0 && current.1 + line.len() as u64 > self.max_bytes {
-            // Each rename replaces the next older file, so the oldest is dropped.
-            for age in (0..self.max_files - 1).rev() {
-                match fs::rename(self.path(age), self.path(age + 1)) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                    _ => {}
-                }
-            }
-            if self.max_files == 1 {
-                fs::remove_file(self.path(0))?;
-            }
-            *current = (Self::append_to(&self.path(0))?, 0);
+        if current.size > 0 && current.size + line.len() as u64 > self.max_bytes {
+            self.rotate(&mut current)?;
         }
-        current.0.write_all(line)?;
-        current.1 += line.len() as u64;
+        if current.torn {
+            // End the unfinished line, so only that entry is lost.
+            current.file.write_all(b"\n")?;
+            current.torn = false;
+        }
+        current.size += line.len() as u64;
+        let written = current.file.write_all(line);
+        current.torn = written.is_err();
+        written
+    }
+
+    /// Start a new file. The log keeps working within its size limit even if
+    /// the files cannot be renamed or created.
+    fn rotate(&self, current: &mut Current) -> io::Result<()> {
+        if let Err(error) = self.shift_files() {
+            eprintln!("could not rotate the log files, starting over: {error}");
+            current.file.set_len(0)?;
+            current.size = 0;
+            return Ok(());
+        }
+        // If no new file can be opened, continue in the one just renamed.
+        current.size = 0;
+        match Self::append_to(&self.path(0)) {
+            Ok(file) => current.file = file,
+            Err(error) => eprintln!("could not create a log file: {error}"),
+        }
+        Ok(())
+    }
+
+    /// Make room for a new current file and drop the oldest.
+    fn shift_files(&self) -> io::Result<()> {
+        if self.max_files == 1 {
+            return fs::remove_file(self.path(0));
+        }
+        for age in (0..self.max_files - 1).rev() {
+            match fs::rename(self.path(age), self.path(age + 1)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -192,7 +231,7 @@ fn redact(line: &str, secrets: &[String]) -> String {
             .expect("valid credential pattern")
     });
     let mut line = CREDENTIALS.replace_all(line, "[redacted]").into_owned();
-    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+    for secret in secrets {
         line = line.replace(secret.as_str(), "[redacted]");
     }
     line
@@ -235,13 +274,14 @@ impl<'a> MakeWriter<'a> for LogWriter {
 /// be logged. The level comes from `RUST_LOG`, `info` by default.
 pub fn subscriber(
     file: Option<Arc<LogFile>>,
-    secrets: Vec<String>,
+    mut secrets: Vec<String>,
 ) -> impl Subscriber + Send + Sync {
     let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     // These can log request headers at lower levels.
     for directive in ["h2=info", "hyper=info", "hyper_util=info", "reqwest=info"] {
         filter = filter.add_directive(directive.parse().expect("valid log directive"));
     }
+    secrets.retain(|secret| !secret.trim().is_empty());
     let writer = LogWriter {
         file,
         secrets: Arc::new(secrets),
@@ -333,6 +373,37 @@ mod tests {
     }
 
     #[test]
+    fn logging_continues_within_bounds_when_files_cannot_be_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file cannot be renamed over a directory.
+        fs::create_dir_all(dir.path().join("recipes.log.1/blocked")).unwrap();
+        let size = line(0, "INFO", "event 0").len() as u64;
+        let file = LogFile::open(dir.path(), size * 2, 2).unwrap();
+        for minute in 0..5 {
+            file.write_line(&line(minute, "INFO", &format!("event {minute}")))
+                .unwrap();
+            let current = fs::metadata(dir.path().join("recipes.log")).unwrap();
+            assert!(current.len() <= size * 2);
+        }
+        let text = fs::read_to_string(dir.path().join("recipes.log")).unwrap();
+        assert!(text.contains("event 4") && !text.contains("event 3"));
+    }
+
+    #[test]
+    fn an_interrupted_line_costs_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = LogFile::open(dir.path(), 10_000, 2).unwrap();
+        file.write_line(&line(0, "INFO", "before")).unwrap();
+        {
+            let mut current = file.current.lock().unwrap();
+            current.file.write_all(b"{\"message\":\"hal").unwrap();
+            current.torn = true;
+        }
+        file.write_line(&line(1, "INFO", "after")).unwrap();
+        assert_eq!(messages(&file, json!({})).0, ["after", "before"]);
+    }
+
+    #[test]
     fn queries_filter_and_page() {
         let dir = tempfile::tempdir().unwrap();
         let file = LogFile::open(dir.path(), 10_000, 2).unwrap();
@@ -386,7 +457,7 @@ mod tests {
         let text = format!(
             r#"{{"a":"Authorization: Bearer abc.def","b":"{token}","c":"{recipe}","d":"sk-or-v1-0123456789","e":"custom key"}}"#
         );
-        let safe = redact(&text, &["custom key".into(), String::new()]);
+        let safe = redact(&text, &["custom key".into()]);
         assert_eq!(
             safe,
             format!(

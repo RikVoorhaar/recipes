@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
+use tracing_subscriber::util::SubscriberInitExt;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,7 +40,7 @@ async fn main() -> Result<(), Error> {
     } else {
         (None, None)
     };
-    tracing::subscriber::set_global_default(logs::subscriber(log_file.clone(), secrets))?;
+    logs::subscriber(log_file.clone(), secrets).init();
     if let Some(error) = log_error {
         tracing::error!(directory = %settings.log_dir().display(), %error, "log files are unavailable; logging to stdout only");
     }

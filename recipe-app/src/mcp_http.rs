@@ -219,9 +219,13 @@ pub(crate) async fn post(
     };
     let caller = match caller {
         Ok(caller) => caller,
-        Err(error) if error.code == "unauthorized" => return unauthorized(),
+        Err(error) if error.code == "unauthorized" => {
+            tracing::warn!(reason = error.message, "MCP authentication failed");
+            return unauthorized();
+        }
         Err(error) => return error.into_response(),
     };
+    tracing::Span::current().record("token", caller.label.as_str());
     let version_header = one_header(&headers, "mcp-protocol-version");
     if !matches!(one_header(&headers, "content-type"), Ok(Some(value)) if value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")))
     {

@@ -183,7 +183,7 @@ where
         )
         .into());
     }
-    tokio::task::spawn_blocking(move || {
+    crate::logs::spawn_blocking(move || {
         let _permit = permit;
         let mut conn = open(&path, Access::ReadOnly)?;
         f(&mut conn)
@@ -223,7 +223,7 @@ where
             "Diesel persistence requires a file-backed SQLite database",
         ));
     }
-    tokio::task::spawn_blocking(move || {
+    crate::logs::spawn_blocking(move || {
         let _permit = permit;
         let mut conn = open(&path, access).map_err(crate::internal_error)?;
         f(&mut conn)

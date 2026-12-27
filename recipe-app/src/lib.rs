@@ -12,6 +12,7 @@ mod guides;
 mod ingredient_categories;
 mod ingredient_pages;
 mod key_numbers;
+pub mod logs;
 mod mcp;
 mod mcp_http;
 mod pdf;
@@ -46,8 +47,15 @@ use std::{
 };
 use storage::{FileImageStorage, ImageStorage};
 use subtle::ConstantTimeEq;
+use tracing::Instrument;
 use unicode_casefold::UnicodeCaseFold;
 use uuid::Uuid;
+
+/// The release tag, or the package version in local builds.
+pub const VERSION: &str = match option_env!("RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 #[derive(Clone)]
 pub(crate) struct RecipeService {
@@ -57,6 +65,7 @@ pub(crate) struct RecipeService {
     cover_generator: Option<Arc<Generator>>,
     mcp_allowed_origins: Arc<Vec<String>>,
     public_base_url: Option<reqwest::Url>,
+    logs: Option<Arc<logs::LogFile>>,
     token_activity: Arc<TokenActivity>,
     pdf_cache: Arc<pdf::PdfCache>,
     pdf_warming: Arc<tokio::sync::Semaphore>,
@@ -80,14 +89,12 @@ impl RecipeService {
         Self {
             pool,
             parser: Arc::new(recipe_parser()),
-            pdf_cache: Arc::new(pdf::PdfCache::new(
-                images.derived_cache_dir(),
-                option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-            )),
+            pdf_cache: Arc::new(pdf::PdfCache::new(images.derived_cache_dir(), VERSION)),
             images,
             cover_generator,
             mcp_allowed_origins: Arc::new(Vec::new()),
             public_base_url: None,
+            logs: None,
             token_activity: Arc::new(TokenActivity {
                 last_attempt: Mutex::new(HashMap::new()),
                 writer: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -127,7 +134,7 @@ pub fn app_with_mcp_origins(
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
 ) -> Router {
-    app_with_public_base_url(pool, images, cover_generator, allowed_origins, None)
+    app_with_public_base_url(pool, images, cover_generator, allowed_origins, None, None)
 }
 
 pub fn app_with_public_base_url(
@@ -136,6 +143,7 @@ pub fn app_with_public_base_url(
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
     public_base_url: Option<reqwest::Url>,
+    logs: Option<Arc<logs::LogFile>>,
 ) -> Router {
     app_router(
         pool,
@@ -143,6 +151,7 @@ pub fn app_with_public_base_url(
         cover_generator,
         allowed_origins,
         public_base_url,
+        logs,
     )
 }
 
@@ -181,10 +190,12 @@ fn app_router(
     cover_generator: Option<Arc<Generator>>,
     allowed_origins: Vec<String>,
     public_base_url: Option<reqwest::Url>,
+    logs: Option<Arc<logs::LogFile>>,
 ) -> Router {
     let mut state = RecipeService::new(pool, images, cover_generator);
     state.mcp_allowed_origins = Arc::new(allowed_origins);
     state.public_base_url = public_base_url;
+    state.logs = logs;
     let mcp_router = Router::new()
         .route(
             "/mcp",
@@ -236,9 +247,100 @@ fn app_router(
         .with_state(state)
 }
 
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Give each request an ID and log how it ended.
 async fn log_request(request: axum::extract::Request, next: middleware::Next) -> Response {
-    tracing::info!(method = %request.method(), path = %request.uri().path(), "request received");
-    next.run(request).await
+    let id = new_id("req");
+    // The MCP transport fills in the token label and tool name.
+    let span = tracing::info_span!(
+        "request",
+        request_id = id,
+        token = tracing::field::Empty,
+        tool = tracing::field::Empty
+    );
+    let mut log = RequestLog {
+        method: request.method().to_string(),
+        path: logs::short(request.uri().path()).to_owned(),
+        started: Instant::now(),
+        finished: false,
+    };
+    logs::REQUEST_ID
+        .scope(
+            id.clone(),
+            async move {
+                let mut response = next.run(request).await;
+                log.finish(response.status());
+                response.headers_mut().insert(
+                    REQUEST_ID_HEADER,
+                    id.parse().expect("request IDs are valid header values"),
+                );
+                response
+            }
+            .instrument(span),
+        )
+        .await
+}
+
+struct RequestLog {
+    method: String,
+    path: String,
+    started: Instant,
+    finished: bool,
+}
+
+impl RequestLog {
+    fn finish(&mut self, status: StatusCode) {
+        self.finished = true;
+        let (method, path) = (self.method.as_str(), self.path.as_str());
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let status_code = status.as_u16();
+        // Successful health checks, images and assets would crowd out the rest.
+        let routine = path == "/health"
+            || ["/assets/", "/images/"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+        if status.is_server_error() {
+            tracing::error!(
+                method,
+                path,
+                status = status_code,
+                duration_ms,
+                "request failed"
+            );
+        } else if routine && !status.is_client_error() {
+            tracing::debug!(
+                method,
+                path,
+                status = status_code,
+                duration_ms,
+                "request completed"
+            );
+        } else {
+            tracing::info!(
+                method,
+                path,
+                status = status_code,
+                duration_ms,
+                "request completed"
+            );
+        }
+    }
+}
+
+impl Drop for RequestLog {
+    /// The server drops a request when the client disconnects, for example
+    /// because it did not want to wait any longer.
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                method = self.method,
+                path = self.path,
+                duration_ms = self.started.elapsed().as_millis() as u64,
+                "request abandoned: the client disconnected"
+            );
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -250,7 +352,7 @@ struct Health {
 async fn health() -> Json<Health> {
     Json(Health {
         status: "ok",
-        version: option_env!("RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        version: VERSION,
     })
 }
 
@@ -366,6 +468,7 @@ fn record_token_activity(state: &RecipeService, id: &str, hash: &str) {
     tokio::spawn(async move {
         let _permit = permit;
         if !database::is_memory(&pool) {
+            // Failures are logged where they happen.
             let _ = diesel_auth::record_activity(&pool, id, hash, timestamp).await;
             return;
         }
@@ -1431,7 +1534,7 @@ async fn recipe_pdf(
     let disposition = single_pdf_disposition(&row.title);
     let permit = pdf_permit().await?;
     let state = state.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+    let bytes = logs::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         // The cache holds recipes at their original serving count. Touch
         // devices fetch the PDF on every recipe page, so use it here too.
@@ -1619,7 +1722,7 @@ async fn collection_pdf(
     }
     let selected = selection.selected.is_some();
     let disposition = collection_pdf_disposition(&recipes);
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+    let bytes = logs::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         if selected {
             let mut pages = Vec::new();
@@ -1681,7 +1784,7 @@ fn pdf_input(
 async fn warm_cached_pdf(state: &RecipeService, revision: &str) -> Option<bool> {
     let cache = state.pdf_cache.clone();
     let revision = revision.to_owned();
-    tokio::task::spawn_blocking(move || cache.warm_cached(&revision))
+    logs::spawn_blocking(move || cache.warm_cached(&revision))
         .await
         .ok()
         .flatten()
@@ -1744,7 +1847,7 @@ fn should_warm(state: &RecipeService, revision_set: &str) -> bool {
 async fn warm_pass(state: &RecipeService, revision_set: String) {
     let cache = state.pdf_cache.clone();
     if !matches!(
-        tokio::task::spawn_blocking(move || cache.storage_ready()).await,
+        logs::spawn_blocking(move || cache.storage_ready()).await,
         Ok(true)
     ) {
         *state.pdf_retry_after.lock().unwrap() =
@@ -1784,7 +1887,7 @@ async fn warm_pass(state: &RecipeService, revision_set: String) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let state = state.clone();
-        let success = tokio::task::spawn_blocking(move || {
+        let success = logs::spawn_blocking(move || {
             let _permit = permit;
             // Check again after waiting for a worker: an export may have
             // filled the entry while this task was queued.
@@ -1795,9 +1898,13 @@ async fn warm_pass(state: &RecipeService, revision_set: String) {
                 return match state.pdf_cache.warm(&row.id, &view, image.as_deref()) {
                     Ok(true) => Some(true),
                     Ok(false) => None,
-                    Err(pdf::RenderError::Compile(_)) => Some(false),
+                    Err(error @ pdf::RenderError::Compile(_)) => {
+                        tracing::error!(recipe_id = row.recipe_id, revision = row.id, %error, "recipe PDF could not be prepared");
+                        Some(false)
+                    }
                     // Fit failures are deterministic for an immutable revision.
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(recipe_id = row.recipe_id, revision = row.id, %error, "recipe PDF does not fit");
                         state.pdf_unrenderable.lock().unwrap().insert(row.id);
                         Some(true)
                     }
@@ -2266,7 +2373,7 @@ async fn validate_recipe(
         .as_ref()
         .map(|image| state.images.get(&image.r#ref).map_err(internal_error))
         .transpose()?;
-    let fit = tokio::task::spawn_blocking(move || {
+    let fit = logs::spawn_blocking(move || {
         let _permit = permit;
         pdf::render(&fit_view, fit_image.as_deref())
     })
@@ -3469,10 +3576,10 @@ async fn generate_draft_cover(
         _ => {}
     }
     let raw = generator
-        .generate(&request.dish_description)
+        .generate(id, &request.dish_description)
         .await
         .map_err(|message| ApiError::new("cover_generation_failed", message))?;
-    let safe = tokio::task::spawn_blocking(move || normalize_generated_image(raw))
+    let safe = logs::spawn_blocking(move || normalize_generated_image(raw))
         .await
         .map_err(internal_error)?
         .map_err(|message| ApiError::new("invalid_image", message))?;
@@ -3629,10 +3736,10 @@ async fn generate_recipe_cover(
         ));
     }
     let raw = generator
-        .generate(&request.dish_description)
+        .generate(id, &request.dish_description)
         .await
         .map_err(|message| ApiError::new("cover_generation_failed", message))?;
-    let safe = tokio::task::spawn_blocking(move || normalize_generated_image(raw))
+    let safe = logs::spawn_blocking(move || normalize_generated_image(raw))
         .await
         .map_err(internal_error)?
         .map_err(|message| ApiError::new("invalid_image", message))?;
@@ -3674,7 +3781,10 @@ fn normalize_generated_image(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     limits.max_image_height = Some(8_192);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().map_err(|_| "Generated image is invalid")?;
+    let image = reader.decode().map_err(|error| {
+        tracing::warn!(?format, %error, "generated cover could not be decoded");
+        "Generated image is invalid"
+    })?;
     if image.width() as u64 * image.height() as u64 > 16_000_000 {
         return Err("Generated image exceeds 16 megapixels");
     }
@@ -5379,7 +5489,10 @@ fn now() -> String {
 }
 
 fn internal_error(error: impl std::fmt::Display) -> ApiError {
-    tracing::error!(error = %error, "API operation failed");
+    tracing::error!(
+        error = logs::short(&error.to_string()),
+        "API operation failed"
+    );
     ApiError::new("internal_error", "The request could not be completed")
 }
 

@@ -12,6 +12,12 @@ services:
     volumes:
       - ./recipes-data:/data
       - /var/lib/recipes/export:/export
+    # The app keeps its own log files in /data/logs; bound Docker's copy too.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "/app/recipe-app", "healthcheck"]
       interval: 30s

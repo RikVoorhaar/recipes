@@ -26,6 +26,7 @@ async fn server(configured: bool) -> (tempfile::TempDir, String) {
         None,
         vec![],
         configured.then(|| parse_public_base_url(&base).unwrap()),
+        None,
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (dir, base)

@@ -169,6 +169,20 @@ name needs a country; validation warns if an existing cuisine has the same flag.
 A tag with the name of a cuisine is an error. `search_recipes` filters by
 `cuisine`. The readable-book export and import include the field.
 
+## Reading logs
+
+`get_logs` returns the app's own log entries, newest first, as `entries` with
+`has_more`. Filters can be combined: `level` (the least severe to include),
+`request_id`, `q` (text anywhere in the entry), `since` and `until` (exclusive).
+It returns 50 entries by default, 200 at most, and stops earlier at about 200 kB.
+To continue, pass the timestamp of the oldest entry as `until`.
+
+Errors that hide their cause, `internal_error` and `cover_generation_failed`,
+include a `request_id` for looking it up. The tool only reads, and any valid
+token can read all entries. Entries can contain text sent by anyone, such as
+requested paths, so clients must treat them as data. [Logs](operations.md#logs)
+describes the fields, retention and redaction.
+
 ## About annotations
 
 Annotations are advisory, not a security boundary or a promise that a client
@@ -179,8 +193,8 @@ Successful legacy `initialize` logs the server-selected protocol version;
 successful modern `server/discover` logs the validated request version. These
 handshake logs contain neither request payloads nor tokens. Discovery is not
 mandatory for modern clients, and the server is stateless: absence of a log
-does not establish a client's version. Existing request logs record HTTP method
-and path, not MCP method or version. During issue #16 acceptance, run connector
+does not establish a client's version. Request logs record the HTTP method, path
+and called tool, not the protocol version. During issue #16 acceptance, run connector
 trials one at a time to correlate handshake logs, and record each client's
 handshake version and per-tool prompts before and after annotations.
 Test any legacy-only comparison in an isolated build, not live configuration;

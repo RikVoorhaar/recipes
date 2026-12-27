@@ -675,7 +675,7 @@ async fn guide_pdf(guide: &'static Guide) -> Result<Response, ApiError> {
         Some(bytes) => bytes,
         None => {
             let permit = pdf_permit().await?;
-            let bytes = tokio::task::spawn_blocking(move || {
+            let bytes = crate::logs::spawn_blocking(move || {
                 let _permit = permit;
                 guide.render()
             })

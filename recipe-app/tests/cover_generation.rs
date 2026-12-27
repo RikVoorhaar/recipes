@@ -867,14 +867,17 @@ async fn model_prompt_overrides_and_unicode_scalar_limit_are_enforced() {
     )
     .unwrap();
     let dish = "é".repeat(500);
-    generator.generate(&dish).await.unwrap();
+    generator.generate("drf_test", &dish).await.unwrap();
     let body = seen.lock().unwrap().clone().unwrap();
     assert_eq!(body["model"], "test/model-override");
     assert_eq!(
         body["prompt"],
         format!("Operator house prompt\n\nDish: {dish}")
     );
-    assert!(generator.generate(&"é".repeat(501)).await.is_err());
+    assert!(generator
+        .generate("drf_test", &"é".repeat(501))
+        .await
+        .is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -912,7 +915,10 @@ async fn malformed_and_oversized_provider_responses_are_rejected_with_one_call()
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let generator = generator(&format!("http://{address}/api/v1/images"));
-        let error = generator.generate("Tomato soup.").await.unwrap_err();
+        let error = generator
+            .generate("drf_test", "Tomato soup.")
+            .await
+            .unwrap_err();
         assert!(error.contains(expected), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -974,7 +980,10 @@ async fn missing_invalid_configuration_and_redirects_never_retry_or_follow() {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let redirecting = generator(&format!("http://{address}/api/v1/images"));
-    assert!(redirecting.generate("Tomato soup.").await.is_err());
+    assert!(redirecting
+        .generate("drf_test", "Tomato soup.")
+        .await
+        .is_err());
     assert_eq!(redirect_target_calls.load(Ordering::SeqCst), 0);
 }
 

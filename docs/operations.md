@@ -114,6 +114,52 @@ and mounted data: `docker compose stop recipes`, then
 `docker compose run --rm --no-deps recipes rebuild-derived`, followed by
 `docker compose up -d`. Check command exit status before restarting.
 
+## Logs
+
+The server writes one JSON object per line to stdout and to `recipes.log` in the
+log directory: `logs` next to the database (`/data/logs` in the container),
+unless `APP__LOG_DIR` is set. In the reference deployment that is on the data
+volume, so logs survive restarts and new releases. At 5 MB the file becomes
+`recipes.log.1`, older files move up, and at most 10 files are kept, so logs
+never use more than about 50 MB. There is no age limit. If the directory cannot
+be written, the app logs an error and continues with stdout only. Commands such
+as `token` and `export` log to stdout only. The Compose file also limits
+Docker's own copy of stdout to 30 MB.
+
+Read the logs with the [`get_logs` MCP tool](mcp.md#reading-logs), or on the
+host with `docker compose logs recipes` or from the files.
+
+`RUST_LOG` sets the level, `info` by default:
+
+- `error`: the server or the cover provider failed.
+- `warn`: a tool call failed, authentication was rejected, or a client
+  disconnected before its response was ready.
+- `info`: startup settings, completed requests and tool calls, and cover
+  generation. Other client errors, such as a 404, are here too.
+- `debug`: also successful requests for `/health`, `/assets/` and `/images/`,
+  which would otherwise crowd out the rest.
+
+Every line has `timestamp`, `level`, `message` and `target` (the module). The
+other fields depend on the event:
+
+- `span.request_id` is on every line written while handling a request. Clients
+  get the same ID in the `X-Request-Id` response header, and in the
+  `internal_error` and `cover_generation_failed` errors of tools.
+- Requests have `method`, `path` (without the query string), `status` and
+  `duration_ms`.
+- Tool calls have `tool`, `token` (the label), `duration_ms`, the `id`,
+  `draft_id` or `recipe_id` argument, and `error` if they failed.
+- Cover generation has `target_id` (the draft or recipe), `model` and
+  `duration_ms`. A failure also has `kind` (`timeout`, `connection`,
+  `http_status`, `invalid_output` or `oversized_output`), and where available
+  `error` with its causes, `status` and `provider_message`.
+
+Request and response bodies are not logged, so neither is recipe text, although
+an error message can quote a small part of it. Authorization headers are never
+logged. Before a line is written, anything that looks like a bearer credential
+or an access token, and the configured OpenRouter key, is replaced by
+`[redacted]`.
+
 ## Backup, restore, and development copies
 
 The scheduled readable-book backup is described in

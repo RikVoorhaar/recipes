@@ -649,7 +649,7 @@ async fn tool_annotations_match_across_protocol_eras() {
         .await
         .unwrap();
     let catalog = legacy["result"]["tools"].as_array().unwrap();
-    assert_eq!(catalog.len(), 26);
+    assert_eq!(catalog.len(), 27);
     assert_eq!(legacy["result"]["tools"], modern["result"]["tools"]);
     for tool in catalog {
         assert!(tool["title"]

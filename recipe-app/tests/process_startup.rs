@@ -276,8 +276,9 @@ async fn binary_starts_restarts_and_never_logs_tokens_or_authorization_headers()
         &format!("agent:{CONFIGURED_TOKEN},second-agent:{SECOND_CONFIGURED_TOKEN}"),
     );
     request_health(address).await;
+    request_page(address).await;
     let first_logs = stop_and_capture(child);
-    assert_logged_health_request(&first_logs);
+    assert_logged_request(&first_logs);
 
     let restarted = start_binary(
         &config_file,
@@ -287,10 +288,16 @@ async fn binary_starts_restarts_and_never_logs_tokens_or_authorization_headers()
         &format!("agent:{CONFIGURED_TOKEN},second-agent:{SECOND_CONFIGURED_TOKEN}"),
     );
     request_health(address).await;
+    request_page(address).await;
     let second_logs = stop_and_capture(restarted);
-    assert_logged_health_request(&second_logs);
+    assert_logged_request(&second_logs);
 
-    let logs = format!("{first_logs}\n{second_logs}");
+    // The file has the same lines as stdout and survives the restart.
+    let file = std::fs::read_to_string(directory.path().join("logs/recipes.log")).unwrap();
+    assert_eq!(file.matches("recipe app starting").count(), 2);
+    assert_eq!(file.matches("/robots.txt").count(), 2);
+
+    let logs = format!("{first_logs}\n{second_logs}\n{file}");
     assert!(
         !logs.contains(CONFIGURED_TOKEN),
         "configured token leaked: {logs}"
@@ -395,6 +402,16 @@ async fn request_health(address: SocketAddr) {
     panic!("recipe app did not become healthy at {address}");
 }
 
+async fn request_page(address: SocketAddr) {
+    let response = reqwest::Client::new()
+        .get(format!("http://{address}/robots.txt"))
+        .bearer_auth(AUTHORIZATION_SENTINEL)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers().contains_key("x-request-id"));
+}
+
 fn stop_and_capture(mut child: Child) -> String {
     child.kill().expect("stop recipe app");
     output_text(child.wait_with_output().expect("capture process logs"))
@@ -408,16 +425,16 @@ fn output_text(output: Output) -> String {
     )
 }
 
-fn assert_logged_health_request(logs: &str) {
+fn assert_logged_request(logs: &str) {
     assert!(
         logs.contains("recipe app listening"),
         "startup log missing: {logs}"
     );
     assert!(
-        logs.contains("request received"),
+        logs.contains("request completed"),
         "request log missing: {logs}"
     );
-    assert!(logs.contains("/health"), "health path log missing: {logs}");
+    assert!(logs.contains("/robots.txt"), "path missing: {logs}");
 }
 
 async fn seed_token(path: &Path) {

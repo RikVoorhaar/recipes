@@ -7,6 +7,9 @@ pub struct Settings {
     pub bind_addr: String,
     pub database_path: PathBuf,
     pub content_dir: PathBuf,
+    /// Defaults to `logs` next to the database.
+    #[serde(default)]
+    pub log_dir: Option<PathBuf>,
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
     #[serde(default)]
@@ -24,6 +27,12 @@ fn default_cover_model() -> String {
 }
 
 impl Settings {
+    pub fn log_dir(&self) -> PathBuf {
+        self.log_dir
+            .clone()
+            .unwrap_or_else(|| self.database_path.with_file_name("logs"))
+    }
+
     pub fn load() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let config_file = match std::env::var("APP_CONFIG_FILE") {
             Ok(path) => path,

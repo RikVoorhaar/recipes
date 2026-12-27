@@ -1,6 +1,6 @@
 use recipe_app::{
     app_with_public_base_url, book_archive, book_snapshot, config::Settings, cover::Generator,
-    database, storage::FileImageStorage,
+    database, logs, storage::FileImageStorage,
 };
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -8,19 +8,80 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::util::SubscriberInitExt;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Everything else starts the server.
+const COMMANDS: [&str; 6] = [
+    "clear-pdf-cache",
+    "import",
+    "export",
+    "healthcheck",
+    "token",
+    "rebuild-derived",
+];
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer().json())
-        .init();
-
+async fn main() -> Result<(), Error> {
     let settings = Settings::load()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let secrets = settings.openrouter_api_key.iter().cloned().collect();
+    // Only the server writes log files: commands such as the health check run
+    // beside it and would rotate the files under it.
+    let serving = !args
+        .first()
+        .is_some_and(|command| COMMANDS.contains(&command.as_str()));
+    let (log_file, log_error) = if serving {
+        match logs::LogFile::open(&settings.log_dir(), logs::MAX_FILE_BYTES, logs::MAX_FILES) {
+            Ok(file) => (Some(Arc::new(file)), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    logs::subscriber(log_file.clone(), secrets).init();
+    if let Some(error) = log_error {
+        tracing::error!(directory = %settings.log_dir().display(), %error, "log files are unavailable; logging to stdout only");
+    }
+    if serving {
+        log_startup(&settings);
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!(%panic, "the app panicked");
+        default_hook(panic);
+    }));
+    let result = run(settings, args, log_file).await;
+    if let Err(error) = &result {
+        tracing::error!(%error, "stopped by an error");
+    }
+    result
+}
+
+/// What the server is configured to do, without secrets.
+fn log_startup(settings: &Settings) {
+    let config = std::env::var("APP_CONFIG_FILE").unwrap_or_else(|_| "config.toml".into());
+    tracing::info!(
+        version = recipe_app::VERSION,
+        config_file_found = std::path::Path::new(&config).exists(),
+        config_file = config,
+        database = %settings.database_path.display(),
+        content_dir = %settings.content_dir.display(),
+        log_dir = %settings.log_dir().display(),
+        public_base_url = settings.public_base_url,
+        mcp_allowed_origins = ?settings.mcp_allowed_origins,
+        cover_generation = settings.openrouter_api_key.as_deref().is_some_and(|key| !key.trim().is_empty()),
+        cover_model = settings.cover_model,
+        "recipe app starting"
+    );
+}
+
+async fn run(
+    settings: Settings,
+    args: Vec<String>,
+    log_file: Option<Arc<logs::LogFile>>,
+) -> Result<(), Error> {
     if args.first().map(String::as_str) == Some("clear-pdf-cache") {
         if args.len() != 1 {
             return Err("usage: recipe-app clear-pdf-cache".into());
@@ -80,6 +141,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .filename(&database)
             .read_only(true)
             .busy_timeout(Duration::from_secs(5));
+        tracing::info!("book export started");
+        let started = std::time::Instant::now();
         let pool = sqlx::SqlitePool::connect_with(options).await?;
         let snapshot = book_snapshot::capture(
             &pool,
@@ -87,6 +150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .await?;
         book_archive::write_tree(dest, snapshot)?;
+        tracing::info!(
+            duration_ms = started.elapsed().as_millis() as u64,
+            "book export finished"
+        );
         println!("Book exported.");
         return Ok(());
     }
@@ -180,6 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .public_base_url
                 .as_deref()
                 .and_then(recipe_app::config::parse_public_base_url),
+            log_file,
         ),
     )
     .await?;

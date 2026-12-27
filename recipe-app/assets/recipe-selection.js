@@ -1,4 +1,4 @@
-// Select recipes for a combined PDF export.
+// Select recipes and print them as one PDF.
 let cards = [];
 const head = document.querySelector(".results-head");
 const controls = document.createElement("section");
@@ -8,8 +8,8 @@ controls.innerHTML = `
     <span data-selection-count aria-live="polite">0 selected</span>
     <button type="button" class="browse-filter" data-select-all>Select all</button>
     <button type="button" class="browse-filter" data-select-none>Select none</button>
-    <button type="button" class="browse-filter" data-export disabled>Export selected to PDF</button>
-    <span data-export-status role="status"></span>
+    <button type="button" class="browse-filter" data-prepare disabled>Prepare to print</button>
+    <span data-print-status role="status"></span>
   </div>`;
 head.after(controls);
 
@@ -21,14 +21,27 @@ toggle.setAttribute("aria-pressed", "false");
 head.append(toggle);
 const menu = controls.querySelector(".recipe-selection-menu");
 const count = controls.querySelector("[data-selection-count]");
-const exportButton = controls.querySelector("[data-export]");
-const exportStatus = controls.querySelector("[data-export-status]");
+const prepareButton = controls.querySelector("[data-prepare]");
+const printStatus = controls.querySelector("[data-print-status]");
 const selected = new Set();
 let active = false;
-let downloadNumber = 0;
-// Attachment downloads have no reliable completion event. Keep the browsing
-// context alive for slow exports, but don't accumulate frames indefinitely.
-const downloadFrameLifetime = 30 * 60 * 1000;
+// The request for the current selection's PDF, and the link that prints it.
+let preparing;
+let printLink;
+
+// The prepared PDF no longer matches the selection.
+function discardPdf() {
+  preparing?.abort();
+  preparing = undefined;
+  if (printLink) {
+    URL.revokeObjectURL(printLink.href);
+    printLink.remove();
+    printLink = undefined;
+  }
+  prepareButton.hidden = false;
+  printStatus.textContent = "";
+}
+
 function update() {
   for (const card of cards) {
     const link = card.querySelector(".card-link");
@@ -43,7 +56,7 @@ function update() {
     }
   }
   count.textContent = `${selected.size} selected`;
-  exportButton.disabled = selected.size === 0;
+  prepareButton.disabled = selected.size === 0 || Boolean(preparing);
 }
 
 // Live search replaces the cards; bind each new set. The selection is kept,
@@ -57,14 +70,13 @@ function bindCards() {
 
 function bindCard(card) {
   const link = card.querySelector(".card-link");
-  link.dataset.recipeId = decodeURIComponent(new URL(link.href).pathname.split("/").pop());
   function select(event) {
     if (!active) return;
     event.preventDefault();
     const id = link.dataset.recipeId;
     if (selected.has(id)) selected.delete(id);
     else selected.add(id);
-    exportStatus.textContent = "";
+    discardPdf();
     update();
   }
   card.addEventListener("click", select);
@@ -77,7 +89,7 @@ document.addEventListener("recipes:updated", bindCards);
 toggle.addEventListener("click", () => {
   active = !active;
   selected.clear();
-  exportStatus.textContent = "";
+  discardPdf();
   toggle.textContent = active ? "Done selecting" : "Select to print";
   toggle.setAttribute("aria-pressed", String(active));
   menu.hidden = !active;
@@ -85,64 +97,69 @@ toggle.addEventListener("click", () => {
   update();
 });
 controls.querySelector("[data-select-all]").addEventListener("click", () => {
-  exportStatus.textContent = "";
+  discardPdf();
   for (const card of cards) selected.add(card.querySelector(".card-link").dataset.recipeId);
   update();
 });
 controls.querySelector("[data-select-none]").addEventListener("click", () => {
   selected.clear();
-  exportStatus.textContent = "";
+  discardPdf();
   update();
 });
-exportButton.addEventListener("click", () => {
-  const number = ++downloadNumber;
-  const target = `recipe-pdf-${number}`;
-  const frame = document.createElement("iframe");
-  frame.name = target;
-  frame.hidden = true;
-  frame.title = "Recipe PDF download";
-  const cleanup = () => {
-    clearTimeout(cleanupTimer);
-    frame.remove();
-  };
-  frame.addEventListener("load", () => {
-    // Attachments do not navigate the frame; a response page indicates an error.
-    try {
-      if (frame.contentWindow.location.pathname !== "/recipes.pdf") return;
-      let message = "Could not prepare the PDF. Please try again.";
-      try {
-        const error = JSON.parse(frame.contentDocument.body.textContent);
-        if (["print_does_not_fit", "invalid_request", "not_found"].includes(error.code)
-            && typeof error.message === "string" && error.message.trim()) {
-          const title = error.details?.recipe_title;
-          message = typeof title === "string" && title.trim()
-            ? `${error.message} (${title})`
-            : error.message;
-        }
-      } catch {
-        // A non-JSON error page should not be displayed verbatim.
-      }
-      if (number === downloadNumber) exportStatus.textContent = message;
-      cleanup();
-    } catch {
-      // An inaccessible response cannot safely provide error details.
-      if (number === downloadNumber) exportStatus.textContent = "Could not prepare the PDF. Please try again.";
-      cleanup();
+
+const failed = "Could not prepare the PDF. Please try again.";
+
+async function errorMessage(response) {
+  try {
+    const error = await response.json();
+    if (["print_does_not_fit", "invalid_request", "not_found"].includes(error.code)
+        && typeof error.message === "string" && error.message.trim()) {
+      const title = error.details?.recipe_title;
+      return typeof title === "string" && title.trim() ? `${error.message} (${title})` : error.message;
     }
-  });
-  const cleanupTimer = setTimeout(cleanup, downloadFrameLifetime);
-  document.body.append(frame);
-  const form = document.createElement("form");
-  form.method = "post";
-  form.action = "/recipes.pdf";
-  form.target = target;
-  form.hidden = true;
-  const input = document.createElement("input");
-  input.name = "selected";
-  input.value = [...selected].join(",");
-  form.append(input);
-  document.body.append(form);
-  form.submit();
-  form.remove();
-  exportStatus.textContent = "Preparing PDF. Stay on this page until the download starts.";
+  } catch {
+    // A non-JSON error page should not be displayed verbatim.
+  }
+  return failed;
+}
+
+// Building the PDF takes a while, and the share sheet needs a finished file, so
+// printing a selection takes two taps: prepare, then print.
+prepareButton.addEventListener("click", async () => {
+  discardPdf();
+  const request = new AbortController();
+  preparing = request;
+  prepareButton.disabled = true;
+  printStatus.textContent = "Preparing PDF…";
+  let message;
+  try {
+    const response = await fetch("/recipes.pdf", {
+      method: "POST",
+      body: new URLSearchParams({ selected: [...selected].join(",") }),
+      signal: request.signal,
+    });
+    if (response.ok) {
+      const file = await pdfShare.toFile(response);
+      if (preparing !== request) return;
+      printLink = document.createElement("a");
+      printLink.className = "browse-filter is-active";
+      printLink.textContent = "Print";
+      printLink.href = URL.createObjectURL(file);
+      printLink.target = "_blank";
+      printLink.dataset.print = "";
+      pdfShare.offer(printLink, file);
+      prepareButton.hidden = true;
+      prepareButton.after(printLink);
+      message = "Ready to print.";
+    } else {
+      message = await errorMessage(response);
+    }
+  } catch {
+    message = failed;
+  }
+  // The selection may have changed in the meantime.
+  if (preparing !== request) return;
+  preparing = undefined;
+  printStatus.textContent = message;
+  update();
 });

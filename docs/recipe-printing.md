@@ -11,7 +11,13 @@ recipes in title order, at their original serving counts, regardless of browse
 filters. If there are no published recipes, it returns a `not_found` error
 (HTTP 404). The individual download uses the serving count selected on the
 recipe page.
-Download filenames use the recipe title for a single recipe. For multiple
+**Print** links open the PDF in a new browser tab. On touch devices that can
+share files, a tap opens the system share sheet instead, which has Print in it
+(`recipe-app/assets/pdf-share.js`). The page fetches the PDF beforehand, because
+Safari only opens the share sheet directly from a tap. For the same reason,
+printing a selection takes two taps: "Prepare to print", then "Print". Sharing
+needs HTTPS, so a plain HTTP preview only shows the new-tab behaviour.
+Filenames use the recipe title for a single recipe. For multiple
 recipes they use the first title in print order and the number of remaining
 recipes, for example `apple-pie-and-2-more.pdf`.
 

@@ -22,6 +22,11 @@ _Avoid_: Cuisine tags; naming the country (Netherlands) instead of the cuisine.
 An ingredient that defines a dish for someone deciding what to cook, such as
 chicken or lentils, rather than every ingredient the recipe uses.
 
+**Kitchen guide**:
+A printable reference chart, such as doneness temperatures or fridge storage
+times. It is part of the app, not a recipe.
+_Avoid_: Unsourced values; Fahrenheit.
+
 **Slug**:
 The readable, unique URL name of a recipe, such as `creme-brulee` in
 `/recipes/creme-brulee`. It comes from the title when the recipe is first

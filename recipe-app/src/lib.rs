@@ -8,6 +8,7 @@ mod diesel_auth;
 mod diesel_drafts;
 mod diesel_images;
 mod diesel_recipes;
+mod guides;
 mod ingredient_categories;
 mod ingredient_pages;
 mod key_numbers;
@@ -208,6 +209,8 @@ fn app_router(
             "/ingredients/graph",
             get(ingredient_pages::public_ingredient_graph),
         )
+        .route("/guides", get(guides::public_guides))
+        .route("/guides/:guide", get(guides::public_guide))
         .route("/sitemap.xml", get(seo::sitemap))
         .route("/robots.txt", get(seo::robots))
         .route("/assets/site.css", get(public_stylesheet))
@@ -2480,7 +2483,7 @@ fn public_page_with_search(
     };
     let head_meta = seo::head_tags(state, &meta);
     html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title>{head_meta}<link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><div class=\"site-header-inner\"><a class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>{search}<nav class=\"site-nav\" aria-label=\"Site\"><a href=\"/ingredients\">Ingredients</a>{}</nav></div></header><main id=\"main\">{}</main><footer class=\"site-footer\">{}</footer></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\"><title>{}</title>{head_meta}<link rel=\"stylesheet\" href=\"/assets/site.css?v={}\"></head><body><a class=\"skip-link\" href=\"#main\">Skip to content</a><header class=\"site-header\"><div class=\"site-header-inner\"><a class=\"site-brand\" href=\"/recipes\">Rik’s <span>Cookbook</span></a>{search}<nav class=\"site-nav\" aria-label=\"Site\"><a href=\"/ingredients\">Ingredients</a><a href=\"/guides\">Guides</a>{}</nav></div></header><main id=\"main\">{}</main><footer class=\"site-footer\">{}</footer></body></html>",
         page_title, asset_version(PUBLIC_CSS), seo::HOME_LINK, content, seo::HOME_LINK
     ))
 }

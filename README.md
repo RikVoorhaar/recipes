@@ -46,8 +46,8 @@ confirms success in chat and shares the returned `public_url`.
 ### Cover generation (server configuration)
 
 Cover generation is server-side and requires `APP__OPENROUTER_API_KEY`. The
-operator can set `APP__COVER_MODEL` (default
-`black-forest-labs/flux-3-image-klein`) and `APP__COVER_PROMPT_FILE` (a Markdown
+operator can set `APP__COVER_MODEL` (default `openai/gpt-image-2.5-flare` at
+medium quality, about $0.012 per cover) and `APP__COVER_PROMPT_FILE` (a Markdown
 file containing the house prompt; when omitted, the built-in prompt matches
 the checked-in house style in `ai-docs/recipe-cover-image-prompt.md`). Set these
 only in the recipe server environment. Never configure the provider key in the

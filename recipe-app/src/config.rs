@@ -23,7 +23,7 @@ pub struct Settings {
 }
 
 fn default_cover_model() -> String {
-    "black-forest-labs/flux-3-image-klein".to_owned()
+    crate::cover::DEFAULT_MODEL.to_owned()
 }
 
 impl Settings {

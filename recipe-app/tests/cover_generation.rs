@@ -76,6 +76,8 @@ async fn fake_provider() -> (
                         .into_response();
                 }
                 assert_eq!(body["model"], DEFAULT_MODEL);
+                assert_eq!(body["quality"], "medium");
+                assert_eq!(body["aspect_ratio"], "3:2");
                 assert!(body["prompt"].as_str().unwrap().contains(DEFAULT_PROMPT));
                 assert!(body["prompt"]
                     .as_str()
@@ -870,6 +872,9 @@ async fn model_prompt_overrides_and_unicode_scalar_limit_are_enforced() {
     generator.generate("drf_test", &dish).await.unwrap();
     let body = seen.lock().unwrap().clone().unwrap();
     assert_eq!(body["model"], "test/model-override");
+    // Not every model accepts a quality.
+    assert_eq!(body.get("quality"), None);
+    assert_eq!(body["aspect_ratio"], "3:2");
     assert_eq!(
         body["prompt"],
         format!("Operator house prompt\n\nDish: {dish}")

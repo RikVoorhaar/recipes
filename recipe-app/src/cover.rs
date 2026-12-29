@@ -6,7 +6,12 @@ use std::time::{Duration, Instant};
 
 use crate::logs::{error_chain, short};
 
-pub const DEFAULT_MODEL: &str = "black-forest-labs/flux-3-image-klein";
+/// Chosen with [`DEFAULT_MODEL_QUALITY`] in blind comparisons of this prompt: preferred over
+/// cheaper models, and over higher quality at 3.6 times the price.
+pub const DEFAULT_MODEL: &str = "openai/gpt-image-2.5-flare";
+pub const DEFAULT_MODEL_QUALITY: &str = "medium";
+/// The shape of the photo on recipe cards.
+pub const ASPECT_RATIO: &str = "3:2";
 pub const DEFAULT_PROMPT: &str = "A natural, unretouched photograph of a home-cooked dish, as it might appear in a good home-cooking magazine. Soft daylight from a window on the left, overcast and diffuse, with gentle shadows. True-to-life colours, slightly muted, with no colour grading. Realistic textures: some uneven browning, a few crumbs or drips, sauce that isn't perfectly placed. Food that looks cooked by a skilled home cook, not styled for an advert.\n\nSetting: the dish sits on a red-and-white gingham tablecloth with washed-out, slightly faded cotton and soft creases, on a rustic wooden table. Plain off-white or cream ceramic plate or bowl, simple cutlery. Little else in frame: at most one small, relevant ingredient or a linen napkin, slightly out of focus.\n\nCamera: 45-degree angle, 50mm lens, shallow depth of field, focus on the front of the dish. The whole dish sits within the centre of the frame, with space around it for cropping. No text, labels or watermarks.";
 pub const MAX_DISH_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -154,12 +159,21 @@ impl Generator {
 
     async fn request(&self, dish: &str) -> Result<Vec<u8>, Failure> {
         let prompt = format!("{}\n\nDish: {}", self.house_prompt, dish);
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "aspect_ratio": ASPECT_RATIO,
+            "prompt": prompt,
+        });
+        // Models without a quality setting reject requests that have one.
+        if self.model == DEFAULT_MODEL {
+            body["quality"] = DEFAULT_MODEL_QUALITY.into();
+        }
         let mut response = self
             .client
             .post(&self.endpoint)
             .bearer_auth(&self.key)
             .timeout(self.timeout)
-            .json(&serde_json::json!({"model":self.model,"prompt":prompt}))
+            .json(&body)
             .send()
             .await
             .map_err(|error| Failure::transport("cover provider request failed", &error))?;
